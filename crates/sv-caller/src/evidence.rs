@@ -3,13 +3,17 @@
 //! This holds no truth and knows nothing about any site. Every rule here applies to
 //! all reads alike.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
+use crate::assemble::reverse_complement;
 use crate::bam::{
     Alignment, CigarOp, Contigs, DUPLICATE, FIRST, MATE_REVERSE, MATE_UNMAPPED, PAIRED, QC_FAIL,
     REVERSE, SECONDARY, SUPPLEMENTARY, UNMAPPED, parse_cigar, ref_span,
 };
 use crate::config::{Config, Library};
+
+/// A mate further than this cannot share a fragment with a read, whatever the event.
+const RESCUE_MATE_DISTANCE: i64 = 100_000;
 
 /// Which family an observation came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -24,6 +28,8 @@ pub enum Source {
     Pair,
     /// A clip placed by local realignment to the reference.
     Realigned,
+    /// An allele from local assembly, supported by reads that fit it.
+    Assembly,
 }
 
 impl Source {
@@ -34,6 +40,7 @@ impl Source {
             Source::Clip => "clip",
             Source::Pair => "pe",
             Source::Realigned => "realign",
+            Source::Assembly => "asm",
         }
     }
 }
@@ -104,6 +111,28 @@ pub struct RetainedRead {
     pub frag: FragId,
 }
 
+/// An ordinary read near signal. It takes part in assembly but says nothing by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextRead {
+    pub tid: i32,
+    pub start: i64,
+    pub end: i64,
+    pub seq: Vec<u8>,
+}
+
+/// A read with no trustworthy place of its own, whose mate anchors it nearby: its bases
+/// may hold what an insertion added. Sequence is oriented as it would be in the sample,
+/// given the anchor's strand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RescuedRead {
+    pub tid: i32,
+    /// The anchoring mate's position.
+    pub pos: i64,
+    pub seq: Vec<u8>,
+    pub frag: FragId,
+    pub unmapped: bool,
+}
+
 /// Counts of what extraction saw but could not use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Diagnostics {
@@ -126,6 +155,10 @@ pub struct Evidence {
     pub pairs: Vec<Pair>,
     /// In coordinate order, because records are scanned in coordinate order.
     pub reads: Vec<RetainedRead>,
+    /// Ordinary reads near a read with signal, for assembly only.
+    pub context: Vec<ContextRead>,
+    /// Reads anchored only by their mates, for assembly.
+    pub rescued: Vec<RescuedRead>,
     pub names: Vec<Vec<u8>>,
     pub diagnostics: Diagnostics,
 }
@@ -137,6 +170,10 @@ pub struct Extractor<'a> {
     tids: HashMap<String, i32>,
     ids: HashMap<Vec<u8>, FragId>,
     evidence: Evidence,
+    /// Ordinary reads awaiting a decision, which is whether signal appears close by.
+    waiting: VecDeque<ContextRead>,
+    /// Where the most recent read with signal ended.
+    last_signal: Option<(i32, i64)>,
 }
 
 /// One aligned piece of a read, in the read's own orientation.
@@ -164,6 +201,8 @@ impl<'a> Extractor<'a> {
             tids,
             ids: HashMap::new(),
             evidence: Evidence::default(),
+            waiting: VecDeque::new(),
+            last_signal: None,
         }
     }
 
@@ -184,6 +223,9 @@ impl<'a> Extractor<'a> {
     /// Process one record.
     pub fn push(&mut self, a: &Alignment) {
         self.evidence.diagnostics.records += 1;
+        if self.config.assemble {
+            self.rescue(a);
+        }
         // Supplementary records are described by the primary's `SA`, so a split is
         // emitted once no matter which records are present.
         if a.has(UNMAPPED | SECONDARY | SUPPLEMENTARY | QC_FAIL | DUPLICATE) {
@@ -199,7 +241,11 @@ impl<'a> Extractor<'a> {
             || a.cigar.iter().any(|&(op, len)| {
                 (op == b'S' && len >= self.config.min_clip)
                     || (matches!(op, b'I' | b'D') && len >= self.config.min_sv_len)
-            });
+            })
+            || (self.config.assemble && self.disagrees(a));
+        if self.config.assemble {
+            self.keep_context(a, signal);
+        }
         if signal {
             self.evidence.reads.push(RetainedRead {
                 tid: a.tid,
@@ -221,6 +267,97 @@ impl<'a> Extractor<'a> {
         let (left_explained, right_explained) = self.splits(a, frag);
         self.clips(a, frag, left_explained, right_explained);
         self.pair(a, frag);
+    }
+
+    /// A read whose alignment shows more difference from the reference than sequencing
+    /// errors explain, even if nothing in it is long enough to place an event.
+    fn disagrees(&self, a: &Alignment) -> bool {
+        let mut gap_bases = 0;
+        for &(op, len) in &a.cigar {
+            match op {
+                b'S' if len >= self.config.asm_min_clip => return true,
+                b'I' | b'D' => {
+                    if len >= self.config.asm_min_indel {
+                        return true;
+                    }
+                    gap_bases += len;
+                }
+                _ => {}
+            }
+        }
+        a.edit_distance
+            .is_some_and(|nm| nm.saturating_sub(gap_bases) >= self.config.asm_min_mismatch)
+    }
+
+    /// Keep ordinary reads within reach of signal, on either side. Those seen before the
+    /// signal wait in a buffer bounded by the context distance.
+    fn keep_context(&mut self, a: &Alignment, signal: bool) {
+        let reach = self.config.asm_context;
+        while self
+            .waiting
+            .front()
+            .is_some_and(|r| r.tid != a.tid || r.end + reach < a.pos)
+        {
+            self.waiting.pop_front();
+        }
+        if signal {
+            self.evidence.context.extend(self.waiting.drain(..));
+            self.last_signal = Some((a.tid, a.ref_end()));
+            return;
+        }
+        let read = ContextRead {
+            tid: a.tid,
+            start: a.pos,
+            end: a.ref_end(),
+            seq: a.seq.clone(),
+        };
+        match self.last_signal {
+            Some((tid, end)) if tid == a.tid && a.pos <= end + reach => {
+                self.evidence.context.push(read);
+            }
+            _ => self.waiting.push_back(read),
+        }
+    }
+
+    /// Keep a read that has no reliable place of its own but a mate to say where it is.
+    fn rescue(&mut self, a: &Alignment) {
+        if a.has(SECONDARY | SUPPLEMENTARY | QC_FAIL | DUPLICATE)
+            || !a.has(PAIRED)
+            || a.has(MATE_UNMAPPED)
+            || a.mate_tid < 0
+            || a.mate_mapq.is_some_and(|q| q < self.config.min_mapq)
+        {
+            return;
+        }
+        let unmapped = a.has(UNMAPPED);
+        // A same-strand pair or a very distant mate cannot be a simple fragment here.
+        let strange = !unmapped
+            && (a.tid != a.mate_tid
+                || a.has(REVERSE) == a.has(MATE_REVERSE)
+                || (a.pos - a.mate_pos).abs() > RESCUE_MATE_DISTANCE);
+        if !(unmapped || a.mapq < self.config.min_mapq || strange) {
+            return;
+        }
+        // In the sample, a read lies on the strand opposite its mate. BAM holds a mapped
+        // read in the orientation it mapped, and an unmapped one as sequenced.
+        let flip = if a.has(REVERSE) {
+            a.has(MATE_REVERSE)
+        } else {
+            !a.has(MATE_REVERSE)
+        };
+        let seq = if flip {
+            reverse_complement(&a.seq)
+        } else {
+            a.seq.clone()
+        };
+        let frag = self.frag(&a.name);
+        self.evidence.rescued.push(RescuedRead {
+            tid: a.mate_tid,
+            pos: a.mate_pos,
+            seq,
+            frag,
+            unmapped,
+        });
     }
 
     fn indels(&mut self, a: &Alignment, frag: FragId) {

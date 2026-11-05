@@ -32,8 +32,8 @@ pub fn read_fit(
     library: &Library,
 ) -> Result<Option<Fit>> {
     let inserted: &[u8] = match (c.kind, &c.seq) {
-        (Kind::Del, _) => &[],
-        (Kind::Ins, Some(s)) => s,
+        (Kind::Del, Some(s)) | (Kind::Ins, Some(s)) => s,
+        (Kind::Del, None) => &[],
         _ => return Ok(None),
     };
     let flank = i64::from(library.read_len) * 2;

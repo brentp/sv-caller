@@ -1,0 +1,292 @@
+{
+  "date": "2026-11-05",
+  "seed": 7,
+  "profile": "30x; 2x150; fragment 350 +/- 50; substitution rate 0.002; isolated events and matching nulls; single-contig index",
+  "selected_experiment": "a7",
+  "contigs": {
+    "chr19": {
+      "baseline": {
+        "events": 988,
+        "matched": 321,
+        "match_classes": {
+          "exact": 136,
+          "length_unknown": 167,
+          "tolerance": 12,
+          "equivalent": 6
+        },
+        "benchmark_like_matched": 484,
+        "extra_in_events": 257,
+        "nulls": 988,
+        "extra_in_nulls": 1,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 65.22
+      },
+      "caller": {
+        "events": 988,
+        "matched": 544,
+        "match_classes": {
+          "exact": 461,
+          "length_unknown": 67,
+          "tolerance": 9,
+          "equivalent": 7
+        },
+        "benchmark_like_matched": 611,
+        "extra_in_events": 247,
+        "nulls": 988,
+        "extra_in_nulls": 1,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 293.83
+      },
+      "manta": {
+        "events": 988,
+        "matched": 291,
+        "match_classes": {
+          "exact": 252,
+          "length_unknown": 31,
+          "tolerance": 8
+        },
+        "benchmark_like_matched": 301,
+        "extra_in_events": 58,
+        "nulls": 988,
+        "extra_in_nulls": 0,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 57.75
+      },
+      "manta_comparison": {
+        "baseline_matches": 291,
+        "retained_matches": 272,
+        "baseline_resolved_matches": 260,
+        "retained_resolved_matches": 250,
+        "baseline_benchmark_matches": 301,
+        "retained_benchmark_matches": 286,
+        "missed_outcomes": {
+          "candidate_not_called": 1,
+          "filtered": 1,
+          "imprecise": 17
+        },
+        "missing_from_new": 0,
+        "missing_from_base": 0,
+        "gained_count": 272,
+        "lost_count": 19,
+        "extra_added_count": 189,
+        "extra_removed_count": 25
+      }
+    },
+    "chr20": {
+      "baseline": {
+        "events": 802,
+        "matched": 267,
+        "match_classes": {
+          "exact": 94,
+          "length_unknown": 142,
+          "tolerance": 20,
+          "equivalent": 11
+        },
+        "benchmark_like_matched": 405,
+        "extra_in_events": 201,
+        "nulls": 802,
+        "extra_in_nulls": 0,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 50.92
+      },
+      "caller": {
+        "events": 802,
+        "matched": 450,
+        "match_classes": {
+          "exact": 400,
+          "length_unknown": 33,
+          "tolerance": 12,
+          "equivalent": 5
+        },
+        "benchmark_like_matched": 506,
+        "extra_in_events": 220,
+        "nulls": 802,
+        "extra_in_nulls": 0,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 194.5
+      },
+      "manta": {
+        "events": 802,
+        "matched": 247,
+        "match_classes": {
+          "exact": 209,
+          "length_unknown": 23,
+          "tolerance": 15
+        },
+        "benchmark_like_matched": 254,
+        "extra_in_events": 36,
+        "nulls": 802,
+        "extra_in_nulls": 0,
+        "caller_failures": 0,
+        "caller_seconds_summed_over_cases": 59.67
+      },
+      "manta_comparison": {
+        "baseline_matches": 247,
+        "retained_matches": 232,
+        "baseline_resolved_matches": 224,
+        "retained_resolved_matches": 214,
+        "baseline_benchmark_matches": 254,
+        "retained_benchmark_matches": 242,
+        "missed_outcomes": {
+          "candidate_not_called": 1,
+          "filtered": 1,
+          "imprecise": 12,
+          "wrong_type": 1
+        },
+        "missing_from_new": 0,
+        "missing_from_base": 0,
+        "gained_count": 218,
+        "lost_count": 15,
+        "extra_added_count": 186,
+        "extra_removed_count": 14
+      }
+    }
+  },
+  "development_experiments": {
+    "a1": {
+      "events": 988,
+      "matched": 417,
+      "match_classes": {
+        "exact": 340,
+        "length_unknown": 62,
+        "tolerance": 10,
+        "equivalent": 5
+      },
+      "benchmark_like_matched": 520,
+      "extra_in_events": 245,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 157.47
+    },
+    "a2": {
+      "events": 988,
+      "matched": 507,
+      "match_classes": {
+        "exact": 432,
+        "length_unknown": 66,
+        "tolerance": 4,
+        "equivalent": 5
+      },
+      "benchmark_like_matched": 605,
+      "extra_in_events": 259,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 198.77
+    },
+    "a3": {
+      "events": 988,
+      "matched": 515,
+      "match_classes": {
+        "exact": 440,
+        "length_unknown": 67,
+        "tolerance": 3,
+        "equivalent": 5
+      },
+      "benchmark_like_matched": 610,
+      "extra_in_events": 259,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 239.74
+    },
+    "a4": {
+      "events": 988,
+      "matched": 529,
+      "match_classes": {
+        "exact": 446,
+        "length_unknown": 68,
+        "tolerance": 8,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 599,
+      "extra_in_events": 248,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 247.85
+    },
+    "a5": {
+      "events": 988,
+      "matched": 543,
+      "match_classes": {
+        "exact": 460,
+        "length_unknown": 67,
+        "tolerance": 9,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 610,
+      "extra_in_events": 246,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 306.94
+    },
+    "a6": {
+      "events": 988,
+      "matched": 518,
+      "match_classes": {
+        "exact": 467,
+        "length_unknown": 31,
+        "tolerance": 13,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 593,
+      "extra_in_events": 321,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 517.97
+    },
+    "a7": {
+      "events": 988,
+      "matched": 544,
+      "match_classes": {
+        "exact": 461,
+        "length_unknown": 67,
+        "tolerance": 9,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 611,
+      "extra_in_events": 247,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 293.83
+    },
+    "a8": {
+      "events": 988,
+      "matched": 551,
+      "match_classes": {
+        "exact": 467,
+        "length_unknown": 67,
+        "tolerance": 10,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 611,
+      "extra_in_events": 236,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 917.92
+    },
+    "a9": {
+      "events": 988,
+      "matched": 551,
+      "match_classes": {
+        "exact": 467,
+        "length_unknown": 67,
+        "tolerance": 10,
+        "equivalent": 7
+      },
+      "benchmark_like_matched": 611,
+      "extra_in_events": 238,
+      "nulls": 988,
+      "extra_in_nulls": 1,
+      "caller_failures": 0,
+      "caller_seconds_summed_over_cases": 1053.52
+    }
+  },
+  "timing_note": "Summed per-case elapsed caller intervals, not process CPU. Manta timings cover VCF import and digest verification, not external calling."
+}

@@ -18,6 +18,7 @@ const HEADER: &str = "\
 ##INFO=<ID=PE,Number=1,Type=Integer,Description=\"Discordant-pair observations\">
 ##INFO=<ID=INDEL,Number=1,Type=Integer,Description=\"CIGAR indel observations\">
 ##INFO=<ID=CL,Number=1,Type=Integer,Description=\"Clip observations\">
+##INFO=<ID=AS,Number=1,Type=Integer,Description=\"Assembly supporting fragments\">
 ##FILTER=<ID=LowSupport,Description=\"Too few unique supporting fragments\">
 ##FILTER=<ID=NoAltSupport,Description=\"Too few reads prefer this allele to the reference\">
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
@@ -105,14 +106,22 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     } else {
         anchor
     };
+    // A resolved replacement must keep both alleles, including reference bases
+    // removed between the two anchors. SVLEN is the net length change.
+    let mut ref_allele = anchor.clone();
     let (svtype, alt, svlen) = match c.kind {
         Kind::Del => ("DEL", "<DEL>".to_owned(), Some(-((c.end - c.start) as i64))),
         Kind::Ins => match &c.seq {
-            Some(s) => (
-                "INS",
-                format!("{anchor}{}", String::from_utf8_lossy(s)),
-                Some(s.len() as i64),
-            ),
+            Some(s) => {
+                ref_allele.push_str(&String::from_utf8_lossy(
+                    &reference.fetch(&c.contig, c.start, c.end)?,
+                ));
+                (
+                    "INS",
+                    format!("{anchor}{}", String::from_utf8_lossy(s)),
+                    Some(s.len() as i64 - (c.end - c.start) as i64),
+                )
+            }
             None => ("INS", "<INS>".to_owned(), c.inserted.map(i64::from)),
         },
         Kind::Unresolved => unreachable!("skipped by the caller"),
@@ -133,18 +142,58 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     if !c.precise {
         info += ";IMPRECISE";
     }
+    let mut counts = std::collections::BTreeMap::<&str, u32>::new();
     for (source, n) in &c.sources {
         let key = match source.as_str() {
             "sr" => "SR",
             "pe" => "PE",
             "indel" => "INDEL",
+            "asm" => "AS",
             _ => "CL",
         };
+        *counts.entry(key).or_default() += n;
+    }
+    for (key, n) in counts {
         let _ = write!(info, ";{key}={n}");
     }
     Ok(format!(
-        "{}\t{}\tsv{i}\t{anchor}\t{alt}\t.\t{filter}\t{info}\tGT\t./.\n",
+        "{}\t{}\tsv{i}\t{ref_allele}\t{alt}\t.\t{filter}\t{info}\tGT\t./.\n",
         c.contig,
         anchor0 + 1
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::MemoryRef;
+    use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn resolved_insertion_replacing_reference_writes_both_alleles_and_net_size() {
+        let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
+        let call = SvCall {
+            contig: "c".to_owned(),
+            start: 4,
+            end: 6,
+            kind: Kind::Ins,
+            seq: Some(b"TTTTTT".to_vec()),
+            inserted: Some(4),
+            support: 3,
+            sources: BTreeMap::from([
+                (crate::evidence::Source::Clip, 2),
+                (crate::evidence::Source::Realigned, 3),
+                (crate::evidence::Source::Assembly, 4),
+            ]),
+            precise: true,
+            filters: Vec::new(),
+        };
+        let text = record(0, &call, &reference).unwrap();
+        let fields: Vec<_> = text.split('\t').collect();
+        assert_eq!((fields[1], fields[3], fields[4]), ("4", "TAC", "TTTTTTT"));
+        assert!(fields[7].contains("SVLEN=4"));
+        assert!(fields[7].contains("AS=4"));
+        assert!(fields[7].contains("CL=5"));
+        assert_eq!(fields[7].matches("CL=").count(), 1);
+    }
 }

@@ -42,6 +42,8 @@ pub struct Alignment {
     pub mate_mapq: Option<u8>,
     /// Mate CIGAR from `MC`.
     pub mate_cigar: Option<String>,
+    /// Edit distance from `NM`.
+    pub edit_distance: Option<u32>,
 }
 
 impl Alignment {
@@ -175,6 +177,10 @@ fn decode(r: &bam::Record) -> std::io::Result<Alignment> {
         Some(v) => v.as_int().and_then(|q| u8::try_from(q).ok()),
         None => None,
     };
+    let edit_distance = match data.get(&Tag::EDIT_DISTANCE).transpose()? {
+        Some(v) => v.as_int().and_then(|n| u32::try_from(n).ok()),
+        None => None,
+    };
     Ok(Alignment {
         name: r.name().map_or_else(Vec::new, |n| n.to_vec()),
         flags: u16::from(r.flags()),
@@ -189,6 +195,7 @@ fn decode(r: &bam::Record) -> std::io::Result<Alignment> {
         sa: text(Tag::OTHER_ALIGNMENTS)?,
         mate_mapq,
         mate_cigar: text(Tag::MATE_CIGAR)?,
+        edit_distance,
     })
 }
 

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::allele::{ReadScorer, alt_support};
+use crate::assemble::assembled_alleles;
 use crate::bam::Contigs;
 use crate::clips::{ClipCluster, assemble_insertion, cluster_clips, realign};
 use crate::config::{Config, Library};
@@ -45,6 +46,8 @@ pub struct Candidate {
     pub alt_support: Option<u32>,
     /// Mismatches over the reads counted in `alt_support`.
     pub alt_mismatches: u32,
+    /// Proposed by assembly rather than by a read's own alignment.
+    pub assembled: bool,
     pub filters: Vec<&'static str>,
 }
 
@@ -64,6 +67,7 @@ impl Candidate {
             precise: false,
             alt_support: None,
             alt_mismatches: 0,
+            assembled: false,
             filters: Vec::new(),
         }
     }
@@ -162,6 +166,41 @@ pub fn call_evidence(
         library,
         &mut candidates,
     );
+    if config.assemble {
+        let owned_name = |tid: i32| name_of(tid).map(str::to_owned);
+        let alleles = assembled_alleles(&evidence, &owned_name, reference, config, library)?;
+        for a in alleles {
+            let Some(alt) = a.alt else {
+                let mut c = Candidate::new(Kind::Ins, a.tid, a.start, a.end);
+                c.precise = true;
+                c.assembled = true;
+                candidates.push(c);
+                continue;
+            };
+            let change = alt.len() as i64 - (a.end - a.start);
+            let mut j = Junction {
+                tid: a.tid,
+                start: a.start,
+                end: a.end,
+                inserted: alt.len() as u32,
+                seq: (!alt.is_empty()).then(|| alt.clone()),
+                source: Source::Assembly,
+                frag: 0,
+            };
+            if let Some(contig) = name_of(a.tid) {
+                left_normalize(&mut j, contig, reference)?;
+            }
+            let kind = if change < 0 { Kind::Del } else { Kind::Ins };
+            let mut c = Candidate::new(kind, j.tid, j.start, j.end);
+            c.precise = true;
+            c.assembled = true;
+            c.seq = j.seq.clone();
+            if kind == Kind::Ins {
+                c.inserted = Some(change as u32);
+            }
+            candidates.push(c);
+        }
+    }
     attach_or_cluster_pairs(&mut candidates, &evidence.pairs, config, library);
     let mut scorer = ReadScorer::new(config.max_read_score);
     for c in &mut candidates {
@@ -188,6 +227,12 @@ pub fn call_evidence(
         if let Some(fit) = fit {
             c.alt_support = Some(fit.fragments.len() as u32);
             c.alt_mismatches = fit.mismatches;
+            // An assembled allele has no evidence of its own but the reads that fit it.
+            if c.assembled {
+                for &f in &fit.fragments {
+                    c.add(f, Source::Assembly);
+                }
+            }
         }
     }
     // In a repeat, evidence for one insertion scatters across the block, because any
@@ -489,6 +534,7 @@ fn merge_same_locus(
                         tested,
                         std::cmp::Reverse(c.alt_mismatches),
                         c.precise,
+                        c.assembled,
                         c.fragments.len(),
                         std::cmp::Reverse(i),
                     )
@@ -548,20 +594,35 @@ fn two_sided_insertions(
         let Some(r) = found else {
             continue;
         };
-        used.insert(l);
-        used.insert(r);
         let right = &clusters[r];
         let seq = assemble_insertion(
             &consensus[l],
             &consensus[r],
             config.insertion_min_overlap as usize,
         );
-        // Leftmost, by the usual normalization of an insertion.
+        // A resolved payload replaces the interval between the two anchors. When
+        // they overlap, that reference interval is duplicated before the payload.
+        // Ignoring either span biases the reported insertion length.
         let at = left.pos.min(right.pos);
         let mut c = Candidate::new(Kind::Ins, left.tid, at, at);
         c.precise = true;
-        c.inserted = seq.as_ref().map(|s| s.len() as u32);
-        c.seq = seq;
+        if let Some(seq) = seq {
+            let change = seq.len() as i64 - (right.pos - left.pos);
+            if change < i64::from(config.min_sv_len) {
+                continue;
+            }
+            c.inserted = Some(change as u32);
+            if left.pos > right.pos {
+                c.duplicated = Some((right.pos, left.pos));
+                c.gap_seq = Some(seq);
+            } else {
+                c.start = left.pos;
+                c.end = right.pos;
+                c.seq = Some(seq);
+            }
+        }
+        used.insert(l);
+        used.insert(r);
         for clip in left.clips.iter().chain(&right.clips) {
             c.add(clip.frag, Source::Clip);
         }
@@ -723,6 +784,73 @@ mod tests {
             sigma: 50.0,
             read_len: 150,
         }
+    }
+
+    fn paired_clips(left: i64, right: i64, payload_len: usize) -> Candidate {
+        let mut state = 17_u64;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 60) as usize & 3]
+            })
+            .collect();
+        let clips = [
+            crate::evidence::Clip {
+                tid: 0,
+                pos: left,
+                side: Side::Left,
+                seq: payload[..payload_len - 20].to_vec(),
+                frag: 1,
+            },
+            crate::evidence::Clip {
+                tid: 0,
+                pos: right,
+                side: Side::Right,
+                seq: payload[20..].to_vec(),
+                frag: 2,
+            },
+        ];
+        let clusters = cluster_clips(&clips, 0);
+        let consensus = clusters
+            .iter()
+            .map(ClipCluster::consensus)
+            .collect::<Vec<_>>();
+        let mut out = Vec::new();
+        two_sided_insertions(
+            &clusters,
+            &consensus,
+            &[0, 1],
+            &Config::default(),
+            &lib(),
+            &mut out,
+        );
+        out.remove(0)
+    }
+
+    #[test]
+    fn opposing_clips_account_for_reference_removed_between_anchors() {
+        let c = paired_clips(1000, 1020, 100);
+        assert_eq!((c.start, c.end, c.inserted), (1000, 1020, Some(80)));
+        assert_eq!(c.seq.as_ref().unwrap().len(), 100);
+        assert_eq!(c.fragments.len(), 2);
+    }
+
+    #[test]
+    fn opposing_clips_account_for_duplicated_reference_between_anchors() {
+        let mut c = paired_clips(1020, 1000, 100);
+        assert_eq!((c.start, c.end, c.inserted), (1000, 1000, Some(120)));
+        assert_eq!(c.duplicated, Some((1000, 1020)));
+        let gap = c.gap_seq.clone().unwrap();
+        let seq: Vec<u8> = b"ACGT".iter().copied().cycle().take(2000).collect();
+        resolve_duplicated_sequence(
+            &mut c,
+            &vec![("c".to_owned(), 2000)],
+            &reference(&seq),
+            &Config::default(),
+        )
+        .unwrap();
+        let expected: Vec<_> = seq[1000..1020].iter().chain(&gap).copied().collect();
+        assert_eq!(c.seq.as_ref().unwrap(), &expected);
     }
 
     #[test]

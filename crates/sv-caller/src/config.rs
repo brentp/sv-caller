@@ -62,6 +62,39 @@ pub struct Config {
     /// Identity at the best period for a span to count as repetitive. Ordinary sequence
     /// scores about 0.3, while loose low-complexity repeats score about 0.6.
     pub min_repeat_identity: f64,
+    /// Assemble reads that disagree with the reference, to find alleles directly.
+    pub assemble: bool,
+    /// Smallest terminal clip that marks a read for assembly. Shorter than `min_clip`,
+    /// because an aligner often clips only a few bases of a read crossing a repeat event.
+    pub asm_min_clip: u32,
+    /// Smallest CIGAR gap that marks a read for assembly.
+    pub asm_min_indel: u32,
+    /// Fewest substitutions that mark a read for assembly: more than sequencing errors
+    /// explain in one read, so its alignment is probably wrong.
+    pub asm_min_mismatch: u32,
+    /// Fewest fragments with signal for a locus to be assembled.
+    pub asm_min_reads: u32,
+    /// How far around a read with signal to keep ordinary reads. They carry contigs out
+    /// of a repeat and into sequence that fixes where the contig belongs.
+    pub asm_context: i64,
+    /// Longest locus assembled as one.
+    pub asm_max_region: i64,
+    /// Reference on each side of a locus to align contigs against.
+    pub asm_pad: i64,
+    /// K-mer sizes tried. Short ones assemble thin coverage, long ones resolve repeats.
+    pub asm_kmers: Vec<usize>,
+    /// Fewest reads with a k-mer for it to be part of a contig.
+    pub asm_min_kmer_count: u32,
+    /// Most contigs from one locus at one k-mer size.
+    pub asm_max_contigs: usize,
+    /// Longest extension of a contig each way from its seed.
+    pub asm_max_contig: usize,
+    /// Highest contig alignment score attempted, which bounds time and memory.
+    pub asm_max_score: i32,
+    /// Fewest aligned contig bases required beyond each side of an event.
+    pub asm_min_anchor: usize,
+    /// Differences on a contig this close join into one event.
+    pub asm_merge_gap: usize,
     /// Fewest unique fragments for a call to pass.
     pub min_support: u32,
     /// Fewest unique fragments for a call supported only by discordant pairs.
@@ -93,6 +126,21 @@ impl Default for Config {
             max_repeat_period: 200,
             max_repeat_span: 20_000,
             min_repeat_identity: 0.5,
+            assemble: true,
+            asm_min_clip: 5,
+            asm_min_indel: 2,
+            asm_min_mismatch: 3,
+            asm_min_reads: 3,
+            asm_context: 300,
+            asm_max_region: 5_000,
+            asm_pad: 500,
+            asm_kmers: vec![31, 41, 51, 61, 71, 81, 91, 101, 111, 121, 131],
+            asm_min_kmer_count: 2,
+            asm_max_contigs: 3,
+            asm_max_contig: 3_000,
+            asm_max_score: 4_000,
+            asm_min_anchor: 20,
+            asm_merge_gap: 30,
             min_support: 2,
             min_pe_only_support: 3,
         }

@@ -128,13 +128,32 @@ pub fn realign(
     reference: &dyn RefSource,
     config: &Config,
 ) -> Result<Option<Placement>> {
+    place(
+        cluster.pos,
+        cluster.side,
+        consensus,
+        contig,
+        reference,
+        config,
+    )
+}
+
+/// Look for bases hanging off a breakpoint at `pos` in the local reference.
+pub fn place(
+    pos: i64,
+    side: Side,
+    consensus: &[u8],
+    contig: &str,
+    reference: &dyn RefSource,
+    config: &Config,
+) -> Result<Option<Placement>> {
     let seed_len = config.realign_seed as usize;
     if consensus.len() < seed_len {
         return Ok(None);
     }
     let window = config.realign_window as i64;
-    let from = (cluster.pos - window).max(0);
-    let seq = reference.fetch(contig, from as u64, (cluster.pos + window) as u64)?;
+    let from = (pos - window).max(0);
+    let seq = reference.fetch(contig, from as u64, (pos + window) as u64)?;
     let allowed = (consensus.len() as f64 * config.realign_max_mismatch).floor() as usize;
 
     // Fewest mismatches first, then nearest: a placement that only fits through
@@ -145,7 +164,7 @@ pub fn realign(
         for i in 0..=seq.len() - consensus.len() {
             let window_seq = &seq[i..i + consensus.len()];
             // Seed at the end nearest the breakpoint, then check the whole clip.
-            let seeded = match cluster.side {
+            let seeded = match side {
                 Side::Left => window_seq[..seed_len] == consensus[..seed_len],
                 Side::Right => {
                     window_seq[window_seq.len() - seed_len..]
@@ -164,11 +183,11 @@ pub fn realign(
                 continue;
             }
             // The far edge of the adjacency on the reference.
-            let far = match cluster.side {
+            let far = match side {
                 Side::Left => from + i as i64,
                 Side::Right => from + (i + consensus.len()) as i64,
             };
-            let rank = (mismatches, (far - cluster.pos).abs());
+            let rank = (mismatches, (far - pos).abs());
             if rank < best_rank {
                 best_rank = rank;
                 best = Some(far);
@@ -181,14 +200,14 @@ pub fn realign(
     if best_rank.1 < i64::from(config.min_sv_len) {
         return Ok(None);
     }
-    Ok(Some(match cluster.side {
+    Ok(Some(match side {
         Side::Left => Placement {
-            start: cluster.pos,
+            start: pos,
             end: far,
         },
         Side::Right => Placement {
             start: far,
-            end: cluster.pos,
+            end: pos,
         },
     }))
 }

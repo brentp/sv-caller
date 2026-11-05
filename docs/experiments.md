@@ -17,18 +17,42 @@ cases. **Null** is passing calls in reference-only cases.
 
 ## Current Result
 
+The selected caller is **a7**: local assembly, ordinary context reads, fragment-scale
+region grouping, contig-tail placement, longer k-mers, and corrected paired-clip
+allele accounting. a6, a8 and a9 were measured and rejected (see below).
+
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 321 of 988 (32.5%) | 267 of 802 (33.3%) |
-| Benchmark-like (500 bp, 30% size) | 484 (49.0%) | 405 (50.5%) |
-| Extra calls in events | 257 | 201 |
+| Matched | 544 of 988 (55.1%) | 450 of 802 (56.1%) |
+| Matches with known length | 477 | 417 |
+| Exact matches | 461 | 400 |
+| Benchmark-like (500 bp, 30% size) | 611 (61.8%) | 506 (63.1%) |
+| Extra calls in events | 247 | 220 |
 | Extra calls in nulls | 1 | 0 |
+| Manta matched | 291 | 247 |
+| Manta matches retained | 272/291 (93.5%) | 232/247 (93.9%) |
+| Manta resolved matches retained with length | 250/260 (96.2%) | 214/224 (95.5%) |
 
-The two contigs agree, so there is no sign of overfitting to chr19.
+Relative to the committed caller, primary matches rise from 321 to 544 on chr19 and
+267 to 450 on chr20. Unknown-length matches fall from 167 to 67 and from 142 to 33,
+respectively. Extra calls fall by 10 on chr19 but rise by 19 on chr20; null calls are
+unchanged. Similar recall across contigs is encouraging, but it does not establish
+generalization to other samples or real reads.
 
-Of the 321 chr19 matches, 167 are insertions with the right position but no length or
-sequence. They find the event without describing it, and are reported as the class
-`lengthunknown`. Only 136 are exact.
+The near-perfect Manta target is **not met**. A 99% retention gate correctly fails on
+both contigs. Manta has far fewer extra calls: 58/36 in events and no null calls.
+Our higher simulated recall is therefore not evidence that this caller is better
+than Manta overall.
+
+Summed per-case caller time rises from about 65 to 294 seconds on chr19 (51 to 195
+on chr20). These are elapsed intervals summed over concurrent cases, not process CPU
+measurements. The larger assembly search costs time. Manta's report timing covers
+VCF import/checksum verification, not its separate calling workflow.
+
+See [manta-comparison.md](manta-comparison.md) for reproducible commands and the gate,
+and [benchmark-results.json](benchmark-results.json) for the aggregate measurements.
+Full reports, exported BAMs, Manta VCFs and lost-case queues are kept locally under
+`.sv-harness/manta/` and `.sv-harness/reports/2026-11-05/`.
 
 ## Experiments On chr19
 
@@ -122,7 +146,7 @@ Reads from an insertion can map to a donor elsewhere on the contig, giving "dupl
 of up to 31 Mb. Building those alleles wasted memory and, under WFA, ran the machine out
 of memory. They now carry the `TooLong` filter.
 
-## What Limits Recall Now
+## What Limited Recall Before Assembly
 
 From the chr19 report:
 
@@ -143,3 +167,87 @@ From the chr19 report:
 - Require pair support for long junctions, including outward-facing pairs for long
   duplications, in place of the size cap.
 - Tiled depth for deletions with no alignment signal, which is Extension C.
+
+## Manta Comparison And Assembly Experiments
+
+All entries use the same sites, simulation profile, seed, aligner settings and match
+rules. Individual chr20 failures were not inspected. Kept changes were validated on
+chr20; rejected changes were removed from production code.
+
+| # | Change relative to preceding experiment | Matched chr19 | Extra | Null | Manta matches missed | Decision |
+|---|---|---|---|---|---|---|
+| base | Committed caller | 321 | 257 | 1 | — | Baseline |
+| a1 | Retain small alignment disagreements; assemble signal and rescued mates | 417 | 245 | 1 | 49 | Kept |
+| a2 | Include ordinary reads near signal to reach unique flanks | 507 | 259 | 1 | 29 | Kept |
+| a3 | Group nearby signal over a median fragment, rather than half a read | 515 | 259 | 1 | 24 | Kept |
+| a4 | Place unanchored contig tails and join opposing insertion tails | 529 | 248 | 1 | 19 | Kept |
+| a5 | Extend k-mer range from 31–91 to 31–131 | 543 | 246 | 1 | 19 | Kept |
+| a6 | Raise contigs per k-mer size from 3 to 12 (based on a5) | 518 | 321 | 1 | 26 | Rejected |
+| a7 | Account for removed/duplicated reference between opposing clips (based on a5) | 544 | 247 | 1 | 19 | Selected |
+| a8 | Connect assembly regions with discordant pairs (based on a7) | 551 | 236 | 1 | 20 | Rejected |
+| a9 | Strict WFA fallback for directly supported candidates with weak ungapped fit (based on a8) | 551 | 238 | 1 | 20 | Rejected |
+
+### Recoverable signal
+
+A common Manta-only deletion class had only short clips, small wrong CIGAR gaps and
+several mismatches in ordinary-looking reads. Retaining those reads and locally
+assembling their bases recovers an allele even when no read individually describes
+the SV. Nearby ordinary reads extend those contigs out of repeats. Every proposed
+allele still needs the existing whole-read support test; truth is never passed to
+assembly or production calling.
+
+One-sided contigs can run beyond the local reference alignment. Their tails can
+place a distant junction, or opposing novel tails can overlap to resolve an insertion.
+Larger k-mers resolve repeats that shorter graphs collapse; a deterministic fixture
+with a repeated 100-base unit demonstrates that class. At 30x, the largest k-mers
+also have less coverage, so shorter sizes remain in the search.
+
+The clip fix treats the joined payload as replacing the interval between its two
+anchors. Separated anchors remove reference bases, while overlapping anchors duplicate
+them. The previous length calculation ignored that span. Resolved insertion VCF
+records now preserve removed reference bases and report the net SVLEN. Assembly
+support has its own INFO field, and clip observations are combined into one CL field.
+
+### Rejected alternatives
+
+More graph paths (a6) produced more short, incorrect insertion sequences. It gained
+12 primary matches but lost 37 and added 75 extras relative to a5. More candidates
+without better path validation is not a solution to repeat-copy collapse.
+
+Pair-linked regions (a8) gained 9 matches and lost 2 relative to a7, but lost a Manta
+match and increased summed per-case caller time from 294 to 918 seconds. The larger
+region could also displace a good local contig. It was not retained: preserving local
+assemblies while validating cross-region junctions needs a more selective design.
+
+The WFA fallback (a9) kept the same strict fit/error budget and reference preference.
+A fixture showed it can recover reads with a displaced alignment diagonal, but the
+chr19 panel gained no primary or benchmark-like matches and added two extras. It was
+removed. These experiments did not change the selected a7 configuration.
+
+### Remaining Manta-only misses
+
+There are 19 on chr19: 17 imprecise calls, one filtered match and one event without a
+called candidate. They comprise 16 insertions and three deletions; most inspected
+insertion misses are in tandem repeats. Some have accurate breakpoints but a shorter
+assembled insertion, consistent with lost repeat copies or a recombinant graph path.
+Nine of the 19 are counted by Manta through a position-only, unknown-length match.
+That scoring asymmetry is reported, not used as a reason to erase our lengths.
+
+On chr20, aggregate-only comparison finds 15 misses: 12 imprecise, one filtered,
+one candidate not called and one wrong-type call. The next justified work is to
+validate repeat traversals with read threading and fragment consistency, and expose
+length uncertainty when reads truly cannot resolve copy count. Simply increasing
+paths or promoting short assemblies to confident lengths has not worked.
+
+### Harness verification
+
+The comparison reports all baseline matches retained, resolved matches retained with
+length, benchmark-like retention and missed outcomes. It can write the full lost-case
+queue and fail a requested recall threshold. Missing/failed cases cannot disappear
+from its denominator, and incompatible panels cannot pass the gate.
+
+Exported BAM digests and successful-batch stamps bind imported calls to the exact
+alignments. Both chromosome panels were re-exported and Manta rerun; subsequent runs
+reused all 18 chr19 and 30 chr20 batches in about one second per contig. A forced
+runner failure produced a nonzero exit and no success stamp. Workspace tests,
+no-default-feature harness tests, formatting, clippy and bcftools VCF parsing pass.
