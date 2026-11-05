@@ -295,7 +295,7 @@ impl PanelReport {
         let t = &s.timing;
         let _ = writeln!(
             o,
-            "\ntime (CPU s): simulate {:.1}, align {:.1}, prepare {:.1}, call {:.1}, evaluate {:.1}",
+            "\ntime (summed case s): simulate {:.1}, align {:.1}, prepare {:.1}, call {:.1}, evaluate {:.1}",
             t.simulate, t.align, t.prepare, t.call, t.evaluate
         );
         let _ = writeln!(
@@ -310,6 +310,16 @@ impl PanelReport {
 /// How two runs of the same panel differ.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
+    /// Baseline event matches retained by the new caller. Unknown-length matches
+    /// count here, but also have a separate resolved-only denominator below.
+    pub baseline_matches: u32,
+    pub retained_matches: u32,
+    pub baseline_resolved_matches: u32,
+    pub retained_resolved_matches: u32,
+    pub baseline_benchmark_matches: u32,
+    pub retained_benchmark_matches: u32,
+    /// First loss stage among baseline matches the new caller misses.
+    pub missed_outcomes: BTreeMap<String, u32>,
     pub gained: Vec<String>,
     pub lost: Vec<String>,
     pub extra_added: Vec<String>,
@@ -319,17 +329,39 @@ pub struct Comparison {
 }
 
 impl PanelReport {
+    /// Check that the two reports describe the same experiment, allowing caller and
+    /// timing to differ. Per-case seeds and alleles matter as well as panel settings.
+    pub fn same_panel(&self, other: &Self) -> bool {
+        fn index(r: &PanelReport) -> BTreeMap<&String, (&crate::case::Case, u64)> {
+            r.results
+                .iter()
+                .map(|c| (&c.case.id, (&c.case, c.seed)))
+                .collect::<BTreeMap<_, _>>()
+        }
+        self.scope == other.scope
+            && self.seed == other.seed
+            && self.profile == other.profile
+            && self.aligner == other.aligner
+            && self.results.len() == other.results.len()
+            && index(self).len() == self.results.len()
+            && index(self) == index(other)
+            && self.skipped_sites == other.skipped_sites
+    }
+
     /// Compare this report (the baseline) with `new`, case by case.
     pub fn compare(&self, new: &PanelReport) -> Comparison {
         let index = |r: &PanelReport| -> BTreeMap<String, (bool, usize)> {
             r.results
                 .iter()
-                .filter_map(|c| {
-                    let e = c.evaluation()?;
-                    Some((
+                .map(|c| {
+                    let e = c.evaluation();
+                    (
                         c.case.id.clone(),
-                        (e.outcome == Some(Outcome::Matched), e.extra_calls.len()),
-                    ))
+                        (
+                            e.is_some_and(|e| e.outcome == Some(Outcome::Matched)),
+                            e.map_or(0, |e| e.extra_calls.len()),
+                        ),
+                    )
                 })
                 .collect()
         };
@@ -338,6 +370,9 @@ impl PanelReport {
         for (id, &(matched, extra)) in &a {
             let Some(&(new_matched, new_extra)) = b.get(id) else {
                 d.missing_from_new += 1;
+                if matched {
+                    d.lost.push(id.clone());
+                }
                 continue;
             };
             if !matched && new_matched {
@@ -354,6 +389,51 @@ impl PanelReport {
             }
         }
         d.missing_from_base = b.keys().filter(|k| !a.contains_key(*k)).count() as u32;
+        let new_cases: BTreeMap<_, _> = new.results.iter().map(|c| (&c.case.id, c)).collect();
+        for c in &self.results {
+            if c.case.is_null() {
+                continue;
+            }
+            let Some(e) = c.evaluation() else {
+                continue;
+            };
+            let next = new_cases.get(&c.case.id);
+            let ne = next.and_then(|c| c.evaluation());
+            if e.benchmark_like_match {
+                d.baseline_benchmark_matches += 1;
+                d.retained_benchmark_matches +=
+                    u32::from(ne.is_some_and(|e| e.benchmark_like_match));
+            }
+            if e.outcome != Some(Outcome::Matched) {
+                continue;
+            }
+            let retained = ne.is_some_and(|e| e.outcome == Some(Outcome::Matched));
+            d.baseline_matches += 1;
+            d.retained_matches += u32::from(retained);
+            if e.match_class
+                .is_some_and(|m| m != crate::eval::MatchClass::LengthUnknown)
+            {
+                d.baseline_resolved_matches += 1;
+                d.retained_resolved_matches += u32::from(
+                    retained
+                        && ne.is_some_and(|e| {
+                            e.match_class
+                                .is_some_and(|m| m != crate::eval::MatchClass::LengthUnknown)
+                        }),
+                );
+            }
+            if !retained {
+                let reason = match next {
+                    None => "missing_case",
+                    Some(c) => match &c.status {
+                        CaseStatus::Skipped(_) => "skipped",
+                        CaseStatus::CallerFailed { .. } => "caller_failed",
+                        CaseStatus::Evaluated(e) => e.outcome.map_or("no_outcome", Outcome::as_str),
+                    },
+                };
+                *d.missed_outcomes.entry(reason.to_owned()).or_default() += 1;
+            }
+        }
         d
     }
 }
@@ -374,6 +454,37 @@ impl Comparison {
             base.extra_in_nulls,
             new.extra_in_nulls
         );
+        let mut coverage = |label: &str, retained: u32, total: u32| {
+            if total > 0 {
+                let _ = writeln!(
+                    o,
+                    "{label}: {retained}/{total} ({:.1}%)",
+                    100.0 * f64::from(retained) / f64::from(total)
+                );
+            }
+        };
+        coverage(
+            "baseline matches retained",
+            self.retained_matches,
+            self.baseline_matches,
+        );
+        coverage(
+            "baseline resolved matches retained with length",
+            self.retained_resolved_matches,
+            self.baseline_resolved_matches,
+        );
+        coverage(
+            "baseline benchmark-like matches retained",
+            self.retained_benchmark_matches,
+            self.baseline_benchmark_matches,
+        );
+        if !self.missed_outcomes.is_empty() {
+            let _ = writeln!(
+                o,
+                "missed baseline matches by outcome: {:?}",
+                self.missed_outcomes
+            );
+        }
         let mut list = |name: &str, v: &[String]| {
             let _ = writeln!(o, "{name}: {}", v.len());
             for id in v.iter().take(show) {

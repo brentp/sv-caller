@@ -6,12 +6,15 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
+use sv_harness::external::{alignment_digest, name_tag_of};
 use sv_harness::{
-    ArtifactPolicy, BwaMem3Aligner, BwaOptions, Call, CallKind, Caller, CallerError, CallerInput,
-    CallerOutput, CallerTrace, Case, CatalogFilter, FragmentModel, GeneratorConfig, Harness,
-    InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport, Reference, Regions,
-    RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection, SimProfile, SiteCatalog, SvKind,
-    TracedCandidate, TracedObservation, generate_cases, inline_case, parse_inline,
+    ArtifactPolicy, BATCH_MANIFEST, BatchEntry, BwaMem3Aligner, BwaOptions, Call, CallKind, Caller,
+    CallerError, CallerInput, CallerOutput, CallerTrace, Case, CatalogFilter, FragmentModel,
+    GeneratorConfig, Harness, InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport,
+    Reference, Region, Regions, RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection,
+    SimProfile, SiteCatalog, SvKind, TracedCandidate, TracedObservation, VcfCaller, assign_batches,
+    generate_cases, inline_case, parse_inline, write_manifest,
 };
 
 #[derive(Parser)]
@@ -65,6 +68,8 @@ enum CallerName {
     Null,
     Oracle,
     NaiveCigar,
+    /// Another tool's calls on exported batches: see `--vcf-dir`.
+    Vcf,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -157,6 +162,20 @@ struct RunArgs {
     assert: bool,
     #[arg(long)]
     threads: Option<usize>,
+
+    /// Instead of calling, write each case's BAM and a batch manifest here, for a
+    /// tool that must run on many cases at once. See `scripts/run-manta.sh`.
+    #[arg(long, conflicts_with = "vcf_dir")]
+    export_batches: Option<PathBuf>,
+    /// With `--caller vcf`: the export directory, holding each batch's VCF.
+    #[arg(long)]
+    vcf_dir: Option<PathBuf>,
+    /// With `--caller vcf`: the VCF's path inside each batch directory.
+    #[arg(long, default_value = "manta/results/variants/diploidSV.vcf.gz")]
+    vcf_name: String,
+    /// With `--caller vcf`: the name to report.
+    #[arg(long, default_value = "manta")]
+    vcf_caller: String,
 }
 
 #[derive(Args)]
@@ -168,6 +187,13 @@ struct CompareArgs {
     /// Case IDs to list per category.
     #[arg(long, default_value_t = 20)]
     show: usize,
+    /// Write comparison counts and the full gained/lost case lists as JSON.
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// Fail if less than this fraction (0..=1) of baseline matches is retained.
+    /// Requires identical panels, including aligner settings and per-case seeds.
+    #[arg(long)]
+    require_baseline_recall: Option<f64>,
 }
 
 #[derive(Args)]
@@ -496,6 +522,11 @@ fn run_scope(
     );
     let harness = Harness::new(&scope, &aligner, profile.clone(), args.seed)?;
 
+    if let Some(dir) = &args.export_batches {
+        export_batches(&harness, &cases, !args.no_nulls, dir, start)?;
+        return Ok(None);
+    }
+
     let last = Mutex::new(Instant::now());
     let progress = |p: sv_harness::Progress<'_>| {
         let mut last = last.lock().expect("progress lock");
@@ -533,10 +564,81 @@ fn run_scope(
         CallerName::NaiveCigar => {
             harness.run_panel(&cases, &NaiveCigarCaller::default(), &options)?
         }
+        CallerName::Vcf => {
+            let dir = args
+                .vcf_dir
+                .as_ref()
+                .ok_or("--caller vcf needs --vcf-dir")?;
+            let caller = VcfCaller::load(dir, &args.vcf_caller, &args.vcf_name)?;
+            harness.run_panel(&cases, &caller, &options)?
+        }
     };
     // Sites skipped before simulation still belong in the report.
     report.skipped_sites = skipped;
     Ok(Some(report))
+}
+
+/// Write each case's reads to its own BAM, and assign the cases to batches.
+fn export_batches(
+    harness: &Harness<'_>,
+    cases: &[Case],
+    include_nulls: bool,
+    dir: &std::path::Path,
+    start: Instant,
+) -> BoxResult<()> {
+    /// Contexts in a batch stay this far apart, so fragments cannot bridge them.
+    const BATCH_GAP: u64 = 2_000;
+
+    std::fs::create_dir_all(dir.join("cases"))?;
+    let expanded: Vec<Case> = cases
+        .iter()
+        .flat_map(|c| {
+            let null = include_nulls.then(|| c.matching_null()).flatten();
+            std::iter::once(c.clone()).chain(null)
+        })
+        .collect();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let exported: Vec<Option<(BatchEntry, Region)>> = expanded
+        .par_iter()
+        .map(|case| -> Result<_, String> {
+            let m = harness.materialize(case).map_err(|e| e.to_string())?;
+            let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_multiple_of(200) {
+                say(start, format!("  exported {n}/{}", expanded.len()));
+            }
+            let Ok(m) = m else { return Ok(None) };
+            let Some(first) = m.alignments.records().next() else {
+                return Ok(None);
+            };
+            let tag = name_tag_of(first.qname())
+                .map(|t| String::from_utf8_lossy(t).into_owned())
+                .ok_or("a read name has no case tag")?;
+            let bam = format!("cases/{tag}.bam");
+            m.alignments
+                .write_bam_file(dir.join(&bam))
+                .map_err(|e| e.to_string())?;
+            let entry = BatchEntry {
+                batch: 0,
+                tag,
+                case_id: case.id.clone(),
+                bam,
+                sha256: alignment_digest(&m.alignments),
+            };
+            Ok(Some((entry, m.context().clone())))
+        })
+        .collect::<Result<_, String>>()?;
+    let (mut entries, regions): (Vec<BatchEntry>, Vec<Region>) =
+        exported.into_iter().flatten().unzip();
+    for (entry, batch) in entries.iter_mut().zip(assign_batches(&regions, BATCH_GAP)) {
+        entry.batch = batch;
+    }
+    write_manifest(dir.join(BATCH_MANIFEST), &entries)?;
+    let batches = entries.iter().map(|e| e.batch).max().map_or(0, |b| b + 1);
+    say(
+        start,
+        format!("exported {} cases in {batches} batches", entries.len()),
+    );
+    Ok(())
 }
 
 fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
@@ -546,14 +648,36 @@ fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
         ))?)
     };
     let (base, new) = (load(&args.base)?, load(&args.new)?);
-    if base.scope != new.scope || base.seed != new.seed || base.profile != new.profile {
-        eprintln!("WARNING: scope, seed or profile differ between these reports");
+    if let Some(target) = args.require_baseline_recall {
+        if !target.is_finite() || !(0.0..=1.0).contains(&target) {
+            return Err("--require-baseline-recall must be a fraction between 0 and 1".into());
+        }
+        if !base.same_panel(&new) {
+            return Err(
+                "baseline recall requires identical panels, seeds, profiles and aligner settings"
+                    .into(),
+            );
+        }
+    } else if !base.same_panel(&new) {
+        eprintln!("WARNING: panel inputs differ; this is not a like-for-like comparison");
     }
+    let comparison = base.compare(&new);
     print!(
         "{}",
-        base.compare(&new)
-            .render(&base.summary(), &new.summary(), args.show)
+        comparison.render(&base.summary(), &new.summary(), args.show)
     );
+    if let Some(path) = &args.json {
+        serde_json::to_writer_pretty(std::fs::File::create(path)?, &comparison)?;
+    }
+    if let Some(target) = args.require_baseline_recall {
+        if comparison.baseline_matches == 0 {
+            return Err("baseline has no matches; recall is undefined".into());
+        }
+        if f64::from(comparison.retained_matches) / f64::from(comparison.baseline_matches) < target
+        {
+            return Ok(ExitCode::FAILURE);
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -680,6 +804,7 @@ fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
         CallerName::Oracle => {
             return Err("replay runs a real caller; the oracle only calibrates a panel".into());
         }
+        CallerName::Vcf => return Err("replay does not support --caller vcf".into()),
     };
     let result = saved.replay(caller.as_ref(), &reference)?;
     println!("{}", serde_json::to_string_pretty(&result)?);

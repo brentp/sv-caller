@@ -91,14 +91,15 @@ impl Call {
     /// Change in length if the call determines it.
     pub fn sv_len(&self) -> Option<i64> {
         let ref_len = (self.end - self.start) as i64;
+        // A replacement is the difference between what is inserted and removed.
         match self.kind {
-            CallKind::Del => Some(-ref_len),
+            CallKind::Del => Some(self.alt.as_ref().map_or(0, |a| a.len() as i64) - ref_len),
             CallKind::Ins => self
                 .alt
                 .as_ref()
                 .map(|a| a.len() as u64)
                 .or(self.inserted_len)
-                .map(|l| l as i64),
+                .map(|l| l as i64 - ref_len),
             CallKind::Other => None,
         }
     }

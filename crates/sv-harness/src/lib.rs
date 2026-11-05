@@ -58,6 +58,7 @@ pub mod case;
 pub mod catalog;
 pub mod error;
 pub mod eval;
+pub mod external;
 pub mod generate;
 pub mod harness;
 pub mod profile;
@@ -82,6 +83,7 @@ pub use case::{
 pub use catalog::{CatalogFilter, Regions, Selection, Site, SiteCatalog};
 pub use error::{Error, Result, SkipReason};
 pub use eval::{Evaluation, Funnel, MatchClass, MatchRules, Outcome, Signals};
+pub use external::{BATCH_MANIFEST, BatchEntry, VcfCaller, assign_batches, write_manifest};
 pub use generate::{GeneratorConfig, InsertMode, generate_cases, inline_case};
 pub use harness::{CaseResult, CaseStatus, Harness, Materialized, Progress, RunOptions, Timing};
 pub use profile::{FragmentModel, LibraryModel, MateTags, SimProfile};

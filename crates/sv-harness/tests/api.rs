@@ -197,3 +197,142 @@ fn reports_serialize_for_agents() {
     assert_eq!(back.results.len(), report.results.len());
     assert!(report.render().contains("scope api.c."));
 }
+
+fn comparison_baseline(dir: &std::path::Path) -> sv_harness::PanelReport {
+    let s = scope(dir);
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let case = Case::inline(Allele::insertion("c", 20_000, vec![b'A'; 80]));
+    h.run_panel(
+        &[case],
+        &Spy {
+            claim_truth: Some(Call {
+                contig: "c".into(),
+                start: 20_000,
+                end: 20_000,
+                kind: CallKind::Ins,
+                alt: Some(vec![b'A'; 80]),
+                inserted_len: Some(80),
+                support: Some(9),
+                filters: vec![],
+            }),
+        },
+        &RunOptions::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn comparison_keeps_failed_and_missing_cases_in_the_baseline_denominator() {
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = comparison_baseline(dir.path());
+    assert_eq!(baseline.summary().outcomes.get("matched"), Some(&1));
+    let mut next = baseline.clone();
+    let event = next.results.iter_mut().find(|c| !c.case.is_null()).unwrap();
+    event.status = CaseStatus::CallerFailed {
+        message: "boom".into(),
+    };
+    assert!(baseline.same_panel(&next));
+    let comparison = baseline.compare(&next);
+    assert_eq!(comparison.baseline_matches, 1);
+    assert_eq!(comparison.retained_matches, 0);
+    assert_eq!(comparison.lost.len(), 1);
+    assert_eq!(comparison.missed_outcomes.get("caller_failed"), Some(&1));
+    next.results.retain(|c| c.case.is_null());
+    assert!(!baseline.same_panel(&next));
+    let comparison = baseline.compare(&next);
+    assert_eq!(comparison.baseline_matches, 1);
+    assert_eq!(comparison.retained_matches, 0);
+    assert_eq!(comparison.missing_from_new, 1);
+    assert_eq!(comparison.missed_outcomes.get("missing_case"), Some(&1));
+}
+
+#[test]
+fn comparison_reports_length_resolution_and_checks_experiment_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = comparison_baseline(dir.path());
+    let mut next = baseline.clone();
+    let event = next.results.iter_mut().find(|c| !c.case.is_null()).unwrap();
+    let CaseStatus::Evaluated(e) = &mut event.status else {
+        unreachable!()
+    };
+    e.match_class = Some(sv_harness::MatchClass::LengthUnknown);
+    let comparison = baseline.compare(&next);
+    assert_eq!(
+        (comparison.retained_matches, comparison.baseline_matches),
+        (1, 1)
+    );
+    assert_eq!(
+        (
+            comparison.retained_resolved_matches,
+            comparison.baseline_resolved_matches
+        ),
+        (0, 1)
+    );
+    assert_eq!(
+        (
+            comparison.retained_benchmark_matches,
+            comparison.baseline_benchmark_matches
+        ),
+        (1, 1)
+    );
+    assert!(baseline.same_panel(&next));
+    next.results.reverse();
+    assert!(
+        baseline.same_panel(&next),
+        "case ordering does not change a panel"
+    );
+    next.results[0].seed += 1;
+    assert!(!baseline.same_panel(&next));
+    next = baseline.clone();
+    next.profile.depth += 1.0;
+    assert!(!baseline.same_panel(&next));
+    next = baseline.clone();
+    next.aligner.version.push('x');
+    assert!(!baseline.same_panel(&next));
+    next = baseline.clone();
+    next.results.push(next.results[0].clone());
+    assert!(
+        !baseline.same_panel(&next),
+        "duplicate IDs cannot hide a missing case"
+    );
+}
+
+#[test]
+#[cfg(all(feature = "bwa", feature = "production"))]
+fn comparison_cli_enforces_recall_and_writes_the_work_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = comparison_baseline(dir.path());
+    let mut next = baseline.clone();
+    next.results
+        .iter_mut()
+        .find(|c| !c.case.is_null())
+        .unwrap()
+        .status = CaseStatus::CallerFailed {
+        message: "boom".into(),
+    };
+    let base_path = dir.path().join("base.json");
+    let next_path = dir.path().join("next.json");
+    let json_path = dir.path().join("comparison.json");
+    serde_json::to_writer(std::fs::File::create(&base_path).unwrap(), &baseline).unwrap();
+    let check = |next: &sv_harness::PanelReport, target: &str| {
+        serde_json::to_writer(std::fs::File::create(&next_path).unwrap(), next).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_sv-harness"))
+            .arg("compare")
+            .arg(&base_path)
+            .arg(&next_path)
+            .args(["--require-baseline-recall", target, "--show", "0", "--json"])
+            .arg(&json_path)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(check(&next, "0.99").status.code(), Some(1));
+    let queue: sv_harness::Comparison =
+        serde_json::from_reader(std::fs::File::open(&json_path).unwrap()).unwrap();
+    assert_eq!(queue.lost.len(), 1);
+    assert_eq!(queue.missed_outcomes.get("caller_failed"), Some(&1));
+    assert!(check(&baseline, "0.99").status.success());
+    assert_eq!(check(&baseline, "NaN").status.code(), Some(2));
+    assert_eq!(check(&baseline, "1.1").status.code(), Some(2));
+    next.profile.depth += 1.0;
+    assert_eq!(check(&next, "0.99").status.code(), Some(2));
+}
