@@ -1,0 +1,323 @@
+# Site Simulation And Iteration Harness
+
+## Purpose
+
+This is the primary development tool for the caller. Given a reference and an SV
+or a non-SV, it simulates a 30x heterozygous local sample, aligns the reads on
+request with a real aligner, runs the **production evidence extraction and calling
+functions**, and reports what happened at each stage. An agent should be able to
+change an algorithm, rerun the affected cases, and inspect a failure in seconds.
+
+The harness is development infrastructure, not a separate caller. It measures
+discovery, breakpoints, typing, and support accounting on realistic alignments. It
+does not establish real-world precision: simulated reads have no background
+variation and little of the mapping difficulty of real data, so a clean null
+result here is necessary but not sufficient.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Aligner | `bwa-mem3-rs`, in process, one `align_batch` call per case |
+| Alignment timing | On request; no BAM cache in the normal loop |
+| Target depth | 30x, relative to the diploid reference baseline |
+| Base errors | Uniform substitutions at 1/500 per base, Q27 qualities |
+| Background variation | None yet: no SNPs or small indels |
+| Index scope | One contig, a contig list, each contig in turn, or the whole genome |
+| Direct alignment generation | Removed; small hand-written record fixtures remain |
+
+## Cases
+
+A case is one event, or one deliberate absence of an event, in a local context.
+Cases come from three sources:
+
+1. **Known sites:** a site ID or deterministic selection rule from a VCF.
+2. **Inline events:** an explicit type, position, and length or sequence.
+3. **Generated events:** seeded placement of a type and size range within the index
+   scope, for rapidly producing many cases without a catalog.
+
+Every event case has a **matching null** with the same context, seed, and profile,
+but both haplotypes equal to the reference. A null can also be requested for any
+region. Any call in a null is reported as an extra call.
+
+### Known-Site Rules
+
+Treat the VCF as an allele catalog. Simulate a diploid `0/1` sample for the chosen
+alternate allele even if the input sample's genotype differs, and record this
+policy. Initially select biallelic DEL and INS sites; require an explicit allele
+index for multiallelic records.
+
+Start with explicit REF/ALT alleles and symbolic DEL with a valid END. Respect VCF
+anchoring and coordinate conventions when deriving the changed sequence; the anchor
+base is not part of the deleted or inserted payload. Symbolic INS requires actual
+inserted sequence from a configured INFO field or an explicit sequence mapping;
+SVLEN alone is insufficient. Reject REF mismatches, ambiguous sequence policies,
+unsupported breakends, or missing insertion payloads with a structured reason. Do
+not invent sequence and call it the known allele.
+
+### Generated Insertion Payloads
+
+Inline and generated insertions take an explicit sequence, a copy of a reference
+interval, or seeded random sequence. Record which one was used and mark the event
+synthetic. These sources behave differently: random sequence has no mapping target,
+while a reference copy can produce split or supplementary alignments to its donor.
+
+Later add tandem duplication, inversion, BND pairs, and compound or nearby alleles
+with explicit sequence and topology construction. Unsupported cases are reported
+skips, never passes.
+
+## Simulation
+
+1. Resolve the event against the FASTA and validate its sequence and lengths.
+2. Fetch enough flanking context for read length, the fragment-size tail, and
+   breakpoint uncertainty. Expand context for a deletion's span. Bound allocation;
+   report an unsupported large case rather than truncating the allele.
+3. Build reference and alternate haplotypes and an independent haplotype-to-reference
+   coordinate map.
+4. Sample fragments with equal per-base intensity on the two haplotypes, so that
+   30x gives about 15x from each haplotype in unchanged flanks. Different haplotype
+   lengths need not yield equal fragment counts. Do not force exactly half of the
+   fragments at a breakpoint to be alternate.
+5. Sample both read ends using the profile's orientation, then apply base errors.
+
+The default profile is 2x150 bp FR pairs at 30x, with a fragment-size distribution
+that has realistic tails. A single fixed TLEN cannot exercise PE boundary behavior.
+A 10 kb context at 30x is about 1,000 pairs.
+
+### Base Errors
+
+Apply independent uniform substitutions at 1/500 per base, separately to each read
+of a pair, so overlapping mates can disagree. Every base gets quality Q27, which
+corresponds to that error rate. There are no sequencing indels or cycle-dependent
+errors yet. The rate is a profile setting; `0` remains available for debugging.
+
+### Randomness
+
+Derive each case's RNG from `hash(case identity, seed)`, never from a shared stream,
+so adding or removing a case cannot change another. Use separate substreams for
+fragment placement and base errors, so changing the error rate compares the same
+fragments.
+
+### Provenance
+
+QNAMEs are opaque, unique IDs. Fragment origin (haplotype, position, whether it is
+informative for the event) lives in a side table owned by the harness and keyed by
+QNAME. Production code therefore has no route to truth through read names.
+
+## Alignment
+
+`bwa-mem3-rs` lives in a **harness-only crate**. The caller library and shipped
+binary must not depend on it, so caller rebuilds do not recompile its vendored C++.
+Pin its version, and record the crate version and alignment options in every case.
+
+Align each case with one single-threaded `align_batch` call, in sampling order, and
+parallelize across cases. bwa-mem3 breaks ties using read ordinals, so one batch per
+case keeps a case's alignments independent of the rest of the panel and of worker
+count.
+
+### Insert-Size Model
+
+Never let `align_batch` estimate the model from a case: about 1,000 pairs is small,
+the count varies by case, and an SV can skew it. Instead, once per index and profile:
+
+1. Simulate a null pilot from random locations within the index scope.
+2. Run `estimate_pestat` on it and keep the result with the index.
+3. Pass that model as `pestat_in` for every case.
+
+The aligner's model is separate from the library model given to the caller. Record
+both as supplied values. Test the caller's in-stream bootstrap separately.
+
+### Preparing Records For The Caller
+
+The crate returns packed BAM records in pair order. The harness then:
+
+- coordinate-sorts them and builds a header matching the index scope
+- adds the read-group information the caller's library mapping requires
+- optionally fills in mate tags, as a profile setting
+
+The crate deliberately does not emit `MQ`. Run with mate tags absent by default, and
+with them filled in as a second profile, so both mate-reconciliation paths are
+tested. At first integration, check which tags are actually emitted, including `SA`,
+`MC`, and `RG`, and record the result here.
+
+Decode these records with the same code that reads real files. Include a small test
+that writes a real BAM and confirms that the file path gives the same calls.
+
+## Index Scope
+
+Scope selects which contigs the aligner can see:
+
+```text
+--contigs chr19              one contig (default for fast iteration)
+--contigs chr19,chr22        a list, required for interchromosomal cases
+--contigs each               each contig in turn, one index in memory at a time
+--contigs all                the whole genome
+```
+
+Rules:
+
+- A scope contains **whole contigs** with unchanged names, so VCF coordinates need
+  no translation.
+- Each scope has its own FASTA and index. Include the contigs and a content hash in
+  the filename, such as `GRCh38.chr19.<hash>.fa`. Shared-memory segments are keyed
+  by basename, so two different `chr19.fa` files would otherwise collide.
+- The caller receives the scope's FASTA as its reference.
+- The crate cannot build indexes. `bwa-mem3 index` is an explicit setup step, and
+  a missing index is a clear error with the command to run.
+- A case outside the scope is a skip with a reason, including a BND whose partner
+  contig is not in the scope.
+- Before loading, compare the index size with available memory, and report a
+  shortfall rather than risking the machine running out of memory.
+
+### What Scope Changes
+
+A contig-limited index gives different alignments from a whole-genome index:
+
+- Reads with paralogs on other contigs look uniquely mapped, which inflates MAPQ
+  and makes false-positive rates optimistic.
+- An insertion's donor copy may be absent, so split reads become clips or unmapped
+  mates, and the evidence mix shifts.
+- Interchromosomal events cannot be tested on a single contig.
+- Individual contigs are not representative; chr19, for example, is unusually rich
+  in Alus and genes.
+
+So scope is part of a case's identity. Never mix scopes in one aggregate, and label
+every report with its scope. `each` reports per-contig results, and its total is
+still labeled as contig-limited rather than whole-genome. Periodically run the same
+panel against the whole genome to measure the difference.
+
+### Keeping The Index Available
+
+Each caller rebuild ends the process, so an index held only in that process does not
+survive the edit loop. In order of preference:
+
+1. Reload per run. This is likely fast enough for one contig once its files are in
+   the page cache.
+2. Stage the index in shared memory, which `BwaIndex::load` attaches to automatically.
+3. Build a long-lived alignment service only if measurements justify it.
+
+Report index load time separately from case time.
+
+## Production API Boundary
+
+Extraction and calling are library functions, conceptually:
+
+```text
+extract_evidence(alignment_records, reference, extraction_config,
+                 optional_library_models) -> observations + diagnostics
+call_from_evidence(observations, reference, calling_config) -> calls + diagnostics
+run_case(aligner, case, profile, seed) -> case_result
+```
+
+The CLI uses the same functions. A supplied library model lets a small case exercise
+size-discordance without thousands of calibration pairs; record that it was supplied.
+
+The caller receives alignments, reference, configuration, and optional library
+parameters. It does **not** receive the expected breakpoint, SV type, ALT allele,
+expected evidence, or a truth-seeded candidate. The harness may restrict the input
+to a broad simulated region; production code must still discover the event inside
+it. Keep truth interpretation, simulation, and evaluation independent of extraction
+and calling, with no shared coordinate-conversion code.
+
+## Evaluation
+
+Return structured results suitable for a script or agent:
+
+- resolved event, requested genotype, source, scope, profile, and seed
+- matched truth, missed truth, extra calls, unresolved candidates, and skip reasons
+- breakpoint error, type and length agreement, and sequence agreement when applicable
+- unique-fragment counts, and time by phase: simulate, align, prepare, extract, call,
+  evaluate
+
+### Attributing Each Miss
+
+Real alignment adds a new way to lose evidence, so the report must separate aligner
+behavior from caller behavior. Using the side table, track informative fragments
+through each stage, and label a miss with the **first stage that lost it**:
+
+```text
+simulated -> aligned near origin -> observation emitted -> in the candidate
+          -> typed correctly -> passed filters -> matched truth
+```
+
+Also report evidence from fragments that cannot support the event: observations from
+reference-haplotype fragments, and any observation in a null. A case with no
+informative fragments is reported as uninformative, never as a pass or a miss.
+
+### Matching
+
+Use explicit configurable matching rules. Precise DEL/INS cases can require exact
+canonical breakpoints and lengths; microhomology and imprecise PE cases need declared
+tolerances or allele-equivalent sequence comparison. Match calls to truth one-to-one,
+so duplicate calls cannot all count as true positives. Compare inserted sequence when
+available. Score extra calls anywhere in the evaluated context, with a declared
+exclusion at simulation edges. Distinguish context-boundary truncation from caller
+failure.
+
+### Exact Fixtures And Sweeps
+
+Do not require every stochastic case to produce a call. Exact count assertions belong
+to informative seeded fixtures; recall curves come from sweeps across seeds, depths,
+and sizes. The initial caller's missing GT is expected, not a heterozygous-genotype
+failure.
+
+## Agent Iteration Loop
+
+Provide one command, with names provisional:
+
+```text
+sv-harness run --reference GRCh38.fa --contigs chr19 --sites known.vcf \
+    --site-id example --seed 7 --depth 30 --out case-dir
+sv-harness run --reference GRCh38.fa --contigs chr19 \
+    --event DEL:chr19:1000000:500 --seed 7 --out case-dir
+sv-harness run --reference GRCh38.fa --contigs chr19 \
+    --generate DEL,INS --sizes 50-5000 --cases 100 --seed 7 --out panel-dir
+```
+
+Each run prints its phase, cases completed, and elapsed time as it goes, then one
+screen of results: counts by type and size, misses by stage, and extra calls in
+events and nulls. It writes JSON and exits nonzero when an asserted case fails.
+
+The loop is: reproduce a case, inspect its evidence and candidates, change the
+production function, rerun the case and its null, then run a small fixed panel.
+Broaden to more seeds, sizes, and scopes only when the change warrants it. Keep
+representative failures as regression cases, and compare changes on the same saved
+profiles and seeds.
+
+Failing cases save their result JSON, exact command and profile, BAM, side table,
+calls VCF, and evidence and candidate tables. Replay in two ways: from the saved BAM,
+which needs no aligner or index, and from the seed, which regenerates the BAM. An
+aligner upgrade can change regenerated alignments, which is why the BAM is saved.
+
+## Fixtures Without The Aligner
+
+An aligner cannot be relied on to produce an exact record, such as a 49 versus 50 bp
+CIGAR operation. Keep small hand-written alignment records for those boundaries, as
+listed in [extraction-rules.md](extraction-rules.md), plus hand-checked coordinate
+fixtures for 1-based VCF anchors, reverse strands, and contig edges. They run with no
+index, and they catch convention mistakes shared by the simulator and caller.
+
+## Build Order
+
+1. VCF and FASTA event resolution, with hand-checked DEL and INS fixtures.
+2. Scope FASTA and index handling, `bwa-mem3-rs` integration, and the insert-size
+   pilot; confirm which tags the aligner emits.
+3. Fragment sampling, base errors, side table, and record preparation.
+4. Evaluation and miss attribution, checked with a null caller that emits nothing
+   and an oracle that emits the truth.
+5. Inline and generated cases, matching nulls, and failure replay.
+6. The first production caller slice, run through all of the above.
+7. Added evidence profiles and SV topologies, and whole-genome comparison runs.
+
+## Deferred
+
+Add these when a measured need appears, not before:
+
+- background SNPs and small indels
+- sequencing indels and empirical error profiles
+- duplicate, QC-fail, and adapter artifacts
+- a persistent BAM cache or alignment service
+- germline, somatic, and cohort profiles and metrics
+
+Keep the harness small. Its priority is fast, truthful feedback on the same functions
+that process real alignments, not a general read simulator or a workflow engine.
