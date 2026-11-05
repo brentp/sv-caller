@@ -604,6 +604,21 @@ fn two_sided_insertions(
                     && right.tid == left.tid
                     && (right.pos - left.pos).abs() <= window
             })
+            .filter(|&r| {
+                let right = &clusters[r];
+                if let Some(seq) = assemble_insertion(
+                    &consensus[l],
+                    &consensus[r],
+                    config.insertion_min_overlap as usize,
+                ) {
+                    return seq.len() as i64 - (right.pos - left.pos)
+                        >= i64::from(config.min_sv_len);
+                }
+                let left_support: BTreeSet<_> = left.clips.iter().map(|c| c.frag).collect();
+                let right_support: BTreeSet<_> = right.clips.iter().map(|c| c.frag).collect();
+                left_support.len() >= config.min_support as usize
+                    && right_support.len() >= config.min_support as usize
+            })
             .min_by_key(|&r| ((clusters[r].pos - left.pos).abs(), r));
         let Some(r) = found else {
             continue;
@@ -614,6 +629,18 @@ fn two_sided_insertions(
             &consensus[r],
             config.insertion_min_overlap as usize,
         );
+        // With no complete allele to validate, each flank must independently have
+        // enough fragments. Two isolated clips on opposite sides are not two-sided
+        // support for an insertion, even though their union has two fragments.
+        if seq.is_none() {
+            let left_support: BTreeSet<_> = left.clips.iter().map(|c| c.frag).collect();
+            let right_support: BTreeSet<_> = right.clips.iter().map(|c| c.frag).collect();
+            if left_support.len() < config.min_support as usize
+                || right_support.len() < config.min_support as usize
+            {
+                continue;
+            }
+        }
         // A resolved payload replaces the interval between the two anchors. When
         // they overlap, that reference interval is duplicated before the payload.
         // Ignoring either span biases the reported insertion length.
@@ -839,6 +866,128 @@ mod tests {
             &mut out,
         );
         out.remove(0)
+    }
+
+    #[test]
+    fn unknown_insertions_need_independent_support_on_each_clip_flank() {
+        use crate::evidence::Clip;
+        let clips = [
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: vec![b'A'; 60],
+                frag: 1,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: vec![b'T'; 60],
+                frag: 2,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: vec![b'A'; 60],
+                frag: 3,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: vec![b'T'; 60],
+                frag: 4,
+            },
+        ];
+        let call = |clips: &[Clip]| {
+            let clusters = cluster_clips(clips, 0);
+            let consensus = clusters
+                .iter()
+                .map(ClipCluster::consensus)
+                .collect::<Vec<_>>();
+            let mut out = Vec::new();
+            two_sided_insertions(
+                &clusters,
+                &consensus,
+                &[0, 1],
+                &Config::default(),
+                &lib(),
+                &mut out,
+            );
+            out
+        };
+        assert!(call(&clips[..2]).is_empty());
+        let out = call(&clips);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].inserted, None);
+        assert_eq!(out[0].fragments.len(), 4);
+        let duplicates = [
+            clips[0].clone(),
+            clips[0].clone(),
+            clips[1].clone(),
+            clips[1].clone(),
+        ];
+        assert!(call(&duplicates).is_empty());
+    }
+
+    #[test]
+    fn weak_nearest_clip_does_not_hide_a_supported_opposing_cluster() {
+        use crate::evidence::Clip;
+        let clips = [
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: vec![b'A'; 60],
+                frag: 1,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: vec![b'A'; 60],
+                frag: 2,
+            },
+            Clip {
+                tid: 0,
+                pos: 1010,
+                side: Side::Right,
+                seq: vec![b'T'; 60],
+                frag: 3,
+            },
+            Clip {
+                tid: 0,
+                pos: 1040,
+                side: Side::Right,
+                seq: vec![b'T'; 60],
+                frag: 4,
+            },
+            Clip {
+                tid: 0,
+                pos: 1040,
+                side: Side::Right,
+                seq: vec![b'T'; 60],
+                frag: 5,
+            },
+        ];
+        let clusters = cluster_clips(&clips, 0);
+        let consensus = clusters
+            .iter()
+            .map(ClipCluster::consensus)
+            .collect::<Vec<_>>();
+        let mut out = Vec::new();
+        two_sided_insertions(
+            &clusters,
+            &consensus,
+            &[0, 1, 2],
+            &Config::default(),
+            &lib(),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].fragments, BTreeSet::from([1, 2, 4, 5]));
     }
 
     #[test]

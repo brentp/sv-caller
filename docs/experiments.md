@@ -315,3 +315,23 @@ VCFs were regenerated; their REF lengths, ALT payloads and net SVLEN values agre
 with the internal calls, and every file parses with bcftools. No held-out failure
 was used to choose a calling rule. All 139 workspace tests and all-target clippy
 checks pass. This corrects exported alleles, not an observed recall increase.
+
+## Independent Support For Unknown-Length Clip Insertions
+
+A position-only insertion had no allele to fit but could pass with one fragment
+on each opposing flank. Require the usual fragment minimum independently on each
+flank when the sequence is unresolved. A resolvable clip join can still be proposed
+from a weaker individual flank because the complete allele must pass whole-read
+validation. Skip ineligible opposing clusters before choosing the nearest pair.
+
+Measured against a10: chr19 matches 551 -> 543 and extras 234 -> 215; chr20 matches
+456 -> 451 and extras 210 -> 194. All 907 known-length matches across both contigs
+are retained. Null calls remain 1/0. Combined scored precision rises from 69.35%
+to 70.80%, with 13 fewer net position-only matches and 35 fewer event extras.
+The standalone symmetric-support experiment was 543/215 and 450/193; considering
+other eligible opposing clusters changes the held-out aggregate by +1 match/+1 extra.
+
+The caller still uses soft clips without SA tags. No match tolerance, null case or
+hard event is removed. Details and the Manta comparison are in specificity.md.
+Both terminal-seed broadening experiments and an ungapped reference-preference
+check were measured and not retained because development results did not improve.
