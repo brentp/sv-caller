@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Time a caller on exported BAMs without simulation/alignment; preserve VCF hashes."""
+import argparse
+import concurrent.futures
+import csv
+import hashlib
+import json
+from pathlib import Path
+import resource
+import subprocess
+import time
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--caller', type=Path, required=True)
+    p.add_argument('--export', dest='export_dir', type=Path, required=True)
+    p.add_argument('--reference', type=Path, required=True)
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--jobs', type=int, default=4)
+    p.add_argument('--insert-median', type=float, default=350)
+    p.add_argument('--insert-sigma', type=float, default=50)
+    p.add_argument('--read-length', type=int, default=150)
+    args = p.parse_args()
+    if args.jobs < 1:
+        p.error('--jobs must be positive')
+    with (args.export_dir / 'batches.tsv').open() as f:
+        entries = list(csv.DictReader(f, delimiter='\t'))
+    if not entries:
+        p.error('the export has no cases')
+    args.out.mkdir(parents=True, exist_ok=True)
+    args.caller = args.caller.resolve()
+    usage0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    start = time.monotonic()
+
+    def run(entry):
+        bam = args.export_dir / entry['bam']
+        if hashlib.sha256(bam.read_bytes()).hexdigest() != entry['sha256']:
+            raise ValueError(f'BAM checksum mismatch: {bam}')
+        out = args.out / (entry['tag'] + '.vcf')
+        command = [str(args.caller), 'call', '--bam', str(bam),
+                   '--reference', str(args.reference), '--out', str(out),
+                   '--insert-median', str(args.insert_median),
+                   '--insert-sigma', str(args.insert_sigma),
+                   '--read-length', str(args.read_length)]
+        before = time.monotonic()
+        result = subprocess.run(command, capture_output=True, text=True)
+        elapsed = time.monotonic() - before
+        if result.returncode:
+            raise RuntimeError(f"{entry['case_id']}: {result.stderr}")
+        data = out.read_bytes()
+        records = [line.split(b'\t') for line in data.splitlines()
+                   if line and not line.startswith(b'#')]
+        return {'case_id': entry['case_id'], 'seconds': elapsed,
+                'calls': len(records), 'passing': sum(r[6] == b'PASS' for r in records),
+                'vcf_sha256': hashlib.sha256(data).hexdigest()}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as executor:
+        cases = list(executor.map(run, entries))
+    usage1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    report = {'caller': str(args.caller), 'caller_sha256': hashlib.sha256(args.caller.read_bytes()).hexdigest(),
+              'reference': str(args.reference.resolve()),
+              'manifest_sha256': hashlib.sha256((args.export_dir / 'batches.tsv').read_bytes()).hexdigest(),
+              'jobs': args.jobs, 'insert_median': args.insert_median,
+              'insert_sigma': args.insert_sigma, 'read_length': args.read_length,
+              'wall_seconds': time.monotonic() - start,
+              'child_cpu_seconds': usage1.ru_utime + usage1.ru_stime - usage0.ru_utime - usage0.ru_stime,
+              'case_count': len(cases), 'passing_calls': sum(c['passing'] for c in cases),
+              'cases': cases}
+    (args.out / 'benchmark.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(json.dumps({k: v for k, v in report.items() if k != 'cases'}, indent=2))
+
+
+if __name__ == '__main__':
+    main()

@@ -68,3 +68,29 @@ not a direct call-to-call overlap or a sequence-concordance score.
 The broader benchmark-like comparison uses 500 bp and 30% size. Extra calls in event
 windows and null windows remain visible alongside recall. Perfect nulls under this
 simulation would not establish precision on real reads.
+
+## Measure caller time without alignment
+
+Use the exported BAMs directly when measuring an implementation change. Preserve
+both caller binaries, then run them sequentially with the same worker count:
+
+```bash
+python3 scripts/benchmark-cached.py --caller "$CALLER_BEFORE" \
+  --export "$EXPORT" --reference "$SCOPE_FASTA" --jobs 4 \
+  --out .sv-harness/benchmarks/before/chr19
+python3 scripts/benchmark-cached.py --caller "$CALLER_AFTER" \
+  --export "$EXPORT" --reference "$SCOPE_FASTA" --jobs 4 \
+  --out .sv-harness/benchmarks/after/chr19
+```
+
+The JSON includes the input manifest and binary hashes, library parameters,
+wall time, total child-process CPU time, and each case's VCF hash and passing-call
+count. CPU time includes caller startup, BAM decoding and VCF output, but excludes
+simulation, alignment and the parent process's checksum work. Per-case wall time
+includes time waiting for CPU. Use an otherwise idle machine and repeated runs for
+small effects; these figures are not a statistical confidence interval. Identical
+VCF hashes give a stronger optimization check than unchanged aggregate recall.
+
+This is a performance runner, not a replacement for the truth-scored panel. It
+must not be used to select region-specific production rules. Library defaults are
+350 +/- 50 and 150-base reads; supply the corresponding flags for a different panel.
