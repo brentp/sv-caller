@@ -97,7 +97,8 @@ pub struct Config {
     pub asm_merge_gap: usize,
     /// Fewest unique fragments for a call to pass.
     pub min_support: u32,
-    /// Fewest unique fragments for a call supported only by discordant pairs.
+    /// Fewest unique fragments for a pair-only candidate to clear LowSupport.
+    /// A sequence-supported junction is still needed for the call to pass.
     pub min_pe_only_support: u32,
 }
 

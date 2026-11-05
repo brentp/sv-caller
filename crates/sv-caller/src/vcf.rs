@@ -20,6 +20,7 @@ const HEADER: &str = "\
 ##INFO=<ID=CL,Number=1,Type=Integer,Description=\"Clip observations\">
 ##INFO=<ID=AS,Number=1,Type=Integer,Description=\"Assembly supporting fragments\">
 ##FILTER=<ID=SmallEvent,Description=\"Net size is below the configured SV minimum\">
+##FILTER=<ID=UnresolvedJunction,Description=\"Pair-span candidate lacks a sequence-supported junction\">
 ##FILTER=<ID=LowSupport,Description=\"Too few unique supporting fragments\">
 ##FILTER=<ID=NoAltSupport,Description=\"Too few reads prefer this allele to the reference\">
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">

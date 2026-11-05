@@ -55,3 +55,30 @@ multi-fragment clip clusters only. Neither increased primary matches or improved
 extras on the development panel, so neither is retained. Requiring a reference
 preference at the existing ungapped read diagonals also changed no matches or
 extras and added work; that experiment is not retained.
+
+## Sequence-Supported Junction Filter
+
+Pair spans still nominate regions and support calls, but a pair-only cluster does
+not establish a sample junction. Such records now carry `UnresolvedJunction` and
+remain in the VCF/candidate table rather than passing by default. Soft-clip
+realignment, opposing supported clips, CIGAR evidence or assembly can establish
+the junction; an SA/split-read tag is not required.
+
+Relative to the independent-flank version, this removes 45 event extras and the
+sole null call, while losing one imprecise primary match on chr20. No exact or
+haplotype-equivalent match is lost. The final >=50 bp result is:
+
+| Metric across both contigs | Current | Manta |
+|---|---:|---:|
+| Matched events / 1,790 | 993 | 538 |
+| Known-length matches | 906 | 484 |
+| Extra event-window calls | 364 | 94 |
+| Null windows with calls / 1,790 | 0 | 0 |
+| Scored precision | 73.18% | 85.13% |
+| Event windows with extras | 329 | 91 |
+| Excluded edge/outside calls | 304 | 16 |
+
+Overall event extras fall 444 -> 364, an 18.0% reduction. Exact matches remain 874;
+there are 13 fewer net position-only matches and one fewer imprecise known-size
+match. Manta remains more specific, with about 3.9 times fewer event extras. Observed
+null-window FPR is now zero for both callers; it remains a limited simulation check.

@@ -335,3 +335,20 @@ The caller still uses soft clips without SA tags. No match tolerance, null case 
 hard event is removed. Details and the Manta comparison are in specificity.md.
 Both terminal-seed broadening experiments and an ungapped reference-preference
 check were measured and not retained because development results did not improve.
+
+## Keep Pair-Only Hypotheses Without Passing Unresolved Junctions
+
+The remaining null FP was a deletion supported only by a three-fragment discordant
+pair cluster. Across the unchanged panels, pair-only imprecise records accounted for
+46 scored extras (including that null) and one primary match. Keep these observations
+for assembly, attachment and inspection, but require a sequence-supported junction
+before assigning PASS. Add an explicit UnresolvedJunction filter rather than erasing
+the candidates or requiring a split-read tag.
+
+Against independent clip support, chr19 remains at 543 matches while event extras
+fall 215 -> 190 and nulls 1 -> 0. Chr20 changes 451 -> 450 matches and extras
+194 -> 174, with nulls still zero. The single lost match was imprecise. Combined
+scored precision rises 70.80% -> 73.18%; all exact/equivalent matches are retained.
+Against the start of this iteration, event extras fall 444 -> 364 and primary
+matches 1,007 -> 993. The tradeoff is 13 net position-only matches and one imprecise
+known-size match. This is accepted for improved specificity, not hidden as a gain.

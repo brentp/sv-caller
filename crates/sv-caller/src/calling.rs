@@ -338,6 +338,12 @@ fn apply_filters(c: &mut Candidate, config: &Config) {
     if support < min {
         c.filters.push("LowSupport");
     }
+    // Pair spans nominate an interval, but do not establish a sample junction.
+    // Keep these candidates for assembly and inspection rather than treating an
+    // unvalidated fragment-length cluster as a passing variant.
+    if !c.precise && c.kind != Kind::Unresolved {
+        c.filters.push("UnresolvedJunction");
+    }
     // A duplication this long is not an insertion of known bases, and without its
     // sequence it cannot be tested. Reads usually reach it by mapping to a distant copy.
     if c.duplicated
@@ -1111,7 +1117,10 @@ mod tests {
         assert_eq!(only_two.len(), 1);
         assert!(!only_two[0].precise);
         apply_filters(&mut only_two[0], &config);
-        assert_eq!(only_two[0].filters, vec!["LowSupport"]);
+        assert_eq!(
+            only_two[0].filters,
+            vec!["LowSupport", "UnresolvedJunction"]
+        );
 
         let mut three = Vec::new();
         attach_or_cluster_pairs(
@@ -1120,7 +1129,14 @@ mod tests {
             &config,
             &library,
         );
+        let mut resolved = three[0].clone();
         apply_filters(&mut three[0], &config);
-        assert!(three[0].filters.is_empty());
+        assert_eq!(three[0].filters, vec!["UnresolvedJunction"]);
+        // A soft-clip realignment can supply the junction; a split-read tag is not needed.
+        resolved.precise = true;
+        resolved.sources.insert(Source::Realigned, 2);
+        resolved.alt_support = Some(2);
+        apply_filters(&mut resolved, &config);
+        assert!(resolved.filters.is_empty());
     }
 }
