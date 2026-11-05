@@ -64,6 +64,12 @@ pub struct PanelSummary {
     pub false_observations: u32,
     pub truncated_contexts: u32,
     pub timing: Timing,
+    pub match_classes: BTreeMap<String, u32>,
+    /// Informative fragments observed by each evidence family, and those simulated.
+    pub observed_by_source: BTreeMap<String, u32>,
+    pub informative_fragments: u64,
+    /// Events a typical SV benchmark would count: see `Evaluation`.
+    pub benchmark_like_matches: u32,
     pub by_stratum: BTreeMap<String, Stratum>,
     pub by_context: BTreeMap<String, Stratum>,
     /// False signal in null cases, a floor for what a caller must reject.
@@ -117,6 +123,15 @@ impl PanelReport {
                         continue;
                     }
                     s.events += 1;
+                    if let Some(class) = e.match_class {
+                        let label = format!("{class:?}").to_lowercase();
+                        *s.match_classes.entry(label).or_default() += 1;
+                    }
+                    s.benchmark_like_matches += u32::from(e.benchmark_like_match);
+                    s.informative_fragments += u64::from(e.funnel.simulated);
+                    for (source, n) in &e.observed_by_source {
+                        *s.observed_by_source.entry(source.clone()).or_default() += n;
+                    }
                     s.extra_in_events += e.extra_calls.len() as u32;
                     let outcome = e.outcome.unwrap_or(Outcome::Uninformative);
                     *s.outcomes.entry(outcome.as_str().to_owned()).or_default() += 1;
@@ -208,6 +223,29 @@ impl PanelReport {
             }
         }
 
+        if !s.match_classes.is_empty() {
+            let _ = write!(o, "\nmatches by class:");
+            for (k, n) in &s.match_classes {
+                let _ = write!(o, " {k} {n}");
+            }
+            let _ = writeln!(o);
+        }
+        if s.events > 0 {
+            let _ = writeln!(
+                o,
+                "benchmark-like matches (500 bp, 30% size; not the primary score): {} of {}",
+                s.benchmark_like_matches, s.events
+            );
+        }
+        if !s.observed_by_source.is_empty() && s.informative_fragments > 0 {
+            let _ = write!(o, "informative fragments observed by source:");
+            for (k, n) in &s.observed_by_source {
+                let pct = 100.0 * f64::from(*n) / s.informative_fragments as f64;
+                let _ = write!(o, " {k} {pct:.1}%");
+            }
+            let _ = writeln!(o);
+        }
+
         let _ = writeln!(o, "\nextra calls");
         let _ = writeln!(o, "  in events {:>6}", s.extra_in_events);
         let _ = writeln!(
@@ -265,6 +303,94 @@ impl PanelReport {
             "results are specific to scope {}; do not combine across scopes",
             self.scope
         );
+        o
+    }
+}
+
+/// How two runs of the same panel differ.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    pub gained: Vec<String>,
+    pub lost: Vec<String>,
+    pub extra_added: Vec<String>,
+    pub extra_removed: Vec<String>,
+    pub missing_from_new: u32,
+    pub missing_from_base: u32,
+}
+
+impl PanelReport {
+    /// Compare this report (the baseline) with `new`, case by case.
+    pub fn compare(&self, new: &PanelReport) -> Comparison {
+        let index = |r: &PanelReport| -> BTreeMap<String, (bool, usize)> {
+            r.results
+                .iter()
+                .filter_map(|c| {
+                    let e = c.evaluation()?;
+                    Some((
+                        c.case.id.clone(),
+                        (e.outcome == Some(Outcome::Matched), e.extra_calls.len()),
+                    ))
+                })
+                .collect()
+        };
+        let (a, b) = (index(self), index(new));
+        let mut d = Comparison::default();
+        for (id, &(matched, extra)) in &a {
+            let Some(&(new_matched, new_extra)) = b.get(id) else {
+                d.missing_from_new += 1;
+                continue;
+            };
+            if !matched && new_matched {
+                d.gained.push(id.clone());
+            }
+            if matched && !new_matched {
+                d.lost.push(id.clone());
+            }
+            if new_extra > extra {
+                d.extra_added.push(id.clone());
+            }
+            if new_extra < extra {
+                d.extra_removed.push(id.clone());
+            }
+        }
+        d.missing_from_base = b.keys().filter(|k| !a.contains_key(*k)).count() as u32;
+        d
+    }
+}
+
+impl Comparison {
+    /// One screen describing the difference, with up to `show` case IDs per list.
+    pub fn render(&self, base: &PanelSummary, new: &PanelSummary, show: usize) -> String {
+        let matched = |s: &PanelSummary| s.outcomes.get("matched").copied().unwrap_or(0);
+        let mut o = String::new();
+        let _ = writeln!(
+            o,
+            "matched {} -> {} of {}   extra in events {} -> {}   extra in nulls {} -> {}",
+            matched(base),
+            matched(new),
+            new.events,
+            base.extra_in_events,
+            new.extra_in_events,
+            base.extra_in_nulls,
+            new.extra_in_nulls
+        );
+        let mut list = |name: &str, v: &[String]| {
+            let _ = writeln!(o, "{name}: {}", v.len());
+            for id in v.iter().take(show) {
+                let _ = writeln!(o, "  {id}");
+            }
+        };
+        list("gained", &self.gained);
+        list("lost", &self.lost);
+        list("cases with more extra calls", &self.extra_added);
+        list("cases with fewer extra calls", &self.extra_removed);
+        if self.missing_from_new + self.missing_from_base > 0 {
+            let _ = writeln!(
+                o,
+                "WARNING: panels differ ({} only in base, {} only in new); this is not a like-for-like comparison",
+                self.missing_from_new, self.missing_from_base
+            );
+        }
         o
     }
 }

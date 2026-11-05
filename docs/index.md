@@ -18,6 +18,7 @@ caller release.**
 |---|---|
 | [caller-design.md](caller-design.md) | Authoritative scope, shared evidence model, bounded state, pass budget, and extension boundaries |
 | [implementation-plan.md](implementation-plan.md) | Small end-to-end milestones, acceptance criteria, and benchmark-driven extensions |
+| [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [testing-harness.md](testing-harness.md) | Known, inline, or generated events to heterozygous simulated reads aligned on request, production-function tests, fixed-seed agent iteration, and failure replay |
 | [signal-extraction.md](signal-extraction.md) | One-scan extraction, in-stream calibration, temporary storage, and shared targeted follow-up |
 | [extraction-rules.md](extraction-rules.md) | Concrete extraction defaults, CIGAR indels, SA/mate handling, fragment identity, and boundary cases |

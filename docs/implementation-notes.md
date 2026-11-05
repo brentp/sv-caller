@@ -20,6 +20,17 @@ Preserve fragment membership and explicit missing states in whatever working
 representation is chosen. Start deterministic and serial; profile before adding
 workers or a complex memory-mapped storage layer.
 
+## Crates
+
+`crates/sv-caller` holds the library and the `sv-caller call` binary. It does not depend
+on the harness or the aligner. `crates/sv-harness` holds the harness, and its binary runs
+the caller only through the `Caller` trait.
+
+`wfa2lib-rs` is a path dependency on a local checkout at `../wfa2lib-rs`, which has a
+free-text-start fix. Pin it to a released commit once that fix is published. It is only
+used when `Config::score_alleles` is on, which is off by default; see
+[experiments.md](experiments.md).
+
 ## Deferred Local Assembly And Alignment
 
 The earlier design identified Rust [`debruijn`](https://docs.rs/debruijn/) for local

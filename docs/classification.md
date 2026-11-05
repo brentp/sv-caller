@@ -16,8 +16,11 @@ Initially emit:
 - **BND:** a supported two-anchor adjacency that is interchromosomal or cannot
   yet be represented confidently as a simple event.
 
-Retain clip/OEA-only groups as unresolved candidates in debug output. A one-sided
-pileup alone does not establish INS, its length, or a partner. Duplication and
+Retain one-sided clip/OEA groups as unresolved candidates in debug output. A one-sided
+pileup alone does not establish INS, its length, or a partner. Opposing clips within
+a read length, with bases not on the local reference, do establish an insertion's
+anchors and non-reference payload: call it INS, with length and sequence only if the
+two sides overlap. Duplication and
 inversion typing arrive when their topology tests pass. Depth-only CNVs, TE
 subtyping, assembly, and complex-event reconstruction are optional extensions.
 No repeat database or class-assignment scoring model is needed for initial calls.

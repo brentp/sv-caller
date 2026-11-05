@@ -338,6 +338,8 @@ Measured on an 8-thread laptop with HG002 sites in benchmark regions, at seed 7.
 | Null caller calibration | 0 of 988 matched |
 | CIGAR-only caller (`naive-cigar`) | 11 of 988 matched, all DEL 50-99 bp |
 
+Current caller results are in [experiments.md](experiments.md).
+
 Long CIGAR operations are rare: at most 2.2% of informative fragments in any DEL size
 bin, and none for INS. The first caller slice therefore uses clip, split, and
 discordant-pair evidence alongside CIGAR indels.

@@ -86,6 +86,6 @@ pub use generate::{GeneratorConfig, InsertMode, generate_cases, inline_case};
 pub use harness::{CaseResult, CaseStatus, Harness, Materialized, Progress, RunOptions, Timing};
 pub use profile::{FragmentModel, LibraryModel, MateTags, SimProfile};
 pub use reference::Reference;
-pub use report::{PanelReport, PanelSummary};
+pub use report::{Comparison, PanelReport, PanelSummary};
 pub use scope::{ScopeSpec, ScopedReference};
 pub use sim::{FragmentOrigin, Hap, Region, Relation, SimulatedCase, simulate};

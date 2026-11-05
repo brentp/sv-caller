@@ -1,0 +1,100 @@
+//! Tunable defaults. Each is a general property of the method, never of a site.
+
+/// A library's insert-size model. Supplied in Milestone 1; bootstrapped later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Library {
+    pub median: f64,
+    pub sigma: f64,
+    pub read_len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// Smallest size change reported, in bases.
+    pub min_sv_len: u32,
+    /// Smallest MAPQ for an anchor to count as evidence.
+    pub min_mapq: u8,
+    /// Smallest aligned length beside a CIGAR indel, or of a split segment.
+    pub min_flank: u32,
+    /// Smallest terminal soft clip retained.
+    pub min_clip: u32,
+    /// Discordant-pair threshold, in robust standard deviations above the median.
+    pub pe_z: f64,
+    /// Two precise breakpoints within this distance can be one allele.
+    pub cluster_radius: u64,
+    /// Bases of a clip consensus that must match exactly to place it.
+    pub realign_seed: u32,
+    /// How far from a breakpoint to search for a clip's far side.
+    pub realign_window: u32,
+    /// Largest mismatch fraction for a clip placement.
+    pub realign_max_mismatch: f64,
+    /// Opposing clips can be the two sides of an insertion if they are within this many
+    /// read lengths. An aligner extends each flank into the insert while bases happen
+    /// to match, so the sides can overrun each other, by at most about a read.
+    pub insertion_pair_reads: f64,
+    /// Smallest overlap to join the two sides of an insertion.
+    pub insertion_min_overlap: u32,
+    /// How far an aligner can extend a read past a junction before clipping it. A
+    /// pair's inner edge can overrun a true breakpoint by about this much.
+    pub pair_overrun: i64,
+    /// Same-type candidates this close are treated as one event, in units of the
+    /// median fragment length. One read length of evidence can only place a breakpoint
+    /// so well in a repeat, and a sample rarely has two such events this close.
+    pub locus_window: f64,
+    /// Largest mismatch fraction for a whole read to fit an allele.
+    pub fit_max_mismatch: f64,
+    /// Bases a read must have on each side of a junction to test it.
+    pub fit_min_overhang: u32,
+    /// Test candidates by aligning reads to their alleles with WFA, which tolerates
+    /// gaps, rather than the ungapped fit.
+    pub score_alleles: bool,
+    /// How much better a read must score on an allele than on the reference to support
+    /// it. Two mismatches, so a single sequencing error cannot decide.
+    pub alt_margin: i32,
+    /// Scores at or above this mean a read does not fit a contig at all.
+    pub max_read_score: i32,
+    /// Longest duplicated sequence turned into an allele.
+    pub max_allele_seq: i64,
+    /// Longest repeat unit looked for when deciding whether candidates share a repeat.
+    pub max_repeat_period: usize,
+    /// Longest span between candidates tested for sharing a repeat.
+    pub max_repeat_span: i64,
+    /// Identity at the best period for a span to count as repetitive. Ordinary sequence
+    /// scores about 0.3, while loose low-complexity repeats score about 0.6.
+    pub min_repeat_identity: f64,
+    /// Fewest unique fragments for a call to pass.
+    pub min_support: u32,
+    /// Fewest unique fragments for a call supported only by discordant pairs.
+    pub min_pe_only_support: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            min_sv_len: 50,
+            min_mapq: 20,
+            min_flank: 20,
+            min_clip: 12,
+            pe_z: 4.0,
+            cluster_radius: 10,
+            realign_seed: 18,
+            realign_window: 10_000,
+            realign_max_mismatch: 0.1,
+            insertion_pair_reads: 1.0,
+            insertion_min_overlap: 15,
+            pair_overrun: 30,
+            locus_window: 1.0,
+            fit_max_mismatch: 0.01,
+            fit_min_overhang: 6,
+            score_alleles: false,
+            alt_margin: 8,
+            max_read_score: 150,
+            max_allele_seq: 100_000,
+            max_repeat_period: 200,
+            max_repeat_span: 20_000,
+            min_repeat_identity: 0.5,
+            min_support: 2,
+            min_pe_only_support: 3,
+        }
+    }
+}

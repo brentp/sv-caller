@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sv_harness::{
-    ArtifactPolicy, BwaMem3Aligner, BwaOptions, Caller, Case, CatalogFilter, FragmentModel,
-    GeneratorConfig, Harness, InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport,
-    Reference, Regions, RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection, SimProfile,
-    SiteCatalog, SvKind, generate_cases, inline_case, parse_inline,
+    ArtifactPolicy, BwaMem3Aligner, BwaOptions, Call, CallKind, Caller, CallerError, CallerInput,
+    CallerOutput, CallerTrace, Case, CatalogFilter, FragmentModel, GeneratorConfig, Harness,
+    InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport, Reference, Regions,
+    RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection, SimProfile, SiteCatalog, SvKind,
+    TracedCandidate, TracedObservation, generate_cases, inline_case, parse_inline,
 };
 
 #[derive(Parser)]
@@ -31,6 +32,8 @@ enum Command {
     Run(Box<RunArgs>),
     /// Rerun a caller on a saved case, with no aligner or index.
     Replay(ReplayArgs),
+    /// Compare two saved reports of the same panel.
+    Compare(CompareArgs),
 }
 
 #[derive(Args)]
@@ -57,6 +60,8 @@ struct SetupArgs {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CallerName {
+    /// The production caller.
+    Sv,
     Null,
     Oracle,
     NaiveCigar,
@@ -88,7 +93,7 @@ struct RunArgs {
     #[arg(long, default_value_t = 7)]
     seed: u64,
     /// Which caller to run.
-    #[arg(long, value_enum, default_value = "naive-cigar")]
+    #[arg(long, value_enum, default_value = "sv")]
     caller: CallerName,
 
     /// Known sites from a VCF.
@@ -155,13 +160,24 @@ struct RunArgs {
 }
 
 #[derive(Args)]
+struct CompareArgs {
+    /// Baseline report JSON.
+    base: PathBuf,
+    /// New report JSON.
+    new: PathBuf,
+    /// Case IDs to list per category.
+    #[arg(long, default_value_t = 20)]
+    show: usize,
+}
+
+#[derive(Args)]
 struct ReplayArgs {
     /// A saved case directory.
     case_dir: PathBuf,
     /// The scope's FASTA, if it has moved since the case was saved.
     #[arg(long)]
     reference: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "naive-cigar")]
+    #[arg(long, value_enum, default_value = "sv")]
     caller: CallerName,
 }
 
@@ -182,6 +198,7 @@ fn run(cli: Cli) -> BoxResult<ExitCode> {
         Command::Setup(args) => setup(&args).map(|()| ExitCode::SUCCESS),
         Command::Run(args) => run_cases(&args),
         Command::Replay(args) => replay(&args),
+        Command::Compare(args) => compare(&args),
     }
 }
 
@@ -511,6 +528,7 @@ fn run_scope(
 
     let mut report = match args.caller {
         CallerName::Oracle => harness.run_oracle_panel(&cases, &options)?,
+        CallerName::Sv => harness.run_panel(&cases, &ProductionCaller::default(), &options)?,
         CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
         CallerName::NaiveCigar => {
             harness.run_panel(&cases, &NaiveCigarCaller::default(), &options)?
@@ -521,6 +539,133 @@ fn run_scope(
     Ok(Some(report))
 }
 
+fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
+    let load = |p: &PathBuf| -> BoxResult<PanelReport> {
+        Ok(serde_json::from_reader(std::io::BufReader::new(
+            std::fs::File::open(p)?,
+        ))?)
+    };
+    let (base, new) = (load(&args.base)?, load(&args.new)?);
+    if base.scope != new.scope || base.seed != new.seed || base.profile != new.profile {
+        eprintln!("WARNING: scope, seed or profile differ between these reports");
+    }
+    print!(
+        "{}",
+        base.compare(&new)
+            .render(&base.summary(), &new.summary(), args.show)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs the production caller through the same trait as any other.
+#[derive(Default)]
+struct ProductionCaller {
+    config: sv_caller::Config,
+}
+
+struct HarnessRef<'a>(&'a Reference);
+
+impl sv_caller::RefSource for HarnessRef<'_> {
+    fn fetch(&self, contig: &str, start: u64, end: u64) -> sv_caller::Result<Vec<u8>> {
+        let len = self.0.contig_len(contig).ok_or_else(|| {
+            sv_caller::Error::Invalid(format!("{contig} is not in the reference"))
+        })?;
+        let end = end.min(len);
+        let start = start.min(end);
+        self.0
+            .fetch(contig, start, end)
+            .map_err(|e| sv_caller::Error::Invalid(e.to_string()))
+    }
+}
+
+impl Caller for ProductionCaller {
+    fn name(&self) -> &str {
+        "sv-caller"
+    }
+
+    fn call(&self, input: &CallerInput<'_>) -> Result<CallerOutput, CallerError> {
+        // Through real BAM bytes, so this is the decoding path used for real files.
+        let bytes = input.alignments.to_bam_bytes();
+        let (contigs, records) = sv_caller::bam::read_bam(&bytes[..])?;
+        let library = input
+            .library
+            .ok_or("the harness always supplies a library")?;
+        let library = sv_caller::Library {
+            median: f64::from(library.median),
+            sigma: library.sigma,
+            read_len: library.read_len,
+        };
+        let set = sv_caller::call_records(
+            &records,
+            &contigs,
+            &HarnessRef(input.reference),
+            &self.config,
+            &library,
+        )?;
+        Ok(to_output(&set))
+    }
+}
+
+fn to_output(set: &sv_caller::CallSet) -> CallerOutput {
+    let kind = |k: sv_caller::Kind| match k {
+        sv_caller::Kind::Del => CallKind::Del,
+        sv_caller::Kind::Ins => CallKind::Ins,
+        sv_caller::Kind::Unresolved => CallKind::Other,
+    };
+    let name = |f: u32| String::from_utf8_lossy(&set.evidence.names[f as usize]).into_owned();
+    let e = &set.evidence;
+    let mut observations = Vec::new();
+    let mut add = |frag: u32, source: &str| {
+        observations.push(TracedObservation {
+            qname: name(frag),
+            source: source.to_owned(),
+        });
+    };
+    for j in &e.junctions {
+        add(j.frag, j.source.as_str());
+    }
+    for c in &e.clips {
+        add(c.frag, "clip");
+    }
+    for p in &e.pairs {
+        add(p.frag, "pe");
+    }
+    let candidates = set
+        .candidates
+        .iter()
+        .zip(&set.candidate_calls)
+        .enumerate()
+        .map(|(i, (c, call))| TracedCandidate {
+            id: format!("c{i}"),
+            kind: kind(c.kind),
+            fragments: c.fragments.iter().map(|f| name(*f)).collect(),
+            filters: c.filters.iter().map(|f| (*f).to_owned()).collect(),
+            call: *call,
+        })
+        .collect();
+    let calls = set
+        .calls
+        .iter()
+        .map(|c| Call {
+            contig: c.contig.clone(),
+            start: c.start,
+            end: c.end,
+            kind: kind(c.kind),
+            alt: c.seq.clone(),
+            inserted_len: c.inserted.map(u64::from),
+            support: Some(c.support),
+            filters: c.filters.iter().map(|f| (*f).to_owned()).collect(),
+        })
+        .collect();
+    CallerOutput {
+        calls,
+        trace: Some(CallerTrace {
+            observations,
+            candidates,
+        }),
+    }
+}
+
 fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
     let saved = SavedCase::load(&args.case_dir)?;
     let path = args
@@ -529,6 +674,7 @@ fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
         .unwrap_or_else(|| saved.manifest.scope_fasta.clone());
     let reference = Reference::open(&path)?;
     let caller: Box<dyn Caller> = match args.caller {
+        CallerName::Sv => Box::new(ProductionCaller::default()),
         CallerName::Null => Box::new(NullCaller),
         CallerName::NaiveCigar => Box::new(NaiveCigarCaller::default()),
         CallerName::Oracle => {

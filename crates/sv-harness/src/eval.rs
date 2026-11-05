@@ -5,7 +5,7 @@
 //! alignment is a new way to lose evidence, so aligner behavior has to be
 //! separated from caller behavior.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,9 @@ pub enum MatchClass {
     Equivalent,
     /// Within the declared tolerances.
     Tolerance,
+    /// An insertion at the right place whose call gives no length or sequence. It
+    /// finds the event but does not describe it, so it is reported apart.
+    LengthUnknown,
 }
 
 /// The first place a case's evidence was lost, or how far it got.
@@ -175,6 +178,14 @@ pub struct Evaluation {
     pub edge_calls: Vec<usize>,
     /// Observations from fragments that cannot support the event.
     pub false_observations: Option<u32>,
+    /// Informative fragments with an observation, by evidence family.
+    #[serde(default)]
+    pub observed_by_source: BTreeMap<String, u32>,
+    /// A passing call of the right type within 500 bp and 30% of the size, or of
+    /// unknown size. Similar to common SV benchmark defaults. It is reported beside the
+    /// outcome and does not change it.
+    #[serde(default)]
+    pub benchmark_like_match: bool,
     /// The context was clipped by a contig end.
     pub truncated_context: bool,
 }
@@ -252,6 +263,7 @@ pub fn evaluate(input: &EvalInput<'_>) -> Evaluation {
 
     // Trace stages, counted over informative fragments only.
     let mut false_observations = None;
+    let mut observed_by_source: BTreeMap<String, u32> = BTreeMap::new();
     if let Some(trace) = &input.output.trace {
         let mut observed: HashSet<&[u8]> = HashSet::new();
         let mut false_obs = 0u32;
@@ -270,6 +282,13 @@ pub fn evaluate(input: &EvalInput<'_>) -> Evaluation {
             .map(|f| f.as_bytes())
             .filter(|n| informative_names.contains(n))
             .collect();
+        let mut seen: HashSet<(&str, &[u8])> = HashSet::new();
+        for o in &trace.observations {
+            let name = o.qname.as_bytes();
+            if informative_names.contains(name) && seen.insert((o.source.as_str(), name)) {
+                *observed_by_source.entry(o.source.clone()).or_default() += 1;
+            }
+        }
         funnel.observed = Some(observed.len() as u32);
         funnel.in_candidate = Some(in_candidate.len() as u32);
         false_observations = Some(false_obs);
@@ -310,7 +329,18 @@ pub fn evaluate(input: &EvalInput<'_>) -> Evaluation {
         .truth
         .map(|truth| decide_outcome(truth, &funnel, matched_call, input, rules));
 
+    let benchmark_like_match = input.truth.is_some_and(|t| {
+        calls.iter().filter(|c| c.is_pass()).any(|c| {
+            c.contig == t.contig
+                && c.kind.matches(t.kind())
+                && c.start.abs_diff(t.start) <= 500
+                && c.sv_len()
+                    .is_none_or(|l| (l - t.sv_len()).unsigned_abs() as f64 <= 0.3 * t.size() as f64)
+        })
+    });
+
     Evaluation {
+        benchmark_like_match,
         outcome,
         match_class: best.map(|(c, _, _)| c),
         matched_call,
@@ -323,6 +353,7 @@ pub fn evaluate(input: &EvalInput<'_>) -> Evaluation {
         extra_calls,
         edge_calls,
         false_observations,
+        observed_by_source,
         truncated_context: input.truncated,
     }
 }
@@ -414,11 +445,12 @@ fn classify(
     }
     let dist = call.start.abs_diff(truth.start) + call.end.abs_diff(truth.end);
     let same_alt = call.alt.as_ref().is_none_or(|a| a == &truth.alt);
-    if call.start == truth.start && call.end == truth.end && same_alt {
-        let known = call.sv_len().is_none_or(|l| l == truth.sv_len());
-        if known {
-            return Some((MatchClass::Exact, 0));
-        }
+    if call.start == truth.start
+        && call.end == truth.end
+        && same_alt
+        && call.sv_len() == Some(truth.sv_len())
+    {
+        return Some((MatchClass::Exact, 0));
     }
     if equivalent(call, truth, input) {
         return Some((MatchClass::Equivalent, dist));
@@ -431,7 +463,12 @@ fn classify(
             (rules.size_fraction * truth.size() as f64).max(rules.breakpoint_tolerance as f64);
         (l - truth.sv_len()).unsigned_abs() as f64 <= allowed
     });
-    (within && size_ok).then_some((MatchClass::Tolerance, dist))
+    let class = if call.sv_len().is_some() {
+        MatchClass::Tolerance
+    } else {
+        MatchClass::LengthUnknown
+    };
+    (within && size_ok).then_some((class, dist))
 }
 
 /// True if applying the call to the context gives the same haplotype as the truth.

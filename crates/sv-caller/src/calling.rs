@@ -1,0 +1,811 @@
+//! Clustering observations into candidates, typing them, and applying filters.
+//!
+//! This reads no alignments. It uses observations and local reference sequence, and
+//! every rule applies to all sites alike.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::allele::{ReadScorer, alt_support};
+use crate::bam::Contigs;
+use crate::clips::{ClipCluster, assemble_insertion, cluster_clips, realign};
+use crate::config::{Config, Library};
+use crate::error::Result;
+use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
+use crate::fit::read_fit;
+use crate::reference::RefSource;
+use crate::repeat::best_period_identity;
+
+/// A called type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Del,
+    Ins,
+    /// Evidence for a breakpoint with no resolved type. Never a call.
+    Unresolved,
+}
+
+/// One candidate and its supporting fragments. Unresolved candidates stay here for
+/// inspection even though they produce no call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub kind: Kind,
+    pub tid: i32,
+    pub start: i64,
+    pub end: i64,
+    pub inserted: Option<u32>,
+    pub seq: Option<Vec<u8>>,
+    /// Reference interval present twice in the sample, for overlapping flanks.
+    pub duplicated: Option<(i64, i64)>,
+    /// Bases between overlapping flanks, when known.
+    pub gap_seq: Option<Vec<u8>>,
+    pub fragments: BTreeSet<FragId>,
+    pub sources: BTreeMap<Source, u32>,
+    pub precise: bool,
+    /// Fragments preferring this allele to the reference. `None` if untested.
+    pub alt_support: Option<u32>,
+    /// Mismatches over the reads counted in `alt_support`.
+    pub alt_mismatches: u32,
+    pub filters: Vec<&'static str>,
+}
+
+impl Candidate {
+    pub(crate) fn new(kind: Kind, tid: i32, start: i64, end: i64) -> Self {
+        Self {
+            kind,
+            tid,
+            start,
+            end,
+            inserted: None,
+            seq: None,
+            duplicated: None,
+            gap_seq: None,
+            fragments: BTreeSet::new(),
+            sources: BTreeMap::new(),
+            precise: false,
+            alt_support: None,
+            alt_mismatches: 0,
+            filters: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, frag: FragId, source: Source) {
+        self.fragments.insert(frag);
+        *self.sources.entry(source).or_default() += 1;
+    }
+}
+
+/// A call as written to the VCF. `[start, end)` is replaced; an insertion has
+/// `start == end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SvCall {
+    pub contig: String,
+    pub start: u64,
+    pub end: u64,
+    pub kind: Kind,
+    /// Inserted bases, when observed.
+    pub seq: Option<Vec<u8>>,
+    pub inserted: Option<u32>,
+    pub support: u32,
+    pub sources: BTreeMap<Source, u32>,
+    pub precise: bool,
+    pub filters: Vec<&'static str>,
+}
+
+impl SvCall {
+    pub fn is_pass(&self) -> bool {
+        self.filters.is_empty()
+    }
+}
+
+/// Everything a run produces, including the internals needed to explain a miss.
+#[derive(Debug, Clone, Default)]
+pub struct CallSet {
+    pub calls: Vec<SvCall>,
+    pub candidates: Vec<Candidate>,
+    /// For each candidate, its index in `calls`.
+    pub candidate_calls: Vec<Option<usize>>,
+    pub evidence: Evidence,
+}
+
+/// Run clustering and typing.
+pub fn call_evidence(
+    evidence: Evidence,
+    contigs: &Contigs,
+    reference: &dyn RefSource,
+    config: &Config,
+    library: &Library,
+) -> Result<CallSet> {
+    let name_of = |tid: i32| {
+        usize::try_from(tid)
+            .ok()
+            .and_then(|t| contigs.get(t))
+            .map(|c| c.0.as_str())
+    };
+    let clusters = cluster_clips(&evidence.clips, config.cluster_radius as i64);
+    let consensus: Vec<Vec<u8>> = clusters.iter().map(ClipCluster::consensus).collect();
+
+    // Clips whose far side is on the local reference become junctions.
+    let mut junctions = evidence.junctions.clone();
+    let mut placed = vec![false; clusters.len()];
+    for (i, cluster) in clusters.iter().enumerate() {
+        let Some(contig) = name_of(cluster.tid) else {
+            continue;
+        };
+        if let Some(p) = realign(cluster, &consensus[i], contig, reference, config)? {
+            placed[i] = true;
+            for clip in &cluster.clips {
+                junctions.push(Junction {
+                    tid: cluster.tid,
+                    start: p.start,
+                    end: p.end,
+                    inserted: 0,
+                    seq: None,
+                    source: Source::Realigned,
+                    frag: clip.frag,
+                });
+            }
+        }
+    }
+    for j in &mut junctions {
+        if let Some(contig) = name_of(j.tid) {
+            left_normalize(j, contig, reference)?;
+        }
+    }
+
+    let mut candidates = cluster_junctions(&junctions, config);
+    let rest: Vec<usize> = (0..clusters.len()).filter(|&i| !placed[i]).collect();
+    let used = two_sided_insertions(
+        &clusters,
+        &consensus,
+        &rest,
+        config,
+        library,
+        &mut candidates,
+    );
+    attach_or_cluster_pairs(&mut candidates, &evidence.pairs, config, library);
+    let mut scorer = ReadScorer::new(config.max_read_score);
+    for c in &mut candidates {
+        resolve_duplicated_sequence(c, contigs, reference, config)?;
+        if !c.precise {
+            continue;
+        }
+        let Some(contig) = name_of(c.tid) else {
+            continue;
+        };
+        let fit = if config.score_alleles {
+            alt_support(
+                c,
+                contig,
+                &evidence.reads,
+                reference,
+                &mut scorer,
+                config,
+                library,
+            )?
+        } else {
+            read_fit(c, contig, &evidence.reads, reference, config, library)?
+        };
+        if let Some(fit) = fit {
+            c.alt_support = Some(fit.fragments.len() as u32);
+            c.alt_mismatches = fit.mismatches;
+        }
+    }
+    // In a repeat, evidence for one insertion scatters across the block, because any
+    // copy can absorb the bases. So insertions join if the span between them repeats.
+    let same_repeat = |tid: i32, a: i64, b: i64| {
+        b - a <= config.max_repeat_span
+            && name_of(tid)
+                .and_then(|contig| {
+                    reference
+                        .fetch(contig, a.max(0) as u64, b.max(0) as u64)
+                        .ok()
+                })
+                .is_some_and(|seq| {
+                    best_period_identity(&seq, config.max_repeat_period)
+                        >= config.min_repeat_identity
+                })
+    };
+    let mut candidates = merge_same_locus(candidates, &same_repeat, config, library);
+    for &i in &rest {
+        if !used.contains(&i) {
+            candidates.push(unresolved(&clusters[i]));
+        }
+    }
+
+    for c in &mut candidates {
+        apply_filters(c, config);
+    }
+    candidates.sort_by_key(|c| (c.tid, c.start, c.end, c.kind, c.inserted));
+
+    let mut calls = Vec::new();
+    let mut candidate_calls = Vec::with_capacity(candidates.len());
+    for c in &candidates {
+        if c.kind == Kind::Unresolved {
+            candidate_calls.push(None);
+            continue;
+        }
+        let contig = name_of(c.tid).unwrap_or_default().to_owned();
+        candidate_calls.push(Some(calls.len()));
+        calls.push(SvCall {
+            contig,
+            start: c.start.max(0) as u64,
+            end: c.end.max(c.start).max(0) as u64,
+            kind: c.kind,
+            seq: c.seq.clone(),
+            inserted: c.inserted,
+            support: c.fragments.len() as u32,
+            sources: c.sources.clone(),
+            precise: c.precise,
+            filters: c.filters.clone(),
+        });
+    }
+    Ok(CallSet {
+        calls,
+        candidates,
+        candidate_calls,
+        evidence,
+    })
+}
+
+/// An insertion made of duplicated reference bases has known sequence.
+fn resolve_duplicated_sequence(
+    c: &mut Candidate,
+    contigs: &Contigs,
+    reference: &dyn RefSource,
+    config: &Config,
+) -> Result<()> {
+    let (Some((from, to)), Some(gap)) = (c.duplicated, &c.gap_seq) else {
+        return Ok(());
+    };
+    let Some(contig) = usize::try_from(c.tid).ok().and_then(|t| contigs.get(t)) else {
+        return Ok(());
+    };
+    if to - from > config.max_allele_seq {
+        return Ok(());
+    }
+    let mut seq = reference.fetch(&contig.0, from.max(0) as u64, to.max(0) as u64)?;
+    seq.extend_from_slice(gap);
+    c.seq = Some(seq);
+    Ok(())
+}
+
+fn apply_filters(c: &mut Candidate, config: &Config) {
+    let support = c.fragments.len() as u32;
+    let min = if c.precise {
+        config.min_support
+    } else {
+        config.min_pe_only_support
+    };
+    if support < min {
+        c.filters.push("LowSupport");
+    }
+    // A duplication this long is not an insertion of known bases, and without its
+    // sequence it cannot be tested. Reads usually reach it by mapping to a distant copy.
+    if c.duplicated
+        .is_some_and(|(a, b)| b - a > config.max_allele_seq)
+    {
+        c.filters.push("TooLong");
+    }
+    if c.alt_support.is_some_and(|n| n < config.min_support) {
+        c.filters.push("NoAltSupport");
+    }
+}
+
+/// The net size change of a junction: positive for a gain.
+fn net(j: &Junction) -> i64 {
+    i64::from(j.inserted) - (j.end - j.start)
+}
+
+/// Group precise junctions around a representative, without chaining: each joins
+/// a cluster only if it is close to that cluster's first member.
+fn cluster_junctions(junctions: &[Junction], config: &Config) -> Vec<Candidate> {
+    let radius = config.cluster_radius as i64;
+    let mut sorted: Vec<&Junction> = junctions.iter().collect();
+    sorted.sort_by_key(|j| (j.tid, j.start, j.end, j.inserted, j.frag));
+
+    let mut clusters: Vec<Vec<&Junction>> = Vec::new();
+    // Clusters still within reach of the sweep.
+    let mut open: Vec<usize> = Vec::new();
+    for j in sorted {
+        open.retain(|&i| {
+            let seed = clusters[i][0];
+            seed.tid == j.tid && j.start - seed.start <= radius
+        });
+        let found = open.iter().copied().find(|&i| {
+            let seed = clusters[i][0];
+            let size_gap = (net(seed) - net(j)).abs();
+            (seed.end - j.end).abs() <= radius && size_gap <= radius.max(net(seed).abs() / 10)
+        });
+        match found {
+            Some(i) => clusters[i].push(j),
+            None => {
+                clusters.push(vec![j]);
+                open.push(clusters.len() - 1);
+            }
+        }
+    }
+    clusters.iter().map(|c| candidate_of(c)).collect()
+}
+
+fn candidate_of(group: &[&Junction]) -> Candidate {
+    // Modal placement. The sort before clustering makes ties deterministic.
+    let mut votes: BTreeMap<(i64, i64, u32), u32> = BTreeMap::new();
+    for j in group {
+        *votes.entry((j.start, j.end, j.inserted)).or_default() += 1;
+    }
+    let (&(start, end, inserted), _) = votes
+        .iter()
+        .max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k)))
+        .expect("a cluster is not empty");
+    let modal = |j: &&&Junction| j.start == start && j.end == end && j.inserted == inserted;
+    let modal_seq = group.iter().find(modal).and_then(|j| j.seq.clone());
+
+    let change = i64::from(inserted) - (end - start);
+    let kind = if change < 0 { Kind::Del } else { Kind::Ins };
+    let mut c = Candidate::new(kind, group[0].tid, start, end.max(start));
+    c.precise = true;
+    if change >= 0 {
+        c.inserted = Some(change as u32);
+        // Overlapping flanks mean the reference between them is present twice. That
+        // is an insertion of those bases, and any gap bases, at the left flank's end.
+        if end < start {
+            c.duplicated = Some((end, start));
+            c.gap_seq = if inserted == 0 {
+                Some(Vec::new())
+            } else {
+                modal_seq
+            };
+        } else {
+            c.seq = modal_seq;
+        }
+    }
+    for j in group {
+        c.add(j.frag, j.source);
+    }
+    c
+}
+
+/// True if a long-fragment pair is consistent with deleting `[start, end)`.
+fn pair_supports(p: &Pair, start: i64, end: i64, library: &Library, config: &Config) -> bool {
+    let expected = p.span as f64 - library.median;
+    let size = (end - start) as f64;
+    let slack = config.pe_z * library.sigma;
+    p.left <= start + config.pair_overrun
+        && p.right + config.pair_overrun >= end
+        && (size - expected).abs() <= slack
+}
+
+/// Attach pairs to compatible precise deletions, then cluster the rest into imprecise
+/// deletions. Pairs never move a precise breakpoint.
+fn attach_or_cluster_pairs(
+    candidates: &mut Vec<Candidate>,
+    pairs: &[Pair],
+    config: &Config,
+    library: &Library,
+) {
+    let mut free: Vec<&Pair> = Vec::new();
+    for p in pairs {
+        let hit = candidates.iter_mut().find(|c| {
+            c.kind == Kind::Del
+                && c.tid == p.tid
+                && pair_supports(p, c.start, c.end, library, config)
+        });
+        match hit {
+            Some(c) => c.add(p.frag, Source::Pair),
+            None => free.push(p),
+        }
+    }
+
+    free.sort_by_key(|p| (p.tid, p.left, p.right, p.frag));
+    let tolerance = library.median + config.pe_z * library.sigma;
+    let size_slack = config.pe_z * library.sigma;
+    let mut groups: Vec<Vec<&Pair>> = Vec::new();
+    for p in free {
+        let size = p.span as f64 - library.median;
+        let found = groups.iter_mut().rev().find(|g| {
+            let seed = g[0];
+            seed.tid == p.tid
+                && ((p.left - seed.left) as f64) <= tolerance
+                && ((seed.span as f64 - library.median) - size).abs() <= size_slack
+        });
+        match found {
+            Some(g) => g.push(p),
+            None => groups.push(vec![p]),
+        }
+    }
+    for g in groups {
+        let left = g.iter().map(|p| p.left).max().expect("not empty");
+        let right = g.iter().map(|p| p.right).min().expect("not empty");
+        let mut sizes: Vec<i64> = g.iter().map(|p| p.span).collect();
+        sizes.sort_unstable();
+        let size = (sizes[sizes.len() / 2] as f64 - library.median).max(0.0) as i64;
+        // The deletion lies between the anchors; center it there.
+        let room = (right - left - size).max(0);
+        let start = left + room / 2;
+        let end = start + size;
+        // A cluster covering most of a precise deletion is the same event, whose pairs
+        // were pushed outside the attachment limits by size noise.
+        let same = candidates.iter_mut().find(|c| {
+            c.kind == Kind::Del && c.precise && c.tid == g[0].tid && {
+                let overlap = c.end.min(end) - c.start.max(start);
+                overlap * 2 > (c.end - c.start).max(end - start)
+            }
+        });
+        if let Some(c) = same {
+            for p in &g {
+                c.add(p.frag, Source::Pair);
+            }
+            continue;
+        }
+        let mut c = Candidate::new(Kind::Del, g[0].tid, start, end);
+        for p in &g {
+            c.add(p.frag, Source::Pair);
+        }
+        candidates.push(c);
+    }
+}
+
+/// Join same-type candidates at one locus into the best-supported of them, keeping
+/// every supporting fragment. Each group is anchored on its first member, so a run of
+/// candidates cannot chain across a region.
+fn merge_same_locus(
+    mut candidates: Vec<Candidate>,
+    same_repeat: &dyn Fn(i32, i64, i64) -> bool,
+    config: &Config,
+    library: &Library,
+) -> Vec<Candidate> {
+    let window = (config.locus_window * library.median) as i64;
+    candidates.sort_by_key(|c| (c.tid, c.kind, c.start, c.end));
+    let mut groups: Vec<Vec<Candidate>> = Vec::new();
+    for c in candidates {
+        let same = groups.last().is_some_and(|g| {
+            let seed = &g[0];
+            seed.tid == c.tid
+                && seed.kind == c.kind
+                && if c.kind == Kind::Ins {
+                    c.start - seed.start <= window || same_repeat(seed.tid, seed.start, c.start)
+                } else {
+                    let overlap = seed.end.min(c.end) - seed.start.max(c.start);
+                    c.start - seed.start <= window
+                        && overlap * 2 > (seed.end - seed.start).max(c.end - c.start)
+                }
+        });
+        if same {
+            groups.last_mut().expect("checked above").push(c);
+        } else {
+            groups.push(vec![c]);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|mut g| {
+            let best = (0..g.len())
+                .max_by_key(|&i| {
+                    // The allele that reads actually prefer, when one can be tested.
+                    let c = &g[i];
+                    let tested = c.alt_support.unwrap_or(0);
+                    (
+                        tested >= config.min_support,
+                        tested,
+                        std::cmp::Reverse(c.alt_mismatches),
+                        c.precise,
+                        c.fragments.len(),
+                        std::cmp::Reverse(i),
+                    )
+                })
+                .expect("a group is not empty");
+            let mut keep = g.swap_remove(best);
+            for other in g {
+                keep.fragments.extend(other.fragments);
+                for (source, n) in other.sources {
+                    *keep.sources.entry(source).or_default() += n;
+                }
+            }
+            keep
+        })
+        .collect()
+}
+
+/// A one-sided pile is kept for inspection, but it is not a call.
+fn unresolved(cluster: &ClipCluster<'_>) -> Candidate {
+    let mut c = Candidate::new(Kind::Unresolved, cluster.tid, cluster.pos, cluster.pos);
+    for clip in &cluster.clips {
+        c.add(clip.frag, Source::Clip);
+    }
+    c
+}
+
+/// Clips from opposite sides meeting at one place, with bases that are not on the
+/// local reference, establish an insertion's anchors and non-reference payload. Its
+/// sequence and length are known only if the two sides overlap.
+fn two_sided_insertions(
+    clusters: &[ClipCluster<'_>],
+    consensus: &[Vec<u8>],
+    rest: &[usize],
+    config: &Config,
+    library: &Library,
+    candidates: &mut Vec<Candidate>,
+) -> BTreeSet<usize> {
+    let window = (config.insertion_pair_reads * f64::from(library.read_len)) as i64;
+    let mut used = BTreeSet::new();
+    for &l in rest {
+        let left = &clusters[l];
+        if left.side != Side::Left {
+            continue;
+        }
+        // The closest unused opposing cluster.
+        let found = rest
+            .iter()
+            .copied()
+            .filter(|i| !used.contains(i))
+            .filter(|&r| {
+                let right = &clusters[r];
+                right.side == Side::Right
+                    && right.tid == left.tid
+                    && (right.pos - left.pos).abs() <= window
+            })
+            .min_by_key(|&r| ((clusters[r].pos - left.pos).abs(), r));
+        let Some(r) = found else {
+            continue;
+        };
+        used.insert(l);
+        used.insert(r);
+        let right = &clusters[r];
+        let seq = assemble_insertion(
+            &consensus[l],
+            &consensus[r],
+            config.insertion_min_overlap as usize,
+        );
+        // Leftmost, by the usual normalization of an insertion.
+        let at = left.pos.min(right.pos);
+        let mut c = Candidate::new(Kind::Ins, left.tid, at, at);
+        c.precise = true;
+        c.inserted = seq.as_ref().map(|s| s.len() as u32);
+        c.seq = seq;
+        for clip in left.clips.iter().chain(&right.clips) {
+            c.add(clip.frag, Source::Clip);
+        }
+        candidates.push(c);
+    }
+    used
+}
+
+/// Move a junction as far left as its bases allow, so that equivalent placements in
+/// a repeat become identical and cluster together.
+fn left_normalize(j: &mut Junction, contig: &str, reference: &dyn RefSource) -> Result<()> {
+    const MAX_SHIFT: i64 = 5_000;
+    if j.inserted > 0 && j.seq.is_none() {
+        return Ok(());
+    }
+    if let Some(seq) = &mut j.seq {
+        // An insertion: rotate its bases along with the breakpoint.
+        if j.start != j.end || seq.is_empty() {
+            return Ok(());
+        }
+        let from = (j.start - MAX_SHIFT).max(0);
+        let bases = reference.fetch(contig, from as u64, j.start as u64)?;
+        for &b in bases.iter().rev() {
+            if b != *seq.last().expect("not empty") {
+                break;
+            }
+            seq.rotate_right(1);
+            j.start -= 1;
+            j.end -= 1;
+        }
+        return Ok(());
+    }
+    let from = (j.start.min(j.end) - MAX_SHIFT).max(0);
+    let bases = reference.fetch(contig, from as u64, j.start.max(j.end) as u64)?;
+    let at = |p: i64| {
+        usize::try_from(p - from)
+            .ok()
+            .and_then(|i| bases.get(i))
+            .copied()
+    };
+    let mut shift = 0;
+    while shift < MAX_SHIFT {
+        match (at(j.start - shift - 1), at(j.end - shift - 1)) {
+            (Some(a), Some(b)) if a == b && a != b'N' => shift += 1,
+            _ => break,
+        }
+    }
+    j.start -= shift;
+    j.end -= shift;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::MemoryRef;
+    use std::collections::HashMap;
+
+    fn reference(seq: &[u8]) -> MemoryRef {
+        MemoryRef(HashMap::from([("c".to_owned(), seq.to_vec())]))
+    }
+
+    fn junction(start: i64, end: i64) -> Junction {
+        Junction {
+            tid: 0,
+            start,
+            end,
+            inserted: 0,
+            seq: None,
+            source: Source::Split,
+            frag: 0,
+        }
+    }
+
+    #[test]
+    fn left_normalize_unifies_deletions_in_a_repeat() {
+        // Deleting any two copies of AT from the run gives the same haplotype.
+        let r = reference(b"GGGCATATATATATCCC");
+        let mut a = junction(6, 10);
+        let mut b = junction(8, 12);
+        left_normalize(&mut a, "c", &r).unwrap();
+        left_normalize(&mut b, "c", &r).unwrap();
+        assert_eq!((a.start, a.end), (b.start, b.end));
+        assert_eq!(a.start, 4);
+    }
+
+    #[test]
+    fn left_normalize_rotates_an_insertion() {
+        let r = reference(b"GGGCATATCCC");
+        let mut j = junction(8, 8);
+        j.inserted = 2;
+        j.seq = Some(b"AT".to_vec());
+        left_normalize(&mut j, "c", &r).unwrap();
+        assert_eq!((j.start, j.end), (4, 4));
+        assert_eq!(j.seq.as_deref(), Some(&b"AT"[..]));
+    }
+
+    #[test]
+    fn left_normalize_stops_at_a_mismatch_and_leaves_unknown_sequence() {
+        let r = reference(b"AAAACGTTTT");
+        let mut j = junction(4, 6);
+        left_normalize(&mut j, "c", &r).unwrap();
+        assert_eq!((j.start, j.end), (4, 6));
+        let mut unknown = junction(4, 6);
+        unknown.inserted = 3;
+        left_normalize(&mut unknown, "c", &r).unwrap();
+        assert_eq!((unknown.start, unknown.end), (4, 6));
+    }
+
+    #[test]
+    fn fragments_are_counted_once_per_candidate() {
+        let mut a = junction(100, 200);
+        a.frag = 1;
+        let mut b = junction(100, 200);
+        b.frag = 1;
+        b.source = Source::Indel;
+        let mut c = junction(100, 200);
+        c.frag = 2;
+        let out = cluster_junctions(&[a, b, c], &Config::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].fragments.len(), 2);
+        assert_eq!(out[0].kind, Kind::Del);
+    }
+
+    #[test]
+    fn distinct_nearby_alleles_are_not_merged_and_do_not_chain() {
+        let mut v = Vec::new();
+        for i in 0..20 {
+            let mut j = junction(1000 + i * 8, 2000 + i * 8);
+            j.frag = i as u32;
+            v.push(j);
+        }
+        assert!(cluster_junctions(&v, &Config::default()).len() > 5);
+        // Same breakpoint start, very different ends.
+        let out = cluster_junctions(
+            &[junction(100, 200), junction(100, 900)],
+            &Config::default(),
+        );
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn overlapping_flanks_become_an_insertion_of_the_duplicated_bases() {
+        let mut j = junction(500, 300);
+        j.source = Source::Split;
+        let mut c = cluster_junctions(&[j], &Config::default()).remove(0);
+        assert_eq!(c.kind, Kind::Ins);
+        assert_eq!(c.inserted, Some(200));
+        let seq: Vec<u8> = b"ACGT".iter().copied().cycle().take(1000).collect();
+        let r = reference(&seq);
+        let contigs = vec![("c".to_owned(), 1000)];
+        resolve_duplicated_sequence(&mut c, &contigs, &r, &Config::default()).unwrap();
+        assert_eq!(c.seq.as_deref(), Some(&seq[300..500]));
+    }
+
+    fn lib() -> Library {
+        Library {
+            median: 350.0,
+            sigma: 50.0,
+            read_len: 150,
+        }
+    }
+
+    #[test]
+    fn insertions_at_one_locus_merge_and_keep_all_fragments() {
+        let mk = |start, frags: &[u32]| {
+            let mut c = Candidate::new(Kind::Ins, 0, start, start);
+            c.precise = true;
+            for f in frags {
+                c.add(*f, Source::Clip);
+            }
+            c
+        };
+        let out = merge_same_locus(
+            vec![mk(1000, &[1, 2]), mk(1100, &[2, 3, 4]), mk(5000, &[9, 10])],
+            &|_, _, _| false,
+            &Config::default(),
+            &lib(),
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].start, 1100, "best supported placement");
+        assert_eq!(out[0].fragments.len(), 4, "fragment 2 is counted once");
+        assert_eq!(out[1].start, 5000);
+    }
+
+    #[test]
+    fn deletions_merge_only_if_they_mostly_overlap() {
+        let mk = |start, end, f| {
+            let mut c = Candidate::new(Kind::Del, 0, start, end);
+            c.precise = true;
+            c.add(f, Source::Split);
+            c
+        };
+        let merged = merge_same_locus(
+            vec![mk(1000, 2000, 1), mk(1010, 2010, 2)],
+            &|_, _, _| false,
+            &Config::default(),
+            &lib(),
+        );
+        assert_eq!(merged.len(), 1);
+        let distinct = merge_same_locus(
+            vec![mk(1000, 1100, 1), mk(1050, 3000, 2)],
+            &|_, _, _| false,
+            &Config::default(),
+            &lib(),
+        );
+        assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn low_support_is_filtered_with_a_stricter_floor_for_pairs_alone() {
+        let library = Library {
+            median: 350.0,
+            sigma: 50.0,
+            read_len: 150,
+        };
+        let config = Config::default();
+        let pair = |f, left| Pair {
+            tid: 0,
+            left,
+            right: left + 1000,
+            span: 1600,
+            frag: f,
+        };
+        let mut only_two = Vec::new();
+        attach_or_cluster_pairs(
+            &mut only_two,
+            &[pair(1, 100), pair(2, 110)],
+            &config,
+            &library,
+        );
+        assert_eq!(only_two.len(), 1);
+        assert!(!only_two[0].precise);
+        apply_filters(&mut only_two[0], &config);
+        assert_eq!(only_two[0].filters, vec!["LowSupport"]);
+
+        let mut three = Vec::new();
+        attach_or_cluster_pairs(
+            &mut three,
+            &[pair(1, 100), pair(2, 110), pair(3, 120)],
+            &config,
+            &library,
+        );
+        apply_filters(&mut three[0], &config);
+        assert!(three[0].filters.is_empty());
+    }
+}
