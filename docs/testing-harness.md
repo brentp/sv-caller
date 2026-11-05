@@ -133,12 +133,13 @@ The crate returns packed BAM records in pair order. The harness then:
 
 - coordinate-sorts them and builds a header matching the index scope
 - adds the read-group information the caller's library mapping requires
-- optionally fills in mate tags, as a profile setting
+- keeps the mate tags, or strips them as a profile setting
 
-The crate deliberately does not emit `MQ`. Run with mate tags absent by default, and
-with them filled in as a second profile, so both mate-reconciliation paths are
-tested. At first integration, check which tags are actually emitted, including `SA`,
-`MC`, and `RG`, and record the result here.
+The crate emits `NM`, `MD`, `AS`, `XS`, `HN`, `MC`, and `MQ` on every record, and `SA`
+on split reads, but no `RG` unless configured. The default profile keeps `MQ` and
+`MC`, and the caller should use them: they give a mate's MAPQ and alignment without
+reconciling records. A test confirms they match the mate's actual record.
+`--mate-tags absent` strips them, to test BAMs that lack them.
 
 Decode these records with the same code that reads real files. Include a small test
 that writes a real BAM and confirms that the file path gives the same calls.
@@ -158,9 +159,11 @@ Rules:
 
 - A scope contains **whole contigs** with unchanged names, so VCF coordinates need
   no translation.
-- Each scope has its own FASTA and index. Include the contigs and a content hash in
-  the filename, such as `GRCh38.chr19.<hash>.fa`. Shared-memory segments are keyed
-  by basename, so two different `chr19.fa` files would otherwise collide.
+- Each scope has its own FASTA and index. Include the contigs and a hash in the
+  filename, such as `GRCh38.chr19.<hash>.fa`. The hash covers the source `.fai`, the
+  FASTA's size, and the contig list, not its bases, which would cost seconds on every
+  start for a whole genome. Shared-memory segments are keyed by basename, so two
+  different `chr19.fa` files would otherwise collide.
 - The caller receives the scope's FASTA as its reference.
 - The crate cannot build indexes. `bwa-mem3 index` is an explicit setup step, and
   a missing index is a clear error with the command to run.
@@ -297,16 +300,62 @@ listed in [extraction-rules.md](extraction-rules.md), plus hand-checked coordina
 fixtures for 1-based VCF anchors, reverse strands, and contig edges. They run with no
 index, and they catch convention mistakes shared by the simulator and caller.
 
+## Implementation
+
+The harness is the `sv-harness` library in `crates/sv-harness`, with a thin CLI. The
+production caller implements its `Caller` trait; `Harness::materialize` gives a
+caller's own tests exactly the input it would receive.
+
+### Setup
+
+The crate cannot build indexes, so the `bwa-mem3` CLI is a setup dependency. Build it
+at the version the crate vendors. It needs `libomp-dev`, and clang 18 requires
+`ALLOW_UNSUPPORTED_COMPILER=1`. Point `BWA_MEM3_BIN` at it, then:
+
+```text
+export CXX=clang++-18 CC=clang-18
+cargo build -p sv-harness
+sv-harness setup --reference ref.fa --contigs chr19
+```
+
+Known sites come from the GIAB HG002 v5.0q GRCh38 `stvar` VCF and its benchmark BED.
+It holds 6.2M mostly small records, so extract the SVs once to keep loading fast:
+
+```text
+bcftools view -i 'abs(strlen(ALT)-strlen(REF))>=50' -Oz -o stvar.ge50.vcf.gz stvar.vcf.gz
+```
+
+### Measured On chr19
+
+Measured on an 8-thread laptop with HG002 sites in benchmark regions, at seed 7.
+
+| Measure | Result |
+|---|---|
+| Build the chr19 index | 6.5 s, 250 MB on disk |
+| One case, from process start | 0.65 s, 230 MB (index 0.33 s, pilot 0.25 s) |
+| 988 events plus 988 nulls | about 35 s, 580 MB |
+| Oracle calibration | 988 of 988 matched; no extra calls in events or nulls |
+| Null caller calibration | 0 of 988 matched |
+| CIGAR-only caller (`naive-cigar`) | 11 of 988 matched, all DEL 50-99 bp |
+
+Long CIGAR operations are rare: at most 2.2% of informative fragments in any DEL size
+bin, and none for INS. The first caller slice therefore uses clip, split, and
+discordant-pair evidence alongside CIGAR indels.
+
+In 216 of the 988 events, fewer than 2 informative fragments show any signal at the
+harness's diagnostic thresholds. Of those, 193 are in tandem repeats, which is 27.5%
+of tandem-repeat events against 8% of the others.
+
 ## Build Order
 
-1. VCF and FASTA event resolution, with hand-checked DEL and INS fixtures.
-2. Scope FASTA and index handling, `bwa-mem3-rs` integration, and the insert-size
-   pilot; confirm which tags the aligner emits.
-3. Fragment sampling, base errors, side table, and record preparation.
-4. Evaluation and miss attribution, checked with a null caller that emits nothing
-   and an oracle that emits the truth.
-5. Inline and generated cases, matching nulls, and failure replay.
-6. The first production caller slice, run through all of the above.
+1. Done: VCF and FASTA event resolution, with hand-checked DEL and INS fixtures.
+2. Done: scope FASTA and index handling, `bwa-mem3-rs` integration, and the
+   insert-size pilot.
+3. Done: fragment sampling, base errors, side table, and record preparation.
+4. Done: evaluation and miss attribution, checked with a null caller that emits
+   nothing and an oracle that emits the truth.
+5. Done: inline and generated cases, matching nulls, and failure replay.
+6. Next: the first production caller slice, run through all of the above.
 7. Added evidence profiles and SV topologies, and whole-genome comparison runs.
 
 ## Deferred

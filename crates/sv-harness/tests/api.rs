@@ -1,0 +1,199 @@
+//! The public API works with any `Aligner` and `Caller`, with no C++.
+
+use std::collections::HashSet;
+
+use sv_harness::bam::{FLAG_PAIRED, FLAG_READ1, FLAG_READ2, FLAG_UNMAPPED};
+use sv_harness::rng::Stream;
+use sv_harness::sim::SimFragment;
+use sv_harness::{
+    Aligner, AlignerIdentity, Allele, BamHeader, Call, CallKind, Caller, CallerError, CallerInput,
+    CallerOutput, Case, CaseStatus, Harness, HeaderContig, Outcome, RecordBuilder, Reference,
+    Result, RunOptions, ScopeSpec, ScopedReference, SimProfile,
+};
+
+/// Leaves every read unmapped, the way a real mapper might in a hostile region.
+struct UnmappingAligner;
+
+impl Aligner for UnmappingAligner {
+    fn identity(&self) -> AlignerIdentity {
+        AlignerIdentity {
+            name: "unmapping".into(),
+            version: "0".into(),
+            options: String::new(),
+            insert_model: None,
+        }
+    }
+
+    fn header(&self) -> BamHeader {
+        BamHeader::for_simulation(
+            vec![HeaderContig {
+                name: "c".into(),
+                len: 40_000,
+            }],
+            "unmapping",
+        )
+    }
+
+    fn align(&self, fragments: &[SimFragment]) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        for f in fragments {
+            for read in [FLAG_READ1, FLAG_READ2] {
+                let flag = FLAG_PAIRED | FLAG_UNMAPPED | read;
+                let mut r = RecordBuilder::new(&f.qname, flag, -1, -1, &[]);
+                r.seq.clone_from(&f.seq1);
+                out.push(r.build());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Records what it saw: the only input a caller gets is the input type.
+struct Spy {
+    claim_truth: Option<Call>,
+}
+
+impl Caller for Spy {
+    fn name(&self) -> &str {
+        "spy"
+    }
+    fn call(&self, input: &CallerInput<'_>) -> std::result::Result<CallerOutput, CallerError> {
+        let names: HashSet<&[u8]> = input.alignments.records().map(|r| r.qname()).collect();
+        assert!(!names.is_empty());
+        // Names carry no event information.
+        for n in names {
+            let text = String::from_utf8_lossy(n);
+            assert!(!text.contains("DEL") && !text.contains("20000"), "{text}");
+        }
+        // The region is the broad context, not the event.
+        assert!(input.region.len() > 10_000);
+        assert!(input.library.is_some());
+        Ok(CallerOutput {
+            calls: self.claim_truth.clone().into_iter().collect(),
+            trace: None,
+        })
+    }
+}
+
+struct FailingCaller;
+
+impl Caller for FailingCaller {
+    fn name(&self) -> &str {
+        "failing"
+    }
+    fn call(&self, _: &CallerInput<'_>) -> std::result::Result<CallerOutput, CallerError> {
+        Err("boom".into())
+    }
+}
+
+fn scope(dir: &std::path::Path) -> ScopedReference {
+    let mut s = Stream::new("api", 0, "seq");
+    let seq: Vec<u8> = (0..40_000).map(|_| s.base()).collect();
+    let fasta = dir.join("api.fa");
+    let mut text = String::from(">c\n");
+    for line in seq.chunks(60) {
+        text += std::str::from_utf8(line).unwrap();
+        text.push('\n');
+    }
+    std::fs::write(&fasta, text).unwrap();
+    std::fs::write(dir.join("api.fa.fai"), "c\t40000\t3\t60\t61\n").unwrap();
+    let source = Reference::open(&fasta).unwrap();
+    ScopedReference::prepare(&source, ScopeSpec::Contigs(vec!["c".into()]), dir.join("w")).unwrap()
+}
+
+fn profile() -> SimProfile {
+    SimProfile {
+        flank: 8_000,
+        ..SimProfile::default()
+    }
+}
+
+#[test]
+fn lost_alignments_are_blamed_on_the_aligner_not_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let case = Case::inline(Allele::deletion("c", 20_000, 500));
+    let r = h.run_case(&case, &Spy { claim_truth: None }).unwrap();
+    let CaseStatus::Evaluated(e) = r.status else {
+        panic!("{:?}", r.status);
+    };
+    assert_eq!(e.outcome, Some(Outcome::AlignerLostFragments));
+    assert!(e.funnel.simulated > 10);
+    assert_eq!(e.funnel.aligned_near_origin, 0);
+}
+
+#[test]
+fn a_correct_call_matches_even_with_lost_alignments() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let case = Case::inline(Allele::deletion("c", 20_000, 500));
+    let spy = Spy {
+        claim_truth: Some(Call {
+            contig: "c".into(),
+            start: 20_000,
+            end: 20_500,
+            kind: CallKind::Del,
+            alt: None,
+            inserted_len: None,
+            support: Some(9),
+            filters: vec![],
+        }),
+    };
+    let r = h.run_case(&case, &spy).unwrap();
+    assert_eq!(r.evaluation().unwrap().outcome, Some(Outcome::Matched));
+    assert!(!r.is_failure());
+}
+
+#[test]
+fn a_caller_failure_is_reported_and_does_not_stop_the_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let cases = [
+        Case::inline(Allele::deletion("c", 20_000, 500)),
+        Case::inline(Allele::deletion("c", 22_000, 500)),
+    ];
+    let report = h
+        .run_panel(&cases, &FailingCaller, &RunOptions::default())
+        .unwrap();
+    assert_eq!(report.results.len(), 4, "two events and their nulls");
+    assert_eq!(report.summary().caller_failures, 4);
+    assert!(report.has_failures());
+}
+
+#[test]
+fn skips_appear_in_the_report_and_are_not_passes_or_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let cases = [Case::inline(Allele::deletion("elsewhere", 20_000, 500))];
+    let report = h
+        .run_panel(&cases, &FailingCaller, &RunOptions::default())
+        .unwrap();
+    let summary = report.summary();
+    assert_eq!(summary.skipped.get("contig_out_of_scope"), Some(&2));
+    assert_eq!(summary.events, 0);
+    assert!(!report.has_failures());
+    assert!(report.render().contains("contig_out_of_scope"));
+}
+
+#[test]
+fn reports_serialize_for_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 1).unwrap();
+    let cases = [Case::inline(Allele::insertion("c", 20_000, vec![b'A'; 80]))];
+    let report = h
+        .run_panel(&cases, &Spy { claim_truth: None }, &RunOptions::default())
+        .unwrap();
+    let text = serde_json::to_string(&report).unwrap();
+    assert!(
+        text.contains("aligner_lost_fragments") || text.contains("AlignerLost"),
+        "{text:.300}"
+    );
+    let back: sv_harness::PanelReport = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.results.len(), report.results.len());
+    assert!(report.render().contains("scope api.c."));
+}

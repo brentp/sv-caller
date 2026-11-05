@@ -1,0 +1,545 @@
+//! Command line for the harness. All behavior lives in the library.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sv_harness::{
+    ArtifactPolicy, BwaMem3Aligner, BwaOptions, Caller, Case, CatalogFilter, FragmentModel,
+    GeneratorConfig, Harness, InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport,
+    Reference, Regions, RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection, SimProfile,
+    SiteCatalog, SvKind, generate_cases, inline_case, parse_inline,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "sv-harness",
+    about = "Rapidly generate and test SVs and non-SVs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a scope's FASTA and build its index with the bwa-mem3 CLI.
+    Setup(SetupArgs),
+    /// Simulate, align, call and evaluate.
+    Run(Box<RunArgs>),
+    /// Rerun a caller on a saved case, with no aligner or index.
+    Replay(ReplayArgs),
+}
+
+#[derive(Args)]
+struct ScopeArgs {
+    /// Indexed FASTA.
+    #[arg(long)]
+    reference: PathBuf,
+    /// `chr19`, `chr19,chr22`, `each` (one index at a time) or `all`.
+    #[arg(long, default_value = "chr19")]
+    contigs: String,
+    /// Where scope FASTAs and indexes live.
+    #[arg(long, default_value = ".sv-harness")]
+    work_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct SetupArgs {
+    #[command(flatten)]
+    scope: ScopeArgs,
+    /// The bwa-mem3 CLI.
+    #[arg(long, env = "BWA_MEM3_BIN", default_value = "bwa-mem3")]
+    bwa_mem3: PathBuf,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CallerName {
+    Null,
+    Oracle,
+    NaiveCigar,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ArtifactArg {
+    None,
+    Failures,
+    All,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InsertArg {
+    Random,
+    Copy,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MateTagArg {
+    Absent,
+    Filled,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    scope: ScopeArgs,
+    #[arg(long, default_value_t = 7)]
+    seed: u64,
+    /// Which caller to run.
+    #[arg(long, value_enum, default_value = "naive-cigar")]
+    caller: CallerName,
+
+    /// Known sites from a VCF.
+    #[arg(long, conflicts_with_all = ["event", "generate"])]
+    sites: Option<PathBuf>,
+    /// One known site by its ID.
+    #[arg(long, requires = "sites")]
+    site_id: Option<String>,
+    /// Keep sites inside these regions, such as benchmark regions.
+    #[arg(long, requires = "sites")]
+    regions: Option<PathBuf>,
+    /// Inline events: `DEL:chr19:1000000:500`, `INS:chr19:1000000:300` (random bases)
+    /// or `INS:chr19:1000000:ACGT`.
+    #[arg(long, value_delimiter = ',', conflicts_with = "generate")]
+    event: Vec<String>,
+    /// Generate events of these types: `DEL`, `INS`.
+    #[arg(long, value_delimiter = ',')]
+    generate: Vec<String>,
+    /// How generated insertions get their bases.
+    #[arg(long, value_enum, default_value = "random")]
+    insert: InsertArg,
+    /// Size range, such as `50-5000`.
+    #[arg(long)]
+    sizes: Option<String>,
+    /// How many cases to generate or select.
+    #[arg(long)]
+    cases: Option<usize>,
+    /// Only these types from `--sites`.
+    #[arg(long, value_delimiter = ',')]
+    kinds: Vec<String>,
+
+    #[arg(long, default_value_t = 30.0)]
+    depth: f64,
+    #[arg(long, default_value_t = 150)]
+    read_length: u32,
+    #[arg(long, default_value_t = 350)]
+    insert_median: u32,
+    #[arg(long, default_value_t = 50.0)]
+    insert_sigma: f64,
+    /// Per-base substitution rate.
+    #[arg(long, default_value_t = 0.002)]
+    base_error: f64,
+    #[arg(long, default_value_t = 5000)]
+    flank: u32,
+    #[arg(long, value_enum, default_value = "filled")]
+    mate_tags: MateTagArg,
+    /// Soft-clip supplementary alignments (`bwa mem -Y`).
+    #[arg(long)]
+    soft_clip_supplementary: bool,
+
+    /// Skip each event's matching null.
+    #[arg(long)]
+    no_nulls: bool,
+    /// Directory for saved cases and the JSON report.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "failures")]
+    artifacts: ArtifactArg,
+    /// Exit nonzero if any case fails.
+    #[arg(long)]
+    assert: bool,
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+#[derive(Args)]
+struct ReplayArgs {
+    /// A saved case directory.
+    case_dir: PathBuf,
+    /// The scope's FASTA, if it has moved since the case was saved.
+    #[arg(long)]
+    reference: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "naive-cigar")]
+    caller: CallerName,
+}
+
+type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> BoxResult<ExitCode> {
+    match cli.command {
+        Command::Setup(args) => setup(&args).map(|()| ExitCode::SUCCESS),
+        Command::Run(args) => run_cases(&args),
+        Command::Replay(args) => replay(&args),
+    }
+}
+
+fn say(start: Instant, message: impl AsRef<str>) {
+    eprintln!(
+        "[{:>7.1}s] {}",
+        start.elapsed().as_secs_f64(),
+        message.as_ref()
+    );
+}
+
+/// Contigs worth a per-contig index when `each` has no sites to go by.
+fn primary_contigs(reference: &Reference) -> Vec<String> {
+    reference
+        .contigs()
+        .filter(|c| c.len >= 40_000_000)
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+fn scopes_of(
+    args: &ScopeArgs,
+    reference: &Reference,
+    wanted: Option<Vec<String>>,
+) -> BoxResult<Vec<ScopeSpec>> {
+    if args.contigs == "each" {
+        let contigs = wanted.unwrap_or_else(|| primary_contigs(reference));
+        return Ok(contigs
+            .into_iter()
+            .map(|c| ScopeSpec::Contigs(vec![c]))
+            .collect());
+    }
+    Ok(vec![ScopeSpec::parse(&args.contigs)?])
+}
+
+fn setup(args: &SetupArgs) -> BoxResult<()> {
+    let start = Instant::now();
+    let source = Reference::open(&args.scope.reference)?;
+    let specs = scopes_of(&args.scope, &source, None)?;
+    let n = specs.len();
+    for (i, spec) in specs.into_iter().enumerate() {
+        say(start, format!("scope {}/{n}: {}", i + 1, spec.label()));
+        let scope = ScopedReference::prepare(&source, spec, &args.scope.work_dir)?;
+        if scope.missing_index_files().is_empty() {
+            say(start, format!("  index already exists: {}", scope.id()));
+            continue;
+        }
+        say(
+            start,
+            format!("  building: {}", scope.index_command(&args.bwa_mem3)),
+        );
+        scope.build_index(&args.bwa_mem3)?;
+        say(start, format!("  built {}", scope.id()));
+    }
+    Ok(())
+}
+
+fn parse_kinds(names: &[String]) -> BoxResult<Vec<SvKind>> {
+    names
+        .iter()
+        .map(|k| match k.as_str() {
+            "DEL" => Ok(SvKind::Del),
+            "INS" => Ok(SvKind::Ins),
+            other => Err(format!("unsupported type {other}: expected DEL or INS").into()),
+        })
+        .collect()
+}
+
+fn parse_sizes(sizes: Option<&str>) -> BoxResult<Option<(u64, u64)>> {
+    let Some(text) = sizes else {
+        return Ok(None);
+    };
+    let (a, b) = text
+        .split_once('-')
+        .ok_or_else(|| format!("--sizes {text}: expected MIN-MAX"))?;
+    Ok(Some((a.parse()?, b.parse()?)))
+}
+
+/// What to run, before the scope is known.
+enum Request {
+    Sites {
+        catalog: SiteCatalog,
+        selection: Selection,
+        site_id: Option<String>,
+    },
+    Events(Vec<Case>),
+    Generate(GeneratorConfig),
+}
+
+fn parse_request(args: &RunArgs, start: Instant) -> BoxResult<Request> {
+    let sizes = parse_sizes(args.sizes.as_deref())?;
+    if let Some(path) = &args.sites {
+        say(start, format!("loading {}", path.display()));
+        let contigs = match args.scope.contigs.as_str() {
+            "all" | "each" => None,
+            list => Some(list.split(',').map(str::to_owned).collect()),
+        };
+        let filter = CatalogFilter {
+            contigs,
+            ..CatalogFilter::default()
+        };
+        let catalog = SiteCatalog::load(path, &filter)?;
+        say(
+            start,
+            format!(
+                "  {} usable sites, {} skipped",
+                catalog.sites.len(),
+                catalog.skips.len()
+            ),
+        );
+        let regions = args.regions.as_ref().map(Regions::load_bed).transpose()?;
+        let selection = Selection {
+            kinds: (!args.kinds.is_empty())
+                .then(|| parse_kinds(&args.kinds))
+                .transpose()?,
+            min_size: sizes.map(|s| s.0),
+            max_size: sizes.map(|s| s.1),
+            regions,
+            limit: args.cases,
+            seed: args.seed,
+        };
+        return Ok(Request::Sites {
+            catalog,
+            selection,
+            site_id: args.site_id.clone(),
+        });
+    }
+    if !args.event.is_empty() {
+        let cases = args
+            .event
+            .iter()
+            .map(|e| Ok(inline_case(parse_inline(e)?, args.seed)))
+            .collect::<BoxResult<Vec<_>>>()?;
+        return Ok(Request::Events(cases));
+    }
+    if !args.generate.is_empty() {
+        let (min_size, max_size) = sizes.unwrap_or((50, 5_000));
+        return Ok(Request::Generate(GeneratorConfig {
+            kinds: parse_kinds(&args.generate)?,
+            min_size,
+            max_size,
+            count: args.cases.unwrap_or(100),
+            seed: args.seed,
+            insert_mode: match args.insert {
+                InsertArg::Random => InsertMode::Random,
+                InsertArg::Copy => InsertMode::ReferenceCopy,
+            },
+        }));
+    }
+    Err("give one of --sites, --event or --generate".into())
+}
+
+fn run_cases(args: &RunArgs) -> BoxResult<ExitCode> {
+    let start = Instant::now();
+    if let Some(n) = args.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()?;
+    }
+    let profile = SimProfile {
+        depth: args.depth,
+        read_len: args.read_length,
+        fragment: FragmentModel {
+            median: args.insert_median,
+            sigma: args.insert_sigma,
+        },
+        base_error: args.base_error,
+        flank: args.flank,
+        mate_tags: match args.mate_tags {
+            MateTagArg::Absent => MateTags::Absent,
+            MateTagArg::Filled => MateTags::Filled,
+        },
+        ..SimProfile::default()
+    };
+    profile.validate()?;
+
+    let source = Reference::open(&args.scope.reference)?;
+    let request = parse_request(args, start)?;
+
+    // `each` loads one index at a time, for just the contigs that have work.
+    let wanted = match &request {
+        Request::Sites { catalog, .. } => {
+            let mut c: Vec<String> = catalog
+                .sites
+                .iter()
+                .map(|s| s.allele.contig.clone())
+                .collect();
+            c.sort();
+            c.dedup();
+            Some(c)
+        }
+        Request::Events(cases) => {
+            let mut c: Vec<String> = cases.iter().map(|x| x.contig().to_owned()).collect();
+            c.sort();
+            c.dedup();
+            Some(c)
+        }
+        Request::Generate(_) => None,
+    };
+    let specs = scopes_of(&args.scope, &source, wanted)?;
+
+    let mut failed = false;
+    for spec in specs {
+        let report = run_scope(args, &source, spec, &request, &profile, start)?;
+        let Some(report) = report else { continue };
+        println!("{}", report.render());
+        failed |= report.has_failures();
+        if let Some(out) = &args.out {
+            std::fs::create_dir_all(out)?;
+            let path = out.join(format!("{}.report.json", report.scope));
+            serde_json::to_writer_pretty(std::fs::File::create(&path)?, &report)?;
+            say(start, format!("wrote {}", path.display()));
+        }
+    }
+    Ok(if args.assert && failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn run_scope(
+    args: &RunArgs,
+    source: &Reference,
+    spec: ScopeSpec,
+    request: &Request,
+    profile: &SimProfile,
+    start: Instant,
+) -> BoxResult<Option<PanelReport>> {
+    let label = spec.label();
+    let scope = ScopedReference::prepare(source, spec, &args.scope.work_dir)?;
+
+    let mut skipped = Vec::new();
+    let cases: Vec<Case> = match request {
+        Request::Sites {
+            catalog,
+            selection,
+            site_id,
+        } => {
+            let in_scope = |c: &str| scope.reference().contig_len(c).is_some();
+            let selected = selection.apply(catalog);
+            let sites: Vec<_> = match site_id {
+                Some(id) => {
+                    let site = catalog
+                        .sites
+                        .iter()
+                        .find(|s| &s.id == id)
+                        .ok_or_else(|| format!("no site {id} in {}", catalog.name))?;
+                    vec![site]
+                }
+                None => selected
+                    .sites
+                    .into_iter()
+                    .filter(|s| args.scope.contigs != "each" || in_scope(&s.allele.contig))
+                    .collect(),
+            };
+            let resolved = catalog.to_cases(&sites, scope.reference())?;
+            skipped.extend(catalog.skips.iter().map(|(id, r)| (id.clone(), r.clone())));
+            skipped.extend(selected.outside);
+            skipped.extend(resolved.skips);
+            resolved.cases
+        }
+        Request::Events(cases) => cases
+            .iter()
+            .filter(|c| {
+                args.scope.contigs != "each" || scope.reference().contig_len(c.contig()).is_some()
+            })
+            .cloned()
+            .collect(),
+        Request::Generate(config) => generate_cases(config, scope.reference(), profile)?,
+    };
+    if cases.is_empty() {
+        say(start, format!("scope {label}: nothing to run"));
+        if !skipped.is_empty() {
+            say(start, format!("  {} sites were skipped", skipped.len()));
+        }
+        return Ok(None);
+    }
+
+    say(
+        start,
+        format!("scope {label}: loading index {}", scope.id()),
+    );
+    let options = BwaOptions {
+        soft_clip_supplementary: args.soft_clip_supplementary,
+    };
+    let aligner = BwaMem3Aligner::open(&scope, profile, options)?;
+    say(
+        start,
+        format!(
+            "  index loaded in {:.2}s, insert model estimated in {:.2}s",
+            aligner.load_time().as_secs_f64(),
+            aligner.pilot_time().as_secs_f64()
+        ),
+    );
+    let harness = Harness::new(&scope, &aligner, profile.clone(), args.seed)?;
+
+    let last = Mutex::new(Instant::now());
+    let progress = |p: sv_harness::Progress<'_>| {
+        let mut last = last.lock().expect("progress lock");
+        if last.elapsed().as_secs_f64() >= 2.0 || p.done == p.total {
+            *last = Instant::now();
+            say(
+                start,
+                format!(
+                    "  {}/{} cases (last: {} in {:.2}s)",
+                    p.done, p.total, p.case_id, p.seconds
+                ),
+            );
+        }
+    };
+    let options = RunOptions {
+        include_nulls: !args.no_nulls,
+        artifacts: if args.out.is_some() {
+            match args.artifacts {
+                ArtifactArg::None => ArtifactPolicy::None,
+                ArtifactArg::Failures => ArtifactPolicy::Failures,
+                ArtifactArg::All => ArtifactPolicy::All,
+            }
+        } else {
+            ArtifactPolicy::None
+        },
+        out_dir: args.out.clone(),
+        command: Some(std::env::args().collect::<Vec<_>>().join(" ")),
+        on_progress: Some(&progress),
+    };
+
+    let mut report = match args.caller {
+        CallerName::Oracle => harness.run_oracle_panel(&cases, &options)?,
+        CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
+        CallerName::NaiveCigar => {
+            harness.run_panel(&cases, &NaiveCigarCaller::default(), &options)?
+        }
+    };
+    // Sites skipped before simulation still belong in the report.
+    report.skipped_sites = skipped;
+    Ok(Some(report))
+}
+
+fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
+    let saved = SavedCase::load(&args.case_dir)?;
+    let path = args
+        .reference
+        .clone()
+        .unwrap_or_else(|| saved.manifest.scope_fasta.clone());
+    let reference = Reference::open(&path)?;
+    let caller: Box<dyn Caller> = match args.caller {
+        CallerName::Null => Box::new(NullCaller),
+        CallerName::NaiveCigar => Box::new(NaiveCigarCaller::default()),
+        CallerName::Oracle => {
+            return Err("replay runs a real caller; the oracle only calibrates a panel".into());
+        }
+    };
+    let result = saved.replay(caller.as_ref(), &reference)?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(if result.is_failure() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}

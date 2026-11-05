@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/sv-harness"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+# The vendored bwa-mem3 C++ is far too slow unoptimized for an interactive loop.
+[profile.dev.package.bwa-mem3-sys]
+opt-level = 3
+[profile.test.package.bwa-mem3-sys]
+opt-level = 3
+[profile.dev]
+opt-level = 1

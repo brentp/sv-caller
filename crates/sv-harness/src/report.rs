@@ -1,0 +1,321 @@
+//! Aggregating case results into one screen and one JSON document.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use serde::{Deserialize, Serialize};
+
+use crate::align::AlignerIdentity;
+use crate::case::{SvKind, size_bin};
+use crate::error::SkipReason;
+use crate::eval::{Outcome, Signals};
+use crate::harness::{CaseResult, CaseStatus, Timing};
+use crate::profile::SimProfile;
+
+/// Tally for one stratum.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stratum {
+    pub events: u32,
+    pub matched: u32,
+    pub uninformative: u32,
+    pub signals: SignalTally,
+}
+
+/// Informative fragments and the signals they show, summed over a stratum.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalTally(pub Signals);
+
+impl Stratum {
+    /// Recall over cases that had enough evidence to be testable.
+    pub fn recall(&self) -> Option<f64> {
+        let testable = self.events - self.uninformative;
+        (testable > 0).then(|| f64::from(self.matched) / f64::from(testable))
+    }
+}
+
+/// Results of one panel. Results are keyed to one scope, by construction: a report
+/// holds a single scope ID, so scopes cannot be mixed in an aggregate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelReport {
+    pub caller: String,
+    pub scope: String,
+    pub profile: SimProfile,
+    pub seed: u64,
+    pub aligner: AlignerIdentity,
+    pub wall_seconds: f64,
+    pub results: Vec<CaseResult>,
+    /// Requested sites dropped before simulation, with why.
+    #[serde(default)]
+    pub skipped_sites: Vec<(String, SkipReason)>,
+}
+
+/// Counts over a whole panel.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PanelSummary {
+    pub events: u32,
+    pub nulls: u32,
+    pub skipped: BTreeMap<String, u32>,
+    pub caller_failures: u32,
+    pub outcomes: BTreeMap<String, u32>,
+    pub extra_in_events: u32,
+    pub extra_in_nulls: u32,
+    pub nulls_with_calls: u32,
+    pub edge_calls: u32,
+    pub false_observations: u32,
+    pub truncated_contexts: u32,
+    pub timing: Timing,
+    pub by_stratum: BTreeMap<String, Stratum>,
+    pub by_context: BTreeMap<String, Stratum>,
+    /// False signal in null cases, a floor for what a caller must reject.
+    pub null_background: Signals,
+}
+
+impl PanelReport {
+    pub fn new(
+        caller: &str,
+        scope: &str,
+        profile: &SimProfile,
+        seed: u64,
+        aligner: AlignerIdentity,
+        results: Vec<CaseResult>,
+        wall_seconds: f64,
+    ) -> Self {
+        Self {
+            caller: caller.to_owned(),
+            scope: scope.to_owned(),
+            profile: profile.clone(),
+            seed,
+            aligner,
+            wall_seconds,
+            results,
+            skipped_sites: Vec::new(),
+        }
+    }
+
+    pub fn summary(&self) -> PanelSummary {
+        let mut s = PanelSummary::default();
+        for (_, reason) in &self.skipped_sites {
+            *s.skipped.entry(reason.label().to_owned()).or_default() += 1;
+        }
+        for r in &self.results {
+            s.timing.add(&r.timing);
+            let is_null = r.case.is_null();
+            match &r.status {
+                CaseStatus::Skipped(reason) => {
+                    *s.skipped.entry(reason.label().to_owned()).or_default() += 1;
+                }
+                CaseStatus::CallerFailed { .. } => s.caller_failures += 1,
+                CaseStatus::Evaluated(e) => {
+                    s.edge_calls += e.edge_calls.len() as u32;
+                    s.truncated_contexts += u32::from(e.truncated_context);
+                    s.false_observations += e.false_observations.unwrap_or(0);
+                    if is_null {
+                        s.nulls += 1;
+                        s.extra_in_nulls += e.extra_calls.len() as u32;
+                        s.nulls_with_calls += u32::from(!e.extra_calls.is_empty());
+                        s.null_background.add(&e.alignment.background);
+                        continue;
+                    }
+                    s.events += 1;
+                    s.extra_in_events += e.extra_calls.len() as u32;
+                    let outcome = e.outcome.unwrap_or(Outcome::Uninformative);
+                    *s.outcomes.entry(outcome.as_str().to_owned()).or_default() += 1;
+
+                    let a = r.case.allele().expect("not a null");
+                    let order = match a.kind() {
+                        SvKind::Del => 0,
+                        SvKind::Ins => 1,
+                        SvKind::Complex => 2,
+                    };
+                    let key = format!(
+                        "{order}{:>7}|{} {}",
+                        bin_order(a.size()),
+                        a.kind().as_str(),
+                        size_bin(a.size())
+                    );
+                    for stratum in [
+                        s.by_stratum.entry(key).or_default(),
+                        s.by_context
+                            .entry(r.case.context_class().to_owned())
+                            .or_default(),
+                    ] {
+                        stratum.events += 1;
+                        stratum.matched += u32::from(outcome == Outcome::Matched);
+                        stratum.uninformative += u32::from(outcome == Outcome::Uninformative);
+                        stratum.signals.0.add(&e.alignment.informative);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    /// True if any case failed. Skips and uninformative cases do not count.
+    pub fn has_failures(&self) -> bool {
+        self.results.iter().any(CaseResult::is_failure)
+    }
+
+    /// One screen of results.
+    pub fn render(&self) -> String {
+        let s = self.summary();
+        let mut o = String::new();
+        let _ = writeln!(
+            o,
+            "caller {}   scope {}   seed {}",
+            self.caller, self.scope, self.seed
+        );
+        let _ = writeln!(o, "profile {}", self.profile.summary());
+        if let Some(m) = &self.aligner.insert_model {
+            let _ = writeln!(
+                o,
+                "aligner {} {}   insert model {:.1}+/-{:.1} [{}, {}]",
+                self.aligner.name, self.aligner.version, m.mean, m.std, m.low, m.high
+            );
+        }
+        let _ = writeln!(
+            o,
+            "{} events, {} nulls, {} skipped, {} caller failures, {:.1}s wall",
+            s.events,
+            s.nulls,
+            s.skipped.values().sum::<u32>(),
+            s.caller_failures,
+            self.wall_seconds
+        );
+
+        if !s.by_stratum.is_empty() {
+            let _ = writeln!(o, "\nrecall by type and size");
+            render_strata(
+                &mut o,
+                s.by_stratum
+                    .iter()
+                    .map(|(k, v)| (k.split_once('|').map_or(k.as_str(), |x| x.1), v)),
+            );
+        }
+        if s.by_context.len() > 1 {
+            let _ = writeln!(o, "\nrecall by sequence context");
+            render_strata(&mut o, s.by_context.iter().map(|(k, v)| (k.as_str(), v)));
+        }
+
+        if !s.outcomes.is_empty() {
+            let _ = writeln!(
+                o,
+                "\nevents by outcome (first stage that lost the evidence)"
+            );
+            let mut v: Vec<_> = s.outcomes.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            for (k, n) in v {
+                let _ = writeln!(o, "  {k:<26}{n:>6}");
+            }
+        }
+
+        let _ = writeln!(o, "\nextra calls");
+        let _ = writeln!(o, "  in events {:>6}", s.extra_in_events);
+        let _ = writeln!(
+            o,
+            "  in nulls  {:>6}   ({} of {} nulls have a call)",
+            s.extra_in_nulls, s.nulls_with_calls, s.nulls
+        );
+        if s.edge_calls > 0 {
+            let _ = writeln!(o, "  at edges  {:>6}   (excluded)", s.edge_calls);
+        }
+        if s.false_observations > 0 {
+            let _ = writeln!(
+                o,
+                "  observations from fragments that cannot support an event: {}",
+                s.false_observations
+            );
+        }
+        if s.null_background.fragments > 0 {
+            let b = &s.null_background;
+            let pct = |n: u32| 100.0 * f64::from(n) / f64::from(b.fragments);
+            let _ = writeln!(
+                o,
+                "  aligner signal in null fragments: {:.2}% any ({:.2}% clip, {:.2}% split, {:.2}% discordant, {:.2}% mate-unmapped), {:.2}% mismapped",
+                pct(b.any),
+                pct(b.clip),
+                pct(b.split),
+                pct(b.discordant),
+                pct(b.mate_unmapped),
+                pct(b.mismapped)
+            );
+        }
+
+        if !s.skipped.is_empty() {
+            let _ = writeln!(o, "\nskipped");
+            for (k, n) in &s.skipped {
+                let _ = writeln!(o, "  {k:<26}{n:>6}");
+            }
+        }
+        if s.truncated_contexts > 0 {
+            let _ = writeln!(
+                o,
+                "\n{} contexts were clipped by a contig end",
+                s.truncated_contexts
+            );
+        }
+
+        let t = &s.timing;
+        let _ = writeln!(
+            o,
+            "\ntime (CPU s): simulate {:.1}, align {:.1}, prepare {:.1}, call {:.1}, evaluate {:.1}",
+            t.simulate, t.align, t.prepare, t.call, t.evaluate
+        );
+        let _ = writeln!(
+            o,
+            "results are specific to scope {}; do not combine across scopes",
+            self.scope
+        );
+        o
+    }
+}
+
+fn bin_order(size: u64) -> u64 {
+    match size_bin(size) {
+        "<50" => 0,
+        "50-99" => 1,
+        "100-299" => 2,
+        "300-999" => 3,
+        "1k-5k" => 4,
+        "5k-50k" => 5,
+        _ => 6,
+    }
+}
+
+fn render_strata<'a>(o: &mut String, rows: impl Iterator<Item = (&'a str, &'a Stratum)>) {
+    let _ = writeln!(
+        o,
+        "  {:<18}{:>6}{:>9}{:>8}{:>7}   % of informative fragments with signal",
+        "", "events", "matched", "recall", "uninf"
+    );
+    let _ = writeln!(
+        o,
+        "  {:<18}{:>6}{:>9}{:>8}{:>7}   {:>6}{:>6}{:>6}{:>7}{:>7}{:>8}",
+        "", "", "", "", "", "del", "ins", "clip", "split", "disc", "mate-un"
+    );
+    for (name, s) in rows {
+        let recall = s
+            .recall()
+            .map_or_else(|| "-".to_owned(), |r| format!("{:.1}%", 100.0 * r));
+        let g = &s.signals.0;
+        let pct = |n: u32| {
+            if g.fragments == 0 {
+                0.0
+            } else {
+                100.0 * f64::from(n) / f64::from(g.fragments)
+            }
+        };
+        let _ = writeln!(
+            o,
+            "  {name:<18}{:>6}{:>9}{recall:>8}{:>7}   {:>6.1}{:>6.1}{:>6.1}{:>7.1}{:>7.1}{:>8.1}",
+            s.events,
+            s.matched,
+            s.uninformative,
+            pct(g.cigar_del),
+            pct(g.cigar_ins),
+            pct(g.clip),
+            pct(g.split),
+            pct(g.discordant),
+            pct(g.mate_unmapped),
+        );
+    }
+}

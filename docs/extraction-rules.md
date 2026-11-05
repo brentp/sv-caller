@@ -27,7 +27,7 @@ Initial MAPQ floors:
 
 | Evidence | Floor |
 |---|---|
-| `pe` | Both mapped primary anchors >=20, verified from records or adequate mate tags |
+| `pe` | Both mapped primary anchors >=20, verified from records or from `MQ` |
 | `sr` | Both aligned segments >=20 |
 | `indel` | Primary anchor >=20 |
 | `clip` | Primary anchor >=20 |
@@ -222,4 +222,4 @@ Exercise these through pure extraction tests and the site simulation harness in
 - duplicates rejected and multi-source fragments counted once per candidate
 
 These fixtures accompany each affected feature; they do not block implementing
-the earlier CIGAR-only vertical slice on unfinished PE or assembly code.
+the first vertical slice on unfinished assembly code.

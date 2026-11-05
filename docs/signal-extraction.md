@@ -65,7 +65,9 @@ anomalies. They do not establish the other mate's MAPQ or full CIGAR. Never copy
 the current read's MAPQ into the mate field or classify missing mate metadata
 as low MAPQ.
 
-Use trustworthy mate tags where they provide the needed information. Otherwise
+Use `MQ` and `MC` when present: `MQ` gives the mate's MAPQ, and `MC` gives its
+reference end and clips, so a discordant pair can be judged from either record
+alone. Otherwise
 retain compact anchor summaries for candidate pairs and reconcile both observed
 primary anchors through a bounded cache and sorted temporary runs. Bootstrap
 summaries use this same reconciliation mechanism. Paired summaries are keyed

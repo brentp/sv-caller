@@ -40,7 +40,11 @@ Build a narrow vertical slice rather than all types and storage first:
 - coordinate-sorted BAM/CRAM reading and reference dictionary validation
 - run/sample/read-group metadata and deterministic fragment identity
 - extraction of primary-alignment CIGAR `I` and `D` operations at least `50 bp`
-- normalization into oriented junction observations
+- `SA`/supplementary split junctions, including adjacent query segments
+- terminal soft clips
+- discordant pairs, using a supplied library model and `MQ` and `MC` for the mate;
+  a pair without verifiable mate quality stays an unresolved diagnostic
+- normalization into oriented junction and breakend observations
 - deterministic clustering and per-candidate unique-fragment counts
 - conservative DEL and sequence-supported INS typing
 - VCF writer with coordinates, uncertainty, support, explicit filters, and `GT=./.`
@@ -56,16 +60,23 @@ reference FASTA is required, including for CRAM decoding where applicable.
 Acceptance:
 
 - tiny fixtures exercise 49/50 bp indels, reverse-strand reads, contig boundaries,
-  overlapping mates, duplicate flags, and multiple observations from one fragment
+  overlapping mates, duplicate flags, multiple observations from one fragment,
+  adjacent `SA` segments, clip 11/12 bp, and pairs just below/at the z threshold
+- the harness reports recall by evidence type, compared with the CIGAR-only baseline
+  of 11 of 988 chr19 events in [testing-harness.md](testing-harness.md)
 - a harness case runs the same production functions with injected library parameters
   and reports missed truth, extra calls, fragment counts, and evidence diagnostics
 - failing cases save enough input/profile/output to replay with one command
 - a small BAM round-trip exercises actual file decoding as well as the in-memory API
 - a real region produces inspectable calls and VCF that passes a standard validator
-- no binary format, depth, assembly, or genotype model is needed to run it
+- no binary format, depth, assembly, genotype model, or library bootstrap is needed
+  to run it; a real region uses a supplied library model
 
-This milestone is deliberately incomplete for recall. It proves extraction,
-fragment accounting, clustering, and output together.
+CIGAR indels alone recover almost nothing with a real aligner, so this slice starts
+with all four evidence types. It is still incomplete for recall: a clip pileup does
+not establish an insertion without sequence evidence, and repeat-context events can
+show little signal. It proves extraction, fragment accounting, clustering, and output
+together.
 
 ## Milestone 2: Complete Initial Discovery Evidence
 
@@ -73,9 +84,9 @@ Add the rules from [extraction-rules.md](extraction-rules.md):
 
 - bounded per-library bootstrap during the same scan, with replayable compact
   summaries and explicit fallback when the sample is insufficient
-- discordant pairs, with verified mate quality and canonical one-fragment emission
-- `SA`/supplementary split junctions, including adjacent query segments
-- terminal clips and anchored-unmapped-mate evidence
+- mate reconciliation for BAMs without `MQ` and `MC`, with canonical one-fragment
+  emission
+- anchored-unmapped-mate evidence
 - interval-aware PE clusters, precise junction clusters, and one-sided candidates
 - attachment of compatible coarse support to precise candidates
 - supported two-anchor BND output and unresolved one-sided debug output
