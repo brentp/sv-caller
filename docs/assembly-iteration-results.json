@@ -1,0 +1,174 @@
+{
+  "baseline_commit": "7e37822",
+  "minimum_sv_length": 50,
+  "seed": 7,
+  "development_contig": "chr19",
+  "holdout_contig": "chr20",
+  "match_rules_unchanged": true,
+  "timing_note": "Panel wall seconds include simulation, alignment and scheduling; overlapping runs make speed ratios invalid. No production performance change accepted.",
+  "baseline": {
+    "chr19": {
+      "report": ".sv-harness/reports/2026-11-05/chr19/caller/report.json",
+      "sha256": "82e03e92f78f00b992b89adeda881867f1a2753d9122c1a1aa5cc5e504c8bb98",
+      "events": 988,
+      "matched": 543,
+      "resolved": 484,
+      "exact": 467,
+      "event_extras": 190,
+      "edge_calls": 225,
+      "null_windows": 988,
+      "null_extras": 0,
+      "length_unknown": 59,
+      "tolerance": 10,
+      "equivalent": 7,
+      "scored_precision": 0.7407912687585266,
+      "panel_wall_seconds": 209.218903223
+    },
+    "chr20": {
+      "report": ".sv-harness/reports/2026-11-05/chr20/caller/report.json",
+      "sha256": "cce44640926b187ac044d0e1345712c99c35622da40b734172d2cc5dca4d946e",
+      "events": 802,
+      "matched": 450,
+      "resolved": 422,
+      "exact": 407,
+      "event_extras": 174,
+      "edge_calls": 79,
+      "null_windows": 802,
+      "null_extras": 0,
+      "length_unknown": 28,
+      "equivalent": 5,
+      "tolerance": 10,
+      "scored_precision": 0.7211538461538461,
+      "panel_wall_seconds": 147.683622283
+    }
+  },
+  "experiments": {
+    "graph-edges": {
+      "decision": "rejected",
+      "reports": {
+        "chr19": {
+          "report": ".sv-harness/reports/assembly-ideas/chr19/graph-edges/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+          "sha256": "faeea83485cf2b65c63ba2d4e37cefe2b50c5384fc94893f67fb9f5f4b02a21e",
+          "events": 988,
+          "matched": 537,
+          "resolved": 479,
+          "exact": 463,
+          "event_extras": 197,
+          "edge_calls": 225,
+          "null_windows": 988,
+          "null_extras": 0,
+          "length_unknown": 58,
+          "tolerance": 8,
+          "equivalent": 8,
+          "scored_precision": 0.7316076294277929,
+          "panel_wall_seconds": 97.385911905
+        }
+      }
+    },
+    "recruitment": {
+      "decision": "rejected",
+      "reports": {
+        "chr19": {
+          "report": ".sv-harness/reports/assembly-ideas/chr19/recruitment/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+          "sha256": "765e855649e872956d7c9680ea91218ab9202ef85e81c84f059fc20521e60365",
+          "events": 988,
+          "matched": 544,
+          "resolved": 485,
+          "exact": 468,
+          "event_extras": 188,
+          "edge_calls": 225,
+          "null_windows": 988,
+          "null_extras": 0,
+          "length_unknown": 59,
+          "tolerance": 10,
+          "equivalent": 7,
+          "scored_precision": 0.7431693989071039,
+          "panel_wall_seconds": 90.121213784
+        },
+        "chr20": {
+          "report": ".sv-harness/reports/assembly-ideas/chr20/recruitment/human_g1k_v38_decoy_phix.chr20.7bb0a7e55211.report.json",
+          "sha256": "16322c15479d5c6ac79b06ba921a9be4dc097ddbc8c0b1dd0677f3df787538ab",
+          "events": 802,
+          "matched": 448,
+          "resolved": 420,
+          "exact": 407,
+          "event_extras": 175,
+          "edge_calls": 79,
+          "null_windows": 802,
+          "null_extras": 0,
+          "length_unknown": 28,
+          "equivalent": 5,
+          "tolerance": 8,
+          "scored_precision": 0.7191011235955056,
+          "panel_wall_seconds": 56.548781296
+        }
+      }
+    },
+    "validation": {
+      "decision": "rejected",
+      "reports": {
+        "chr19": {
+          "report": ".sv-harness/reports/assembly-ideas/chr19/validation/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+          "sha256": "e78248130fbfe1be9f06abc24433ae87b56187f472aea7e5207ccc7968cb5960",
+          "events": 988,
+          "matched": 543,
+          "resolved": 484,
+          "exact": 467,
+          "event_extras": 198,
+          "edge_calls": 222,
+          "null_windows": 988,
+          "null_extras": 0,
+          "length_unknown": 59,
+          "tolerance": 10,
+          "equivalent": 7,
+          "scored_precision": 0.7327935222672065,
+          "panel_wall_seconds": 92.853793431
+        }
+      }
+    },
+    "graph-ranking": {
+      "decision": "rejected",
+      "reports": {
+        "chr19": {
+          "report": ".sv-harness/reports/assembly-ideas/chr19/graph-ranking/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+          "sha256": "a71e14100266659f393b16501bca9b5e04e0395bd41c57531926f25cac18afd7",
+          "events": 988,
+          "matched": 541,
+          "resolved": 482,
+          "exact": 465,
+          "event_extras": 196,
+          "edge_calls": 225,
+          "null_windows": 988,
+          "null_extras": 0,
+          "length_unknown": 59,
+          "tolerance": 10,
+          "equivalent": 7,
+          "scored_precision": 0.7340569877883311,
+          "panel_wall_seconds": 157.224476286
+        }
+      }
+    },
+    "reference-veto": {
+      "decision": "rejected",
+      "reports": {
+        "chr19": {
+          "report": ".sv-harness/reports/assembly-ideas/chr19/reference-veto/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+          "sha256": "128c7fbfc1fcf35a081b7342c9bdec510c2b58980c919784c8997d14a4c58d4d",
+          "events": 988,
+          "matched": 543,
+          "resolved": 484,
+          "exact": 467,
+          "event_extras": 190,
+          "edge_calls": 225,
+          "null_windows": 988,
+          "null_extras": 0,
+          "length_unknown": 59,
+          "tolerance": 10,
+          "equivalent": 7,
+          "scored_precision": 0.7407912687585266,
+          "panel_wall_seconds": 141.94213589
+        }
+      }
+    }
+  }
+}

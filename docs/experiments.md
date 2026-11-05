@@ -380,3 +380,27 @@ separation. Default callers continue to use 50 bp; replay keeps the saved scorin
 rules. Manta cache identity includes the configured reporting minimum, and the
 legacy default-50 cache remains reusable. See small-variants.md and the aggregate
 sensitivity-specificity-results.json.
+
+## Local Assembly Recruitment, Graph And Read-Validation Experiments
+
+Reread the design/implementation/extraction/classification/support notes and tested
+five independent changes with three sub-agents. The current caller already performs
+bounded local assembly, contig-to-reference WFA alignment and read-to-allele fits;
+corrected stale implementation notes describing assembly as deferred.
+
+From baseline 7e37822 (chr19 543 matches/484 resolved/190 extras), requiring observed
+graph edges gave 537/479/197; ranking by edge abundance with node fallback gave
+541/482/196; weak-assembly read-placement rescue with a local REF preference check
+gave 543/484/198; applying only the reference veto to existing assembled fits gave
+543/484/190. None improved development. Context-overlap recruitment gave 544/485/188,
+but aggregate-only heldout validation changed chr20 from 450/422/174 to 448/420/175.
+Rejected all five patches; production code, thresholds and match rules are unchanged.
+All runs retained zero null-window calls. Candidate library tests passed, including
+fixtures for low-coverage graph paths, context overlap and ambiguous read support.
+
+See [assembly-iteration.md](assembly-iteration.md) for hypotheses, exact decisions,
+validation counts, timing limits and the next proposed branch-selection experiment;
+[assembly-iteration-results.json](assembly-iteration-results.json) records report
+checksums and aggregate metrics. No production sensitivity/specificity gain is
+claimed from this round, and failed development candidates did not drive holdout
+failure inspection.

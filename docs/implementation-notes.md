@@ -28,17 +28,21 @@ the caller only through the `Caller` trait.
 
 `wfa2lib-rs` is a path dependency on a local checkout at `../wfa2lib-rs`, which has a
 free-text-start fix. Pin it to a released commit once that fix is published. It is only
-used when `Config::score_alleles` is on, which is off by default; see
+used by default for assembled-contig-to-reference alignment. Optional whole-read
+WFA allele scoring is controlled by `Config::score_alleles`, which is off by default;
+the default read support path uses anchored whole-read fits. See
 [experiments.md](experiments.md).
 
-## Deferred Local Assembly And Alignment
+## Local Assembly And Further Alignment Work
 
-The earlier design identified Rust [`debruijn`](https://docs.rs/debruijn/) for local
-graph construction and [`COMBINE-lab/wfa2lib-rs`](https://github.com/COMBINE-lab/wfa2lib-rs)
-for alignment/refinement as candidates. Treat these as provisional choices to
-verify when assembly is implemented, including API, maintenance, licensing, build
-requirements, and actual performance on saved insertion cases. No choice here is
-a frozen interface or a dependency of initial discovery.
+The earlier design considered Rust [`debruijn`](https://docs.rs/debruijn/) for
+local graph construction and [`COMBINE-lab/wfa2lib-rs`](https://github.com/COMBINE-lab/wfa2lib-rs)
+for alignment/refinement. The current caller uses an in-repository bounded de Bruijn
+assembler in `assemble.rs`, aligns its contigs to local reference with two-piece
+affine WFA, and validates resulting alleles with reads. These are implemented;
+the dependency choices and interfaces can still evolve through measured experiments.
+See [assembly-iteration.md](assembly-iteration.md) for recruitment, graph and
+read-validation experiments.
 
 Try clip consensus/local alignment before graph assembly. Keep the assembly
 interface candidate-local and resource-bounded. Preserve derived contigs,
