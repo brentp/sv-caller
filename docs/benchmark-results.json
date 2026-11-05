@@ -68,8 +68,8 @@
         "missing_from_base": 0,
         "gained_count": 280,
         "lost_count": 20,
-        "extra_added_count": 179,
-        "extra_removed_count": 26
+        "extra_added_count": 178,
+        "extra_removed_count": 27
       }
     },
     "chr20": {
@@ -136,7 +136,7 @@
         "missing_from_base": 0,
         "gained_count": 222,
         "lost_count": 13,
-        "extra_added_count": 178,
+        "extra_added_count": 177,
         "extra_removed_count": 14
       }
     }
@@ -409,5 +409,11 @@
       "case_count": 1604,
       "passing_calls": 771
     }
+  },
+  "serialization_validation": {
+    "passing_replacement_deletions": 43,
+    "case_vcfs": 39,
+    "bcftools_parse_failures": 0,
+    "primary_calling_changed": false
   }
 }

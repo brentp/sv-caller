@@ -111,7 +111,22 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     // removed between the two anchors. SVLEN is the net length change.
     let mut ref_allele = anchor.clone();
     let (svtype, alt, svlen) = match c.kind {
-        Kind::Del => ("DEL", "<DEL>".to_owned(), Some(-((c.end - c.start) as i64))),
+        Kind::Del => {
+            if let Some(s) = &c.seq
+                && !s.is_empty()
+            {
+                ref_allele.push_str(&String::from_utf8_lossy(
+                    &reference.fetch(&c.contig, c.start, c.end)?,
+                ));
+                (
+                    "DEL",
+                    format!("{anchor}{}", String::from_utf8_lossy(s)),
+                    Some(s.len() as i64 - (c.end - c.start) as i64),
+                )
+            } else {
+                ("DEL", "<DEL>".to_owned(), Some(-((c.end - c.start) as i64)))
+            }
+        }
         Kind::Ins => match &c.seq {
             Some(s) => {
                 ref_allele.push_str(&String::from_utf8_lossy(
@@ -169,6 +184,35 @@ mod tests {
     use super::*;
     use crate::reference::MemoryRef;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn deletion_replacement_preserves_inserted_bases_and_net_size() {
+        let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
+        let mut call = SvCall {
+            contig: "c".to_owned(),
+            start: 4,
+            end: 10,
+            kind: Kind::Del,
+            seq: Some(b"TT".to_vec()),
+            inserted: None,
+            support: 3,
+            sources: BTreeMap::new(),
+            precise: true,
+            filters: Vec::new(),
+        };
+        let text = record(0, &call, &reference).unwrap();
+        let fields: Vec<_> = text.split('\t').collect();
+        assert_eq!((fields[1], fields[3], fields[4]), ("4", "TACGTAC", "TTT"));
+        assert!(fields[7].contains("SVLEN=-4"));
+        assert!(fields[7].contains("END=10"));
+        // Applying the VCF alleles produces exactly the caller's replacement haplotype.
+        let result = format!("{}{}{}", "ACG", fields[4], "GT");
+        assert_eq!(result, "ACGTTTGT");
+        call.seq = None;
+        let pure = record(0, &call, &reference).unwrap();
+        assert!(pure.contains("\tT\t<DEL>\t"));
+        assert!(pure.contains("SVLEN=-6"));
+    }
 
     #[test]
     fn resolved_insertion_replacing_reference_writes_both_alleles_and_net_size() {

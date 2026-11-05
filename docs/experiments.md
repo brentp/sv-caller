@@ -295,3 +295,23 @@ chr20; null calls remain 1 and 0. This is a caller-contract fix, not a threshold
 chosen to flip those cases. The boundary fixture uses a non-default 100-base minimum
 and checks both sides of the boundary, replacement alleles and unknown lengths.
 No speed improvement is claimed; this adds no read scan or alignment pass.
+
+## VCF Deletion Replacement Alleles
+
+The internal caller can represent a deletion that also inserts a shorter sequence.
+The writer previously emitted every deletion symbolically, dropping that sequence
+and reporting the full removed span as SVLEN. Resolved replacements now write the
+anchored reference and alternate alleles and report inserted length minus removed
+length. Pure deletions keep their compact symbolic representation.
+
+For example, replacing six reference bases with two inserted bases is a net
+four-base deletion. Its VCF now reconstructs that same sample haplotype instead of
+implying six bases were removed with nothing inserted. The unit fixture verifies
+the haplotype and the pure-deletion case.
+
+The truth-scored internal calls and their counts are unchanged. All 43 passing
+deletions with nonempty replacement sequence across 39 development/held-out case
+VCFs were regenerated; their REF lengths, ALT payloads and net SVLEN values agree
+with the internal calls, and every file parses with bcftools. No held-out failure
+was used to choose a calling rule. All 139 workspace tests and all-target clippy
+checks pass. This corrects exported alleles, not an observed recall increase.
