@@ -2,7 +2,7 @@
   "date": "2026-11-05",
   "seed": 7,
   "profile": "30x; 2x150; fragment 350 +/- 50; substitution rate 0.002; isolated events and matching nulls; single-contig index",
-  "selected_experiment": "a10 (pair-linked assembly with minimum net SV size)",
+  "selected_experiment": "independent clip-flank support and sequence-supported junction confidence",
   "contigs": {
     "chr19": {
       "baseline": {
@@ -23,18 +23,18 @@
       },
       "caller": {
         "events": 988,
-        "matched": 551,
+        "matched": 543,
         "match_classes": {
           "exact": 467,
-          "length_unknown": 67,
+          "equivalent": 7,
           "tolerance": 10,
-          "equivalent": 7
+          "length_unknown": 59
         },
-        "benchmark_like_matched": 611,
-        "extra_in_events": 234,
+        "benchmark_like_matched": 580,
+        "extra_in_events": 190,
         "nulls": 988,
-        "extra_in_nulls": 1,
-        "caller_seconds_summed_over_cases": 315.82,
+        "extra_in_nulls": 0,
+        "caller_seconds_summed_over_cases": 468.15,
         "caller_failures": 0
       },
       "manta": {
@@ -58,18 +58,18 @@
         "baseline_resolved_matches": 260,
         "retained_resolved_matches": 249,
         "baseline_benchmark_matches": 301,
-        "retained_benchmark_matches": 285,
+        "retained_benchmark_matches": 284,
         "missed_outcomes": {
-          "candidate_not_called": 1,
+          "candidate_not_called": 2,
           "filtered": 1,
-          "imprecise": 18
+          "imprecise": 17
         },
         "missing_from_new": 0,
         "missing_from_base": 0,
-        "gained_count": 280,
+        "gained_count": 272,
         "lost_count": 20,
-        "extra_added_count": 178,
-        "extra_removed_count": 27
+        "extra_added_count": 140,
+        "extra_removed_count": 29
       }
     },
     "chr20": {
@@ -91,18 +91,18 @@
       },
       "caller": {
         "events": 802,
-        "matched": 456,
+        "matched": 450,
         "match_classes": {
           "exact": 407,
-          "length_unknown": 33,
           "equivalent": 5,
-          "tolerance": 11
+          "tolerance": 10,
+          "length_unknown": 28
         },
-        "benchmark_like_matched": 506,
-        "extra_in_events": 210,
+        "benchmark_like_matched": 484,
+        "extra_in_events": 174,
         "nulls": 802,
         "extra_in_nulls": 0,
-        "caller_seconds_summed_over_cases": 258.78,
+        "caller_seconds_summed_over_cases": 346.68,
         "caller_failures": 0
       },
       "manta": {
@@ -122,22 +122,23 @@
       },
       "manta_comparison": {
         "baseline_matches": 247,
-        "retained_matches": 234,
+        "retained_matches": 233,
         "baseline_resolved_matches": 224,
         "retained_resolved_matches": 216,
         "baseline_benchmark_matches": 254,
-        "retained_benchmark_matches": 243,
+        "retained_benchmark_matches": 242,
         "missed_outcomes": {
-          "filtered": 1,
-          "imprecise": 11,
+          "candidate_not_called": 1,
+          "filtered": 2,
+          "imprecise": 10,
           "wrong_type": 1
         },
         "missing_from_new": 0,
         "missing_from_base": 0,
-        "gained_count": 222,
-        "lost_count": 13,
-        "extra_added_count": 177,
-        "extra_removed_count": 14
+        "gained_count": 217,
+        "lost_count": 14,
+        "extra_added_count": 148,
+        "extra_removed_count": 16
       }
     }
   },
@@ -415,5 +416,6 @@
     "case_vcfs": 39,
     "bcftools_parse_failures": 0,
     "primary_calling_changed": false
-  }
+  },
+  "specificity_results": "sensitivity-specificity-results.json"
 }

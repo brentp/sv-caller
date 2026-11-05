@@ -43,6 +43,9 @@ pub struct PanelReport {
     pub seed: u64,
     pub aligner: AlignerIdentity,
     pub wall_seconds: f64,
+    /// Evaluation settings, so changed matching tolerances cannot pass a comparison gate.
+    #[serde(default)]
+    pub match_rules: crate::eval::MatchRules,
     pub results: Vec<CaseResult>,
     /// Requested sites dropped before simulation, with why.
     #[serde(default)]
@@ -58,6 +61,9 @@ pub struct PanelSummary {
     pub caller_failures: u32,
     pub outcomes: BTreeMap<String, u32>,
     pub extra_in_events: u32,
+    /// Event windows containing at least one unmatched, non-edge passing call.
+    #[serde(default)]
+    pub event_windows_with_extras: u32,
     pub extra_in_nulls: u32,
     pub nulls_with_calls: u32,
     pub edge_calls: u32,
@@ -74,6 +80,27 @@ pub struct PanelSummary {
     pub by_context: BTreeMap<String, Stratum>,
     /// False signal in null cases, a floor for what a caller must reject.
     pub null_background: Signals,
+}
+
+impl PanelSummary {
+    /// Reference-only windows with any passing non-edge call. This is a window
+    /// false-positive rate, not a per-base or whole-genome error rate.
+    pub fn null_false_positive_rate(&self) -> Option<f64> {
+        (self.nulls > 0).then(|| f64::from(self.nulls_with_calls) / f64::from(self.nulls))
+    }
+
+    pub fn null_specificity(&self) -> Option<f64> {
+        self.null_false_positive_rate().map(|rate| 1.0 - rate)
+    }
+
+    /// One-to-one primary matches divided by primary matches plus non-edge extras
+    /// in events and nulls. Excluded edge/outside calls are reported separately.
+    pub fn scored_precision(&self) -> Option<f64> {
+        let matched = self.outcomes.get("matched").copied().unwrap_or(0);
+        let total =
+            u64::from(matched) + u64::from(self.extra_in_events) + u64::from(self.extra_in_nulls);
+        (total > 0).then(|| f64::from(matched) / total as f64)
+    }
 }
 
 impl PanelReport {
@@ -93,6 +120,7 @@ impl PanelReport {
             seed,
             aligner,
             wall_seconds,
+            match_rules: crate::eval::MatchRules::default(),
             results,
             skipped_sites: Vec::new(),
         }
@@ -133,6 +161,7 @@ impl PanelReport {
                         *s.observed_by_source.entry(source.clone()).or_default() += n;
                     }
                     s.extra_in_events += e.extra_calls.len() as u32;
+                    s.event_windows_with_extras += u32::from(!e.extra_calls.is_empty());
                     let outcome = e.outcome.unwrap_or(Outcome::Uninformative);
                     *s.outcomes.entry(outcome.as_str().to_owned()).or_default() += 1;
 
@@ -237,6 +266,28 @@ impl PanelReport {
                 s.benchmark_like_matches, s.events
             );
         }
+        if let Some(precision) = s.scored_precision() {
+            let _ = writeln!(
+                o,
+                "scored precision (primary matches / matches + non-edge extras): {:.2}%",
+                100.0 * precision
+            );
+        }
+        if let Some(rate) = s.null_false_positive_rate() {
+            let _ = writeln!(
+                o,
+                "reference-only window FPR: {}/{} ({:.3}%); specificity {:.3}%",
+                s.nulls_with_calls,
+                s.nulls,
+                100.0 * rate,
+                100.0 * (1.0 - rate)
+            );
+        }
+        let _ = writeln!(
+            o,
+            "event windows with extras: {}/{}; excluded edge/outside calls: {}",
+            s.event_windows_with_extras, s.events, s.edge_calls
+        );
         if !s.observed_by_source.is_empty() && s.informative_fragments > 0 {
             let _ = write!(o, "informative fragments observed by source:");
             for (k, n) in &s.observed_by_source {
@@ -342,6 +393,7 @@ impl PanelReport {
             && self.seed == other.seed
             && self.profile == other.profile
             && self.aligner == other.aligner
+            && self.match_rules.same_scoring(&other.match_rules)
             && self.results.len() == other.results.len()
             && index(self).len() == self.results.len()
             && index(self) == index(other)
@@ -454,6 +506,25 @@ impl Comparison {
             base.extra_in_nulls,
             new.extra_in_nulls
         );
+        if let (Some(a), Some(b)) = (base.scored_precision(), new.scored_precision()) {
+            let _ = writeln!(
+                o,
+                "scored precision (excluding edge/outside calls): {:.2}% -> {:.2}%",
+                100.0 * a,
+                100.0 * b
+            );
+        }
+        if let (Some(a), Some(b)) = (
+            base.null_false_positive_rate(),
+            new.null_false_positive_rate(),
+        ) {
+            let _ = writeln!(
+                o,
+                "reference-only window FPR: {:.3}% -> {:.3}%",
+                100.0 * a,
+                100.0 * b
+            );
+        }
         let mut coverage = |label: &str, retained: u32, total: u32| {
             if total > 0 {
                 let _ = writeln!(
@@ -508,13 +579,16 @@ impl Comparison {
 
 fn bin_order(size: u64) -> u64 {
     match size_bin(size) {
-        "<50" => 0,
-        "50-99" => 1,
-        "100-299" => 2,
-        "300-999" => 3,
-        "1k-5k" => 4,
-        "5k-50k" => 5,
-        _ => 6,
+        "<20" => 0,
+        "20-29" => 1,
+        "30-39" => 2,
+        "40-49" => 3,
+        "50-99" => 4,
+        "100-299" => 5,
+        "300-999" => 6,
+        "1k-5k" => 7,
+        "5k-50k" => 8,
+        _ => 9,
     }
 }
 

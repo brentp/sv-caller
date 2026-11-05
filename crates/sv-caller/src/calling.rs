@@ -1069,6 +1069,84 @@ mod tests {
     }
 
     #[test]
+    fn configured_minimum_enables_twenty_base_indels_without_split_tags() {
+        let mut state = 47_u64;
+        let seq: Vec<u8> = (0..4000)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 60) as usize & 3]
+            })
+            .collect();
+        let reference = reference(&seq);
+        let contigs = vec![("c".to_owned(), seq.len() as u64)];
+        for (kind, cigar, payload) in [
+            (
+                Kind::Del,
+                vec![(b'M', 50), (b'D', 20), (b'M', 100)],
+                [seq[950..1000].to_vec(), seq[1020..1120].to_vec()].concat(),
+            ),
+            (
+                Kind::Ins,
+                vec![(b'M', 50), (b'I', 20), (b'M', 80)],
+                [
+                    seq[950..1000].to_vec(),
+                    seq[3000..3020].to_vec(),
+                    seq[1000..1080].to_vec(),
+                ]
+                .concat(),
+            ),
+            (
+                Kind::Del,
+                vec![(b'M', 50), (b'S', 100)],
+                [seq[950..1000].to_vec(), seq[1020..1120].to_vec()].concat(),
+            ),
+        ] {
+            let reads: Vec<_> = [1, 2]
+                .map(|frag| crate::Alignment {
+                    name: format!("fragment{frag}").into_bytes(),
+                    tid: 0,
+                    pos: 950,
+                    mapq: 60,
+                    cigar: cigar.clone(),
+                    seq: payload.clone(),
+                    ..crate::Alignment::default()
+                })
+                .to_vec();
+            let original = Config {
+                assemble: false,
+                ..Config::default()
+            };
+            assert!(
+                crate::call_records(&reads, &contigs, &reference, &original, &lib())
+                    .unwrap()
+                    .calls
+                    .is_empty()
+            );
+            let small = Config {
+                min_sv_len: 20,
+                ..original
+            };
+            let calls = crate::call_records(&reads, &contigs, &reference, &small, &lib()).unwrap();
+            if cigar.iter().any(|(op, _)| *op == b'S') {
+                assert!(
+                    calls
+                        .calls
+                        .iter()
+                        .any(|c| c.is_pass() && c.sources.contains_key(&Source::Realigned)),
+                    "soft clips establish a junction without any SA tag"
+                );
+            }
+            assert!(calls.calls.iter().any(|c| c.kind == kind
+                && c.is_pass()
+                && if kind == Kind::Del {
+                    c.end - c.start == 20
+                } else {
+                    c.inserted == Some(20)
+                }));
+        }
+    }
+
+    #[test]
     fn minimum_event_size_uses_net_change_and_preserves_unknown_lengths() {
         let config = Config {
             min_sv_len: 100,

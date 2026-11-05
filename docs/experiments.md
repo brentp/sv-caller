@@ -11,41 +11,44 @@ at 30x, 2x150, insert 350+/-50, with 1/500 base errors, seed 7, and a single-con
 index. There is no background variation, and a contig-limited index removes most
 mapping difficulty, so precision here is optimistic.
 
-**Matched** is the primary score: both breakpoints within 10 bp and size within 10%,
+**Matched** is the primary score: both breakpoints within 10 bp and size error within max(10 bp, 10% of truth size),
 or an equivalent haplotype. **Extra** is passing calls that match nothing in event
 cases. **Null** is passing calls in reference-only cases.
 
 ## Current Result
 
-The selected caller is **a10**: local assembly, ordinary context reads, fragment-scale
-region grouping, contig-tail placement, longer k-mers, corrected paired-clip allele
-accounting, assembly regions connected by discordant pairs, and the configured
-minimum applied to known net event sizes. a6 and a9 were
-measured and rejected. A few lost Manta matches are acceptable when overall
-performance improves; Manta agreement is a diagnostic, not a veto.
+The selected caller combines local assembly, ordinary context reads, contig-tail
+placement and realignment, fragment-connected regions, independent support on
+unresolved clip flanks, and sequence-supported junction confidence. The configured
+minimum remains 50 bp by default. A separate, explicitly configured 20–49 bp lane is
+now available; its results and stricter matching rules are in small-variants.md.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 551 of 988 (55.8%) | 456 of 802 (56.9%) |
-| Matches with known length | 484 | 423 |
+| Matched | 543 of 988 (55.0%) | 450 of 802 (56.1%) |
+| Matches with known length | 484 | 422 |
 | Exact matches | 467 | 407 |
-| Benchmark-like (500 bp, 30% size) | 611 (61.8%) | 506 (63.1%) |
-| Extra calls in events | 234 | 210 |
-| Extra calls in nulls | 1 | 0 |
+| Benchmark-like (500 bp, 30% size) | 580 (58.7%) | 484 (60.3%) |
+| Extra calls in events | 190 | 174 |
+| Extra calls in nulls | 0 | 0 |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 271/291 (93.1%) | 234/247 (94.7%) |
+| Manta matches retained | 271/291 (93.1%) | 233/247 (94.3%) |
 | Manta resolved matches retained with length | 249/260 (95.8%) | 216/224 (96.4%) |
 
-Relative to the committed caller, primary matches rise from 321 to 551 on chr19 and
-267 to 456 on chr20. Unknown-length matches fall from 167 to 67 and from 142 to 33,
-respectively. Extra calls fall by 23 on chr19 but rise by 9 on chr20; null calls are
-unchanged. Similar recall across contigs is encouraging, but it does not establish
-generalization to other samples or real reads.
+Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 543 on chr19 and
+267 to 450 on chr20. Unknown-length matches fall from 167 to 59 and from 142 to 28.
+Extra event calls fall from 257 to 190 and from 201 to 174; null calls fall from 1/0
+to 0/0. Similar recall across contigs is encouraging, but does not establish
+performance on other samples or real reads.
 
-The near-perfect Manta target is **not met**. A 99% retention gate correctly fails on
-both contigs. Manta has far fewer extra calls: 58/36 in events and no null calls.
-Our higher simulated recall is therefore not evidence that this caller is better
-than Manta overall.
+In the latest specificity iteration, event extras fall 444 -> 364 across both
+contigs and scored precision rises 69.35% -> 73.18%. Primary matches fall 1,007 ->
+993: 13 net position-only matches and one imprecise known-size match are lost; exact
+and haplotype-equivalent matches are retained. Manta still has fewer extras (94)
+and higher scored precision (85.13%). Both callers have zero observed calls in the
+1,790 null windows. A few lost Manta matches are acceptable for better overall
+performance; agreement is a diagnostic, not a veto. Full definitions and excluded
+edge/outside call counts are in specificity.md.
 
 The larger assembly search costs time. Per-case intervals in reports are summed
 elapsed durations across concurrent workers, not process CPU measurements, and can
@@ -352,3 +355,28 @@ scored precision rises 70.80% -> 73.18%; all exact/equivalent matches are retain
 Against the start of this iteration, event extras fall 444 -> 364 and primary
 matches 1,007 -> 993. The tradeoff is 13 net position-only matches and one imprecise
 known-size match. This is accepted for improved specificity, not hidden as a gain.
+
+## Explicit Small-Variant And Specificity Reporting Lane
+
+Expose the existing configurable production minimum as --min-sv-len in both CLIs
+and replay, retaining the 50 bp default. Load the full catalog down to the selected
+minimum instead of silently discarding sub-50 sites before selection. Balance new
+20–29/30–39/40–49 bins. Record full MatchRules and reject incompatible scoring when
+enforcing a comparison gate; diagnostic indel thresholds can differ without
+changing primary matching or informative fragments.
+
+The 20–49 bp pilot uses 240 DEL/INS cases per contig plus nulls, matched at 2 bp
+rather than the old 10 bp absolute floor. Manta uses minScoredVariantSize=20 with
+its remaining filters unchanged. On the same selected cases, the current caller
+with its default 50 bp minimum has no length-resolved matches; setting 20 recovers
+419/480 length-resolved events (412 exact, 7 equivalent), plus one position-only
+match. Manta recovers 323/480, all exact. Event extras are 41 versus Manta's 13;
+scored precision is 91.11% versus 96.13%. Both have zero calls in 480 null windows.
+This is a separate exploratory lane, not a change to the established large panel.
+
+Direct fixtures verify 20 bp CIGAR deletions/insertions and a soft-clip-only deletion
+without any SA tag, along with zero-minimum rejection and diagnostic/matching
+separation. Default callers continue to use 50 bp; replay keeps the saved scoring
+rules. Manta cache identity includes the configured reporting minimum, and the
+legacy default-50 cache remains reusable. See small-variants.md and the aggregate
+sensitivity-specificity-results.json.

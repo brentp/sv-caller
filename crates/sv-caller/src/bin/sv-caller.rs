@@ -41,6 +41,9 @@ enum Command {
         read_length: u32,
         #[arg(long, default_value = "SAMPLE")]
         sample: String,
+        /// Smallest net variant size to pass (use 20 for a sub-50bp lane).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+        min_sv_len: u32,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
@@ -57,9 +60,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         read_length,
         sample,
         candidates,
+        min_sv_len,
     } = Cli::parse().command;
     let start = Instant::now();
-    let config = Config::default();
+    let config = Config {
+        min_sv_len,
+        ..Config::default()
+    };
     let library = Library {
         median: insert_median,
         sigma: insert_sigma,

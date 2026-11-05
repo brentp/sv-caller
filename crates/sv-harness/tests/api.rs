@@ -290,6 +290,15 @@ fn comparison_reports_length_resolution_and_checks_experiment_inputs() {
     next.aligner.version.push('x');
     assert!(!baseline.same_panel(&next));
     next = baseline.clone();
+    next.match_rules.breakpoint_tolerance = 2;
+    assert!(!baseline.same_panel(&next));
+    next = baseline.clone();
+    next.match_rules.signal_min_indel = 20;
+    assert!(
+        baseline.same_panel(&next),
+        "diagnostic minima do not change primary matching"
+    );
+    next = baseline.clone();
     next.results.push(next.results[0].clone());
     assert!(
         !baseline.same_panel(&next),
@@ -335,4 +344,52 @@ fn comparison_cli_enforces_recall_and_writes_the_work_queue() {
     assert_eq!(check(&baseline, "1.1").status.code(), Some(2));
     next.profile.depth += 1.0;
     assert_eq!(check(&next, "0.99").status.code(), Some(2));
+}
+
+#[test]
+fn specificity_and_precision_keep_window_and_call_denominators_distinct() {
+    let mut summary = sv_harness::PanelSummary {
+        nulls: 10,
+        nulls_with_calls: 1,
+        extra_in_nulls: 3,
+        extra_in_events: 2,
+        ..sv_harness::PanelSummary::default()
+    };
+    summary.outcomes.insert("matched".to_owned(), 5);
+    assert_eq!(summary.null_false_positive_rate(), Some(0.1));
+    assert_eq!(summary.null_specificity(), Some(0.9));
+    assert_eq!(summary.scored_precision(), Some(0.5));
+    let empty = sv_harness::PanelSummary::default();
+    assert_eq!(empty.null_false_positive_rate(), None);
+    assert_eq!(empty.scored_precision(), None);
+}
+
+#[test]
+fn legacy_reports_default_to_original_matching_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = comparison_baseline(dir.path());
+    let mut legacy = serde_json::to_value(&report).unwrap();
+    legacy.as_object_mut().unwrap().remove("match_rules");
+    let loaded: sv_harness::PanelReport = serde_json::from_value(legacy).unwrap();
+    assert!(loaded.same_panel(&report));
+    assert_eq!(loaded.match_rules.breakpoint_tolerance, 10);
+}
+
+#[test]
+#[cfg(all(feature = "bwa", feature = "production"))]
+fn small_variant_cli_rejects_a_zero_minimum_before_loading_inputs() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sv-harness"))
+        .args([
+            "run",
+            "--reference",
+            "unused.fa",
+            "--generate",
+            "DEL",
+            "--min-sv-len",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid value"));
 }

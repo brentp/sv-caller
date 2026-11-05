@@ -82,3 +82,18 @@ Overall event extras fall 444 -> 364, an 18.0% reduction. Exact matches remain 8
 there are 13 fewer net position-only matches and one fewer imprecise known-size
 match. Manta remains more specific, with about 3.9 times fewer event extras. Observed
 null-window FPR is now zero for both callers; it remains a limited simulation check.
+
+## Small Events And Reporting
+
+A separate 20–49 bp lane uses a 2 bp matching tolerance, 10% size term and full
+haplotype equivalence. Across 480 events, the caller has 419 resolved matches plus
+one position-only match, compared with Manta's 323 exact matches. Extras are 41
+versus 13, and scored precision 91.11% versus 96.13%. Both have zero calls in 480
+nulls. Manta is configured to score down to 20 bp as well. See small-variants.md.
+
+The harness now prints null-window FPR, scored precision, windows with extras and
+excluded edge/outside calls, and comparison output prints precision/FPR changes.
+Reports record scoring rules; changed primary rules cannot pass a recall gate.
+Diagnostic signal thresholds are recorded separately within those rules and do
+not weaken matching or informative-fragment definitions. Machine-readable before,
+after and Manta measurements are in sensitivity-specificity-results.json.

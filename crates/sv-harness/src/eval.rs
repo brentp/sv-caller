@@ -36,6 +36,9 @@ pub struct MatchRules {
     pub edge_exclusion: u64,
     /// How far from a read's true origin its alignment may land and still count.
     pub origin_slack: u64,
+    /// Diagnostic CIGAR indel minimum. Does not change matching or informative fragments.
+    #[serde(default = "default_signal_min_indel")]
+    pub signal_min_indel: u32,
 }
 
 impl Default for MatchRules {
@@ -48,7 +51,18 @@ impl Default for MatchRules {
             near_window: 1_000,
             edge_exclusion: 1_000,
             origin_slack: 25,
+            signal_min_indel: SIGNAL_INDEL,
         }
+    }
+}
+
+impl MatchRules {
+    /// Diagnostic signal extraction can differ between caller size settings without
+    /// changing the truth matcher. All scoring and context-edge rules must agree.
+    pub fn same_scoring(&self, other: &Self) -> bool {
+        let mut comparable = self.clone();
+        comparable.signal_min_indel = other.signal_min_indel;
+        comparable == *other
     }
 }
 
@@ -192,6 +206,9 @@ pub struct Evaluation {
 
 /// Lengths that decide signals. Diagnostics only.
 const SIGNAL_INDEL: u32 = 50;
+fn default_signal_min_indel() -> u32 {
+    SIGNAL_INDEL
+}
 const SIGNAL_CLIP: u32 = 12;
 const SIGNAL_DISCORDANT_Z: f64 = 4.0;
 
@@ -238,7 +255,7 @@ pub fn evaluate(input: &EvalInput<'_>) -> Evaluation {
         let records = groups
             .get(origin.qname.as_bytes())
             .map_or(&[][..], Vec::as_slice);
-        let signal = fragment_signals(records, input.library);
+        let signal = fragment_signals(records, input.library, rules.signal_min_indel);
         let near = aligned_near_origin(origin, records, input, rules);
         let informative = informative_names.contains(origin.qname.as_bytes());
         let bucket = if informative {
@@ -526,13 +543,17 @@ impl FragmentSignal {
     }
 }
 
-fn fragment_signals(records: &[RawRecord<'_>], library: &LibraryModel) -> FragmentSignal {
+fn fragment_signals(
+    records: &[RawRecord<'_>],
+    library: &LibraryModel,
+    min_indel: u32,
+) -> FragmentSignal {
     let mut s = FragmentSignal::default();
     for r in records.iter().filter(|r| r.is_mapped()) {
         for (op, len) in r.cigar() {
             match op {
-                b'D' if len >= SIGNAL_INDEL => s.cigar_del = true,
-                b'I' if len >= SIGNAL_INDEL => s.cigar_ins = true,
+                b'D' if len >= min_indel => s.cigar_del = true,
+                b'I' if len >= min_indel => s.cigar_ins = true,
                 b'S' | b'H' if len >= SIGNAL_CLIP => s.clip = true,
                 _ => {}
             }
@@ -945,6 +966,54 @@ mod tests {
         let e = run(&f, Some(&truth), &origins, &output);
         assert_eq!(e.funnel.observed, Some(1));
         assert_eq!(e.false_observations, Some(2));
+    }
+
+    #[test]
+    fn small_indel_diagnostics_do_not_relax_matching() {
+        let records = ["a", "b"].map(|name| {
+            let mut r = RecordBuilder::new(
+                name,
+                FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_REVERSE,
+                0,
+                900,
+                &[(b'M', 100), (b'D', 20), (b'M', 50)],
+            );
+            r.next_ref_id = 0;
+            r.next_pos = 1100;
+            r.tlen = 350;
+            r.build()
+        });
+        let mut f = fixture(records.to_vec());
+        let truth = Allele::deletion("c", 1000, 20);
+        let origins = [
+            origin("a", Relation::AltRead, 900, 30),
+            origin("b", Relation::AltRead, 900, 30),
+        ];
+        let no_calls = CallerOutput::default();
+        assert_eq!(
+            run(&f, Some(&truth), &origins, &no_calls).outcome,
+            Some(Outcome::NoAlignerSignal)
+        );
+        f.rules.signal_min_indel = 20;
+        assert_eq!(
+            run(&f, Some(&truth), &origins, &no_calls).outcome,
+            Some(Outcome::CallerMiss)
+        );
+        let wrong_size = calls(vec![call(CallKind::Del, 1000, 1026)]);
+        assert_eq!(
+            run(&f, Some(&truth), &origins, &wrong_size).outcome,
+            Some(Outcome::Matched)
+        );
+        f.rules.breakpoint_tolerance = 2;
+        assert_ne!(
+            run(&f, Some(&truth), &origins, &wrong_size).outcome,
+            Some(Outcome::Matched)
+        );
+        let right_size = calls(vec![call(CallKind::Del, 1000, 1020)]);
+        assert_eq!(
+            run(&f, Some(&truth), &origins, &right_size).outcome,
+            Some(Outcome::Matched)
+        );
     }
 
     #[test]

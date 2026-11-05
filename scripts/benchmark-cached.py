@@ -21,9 +21,12 @@ def main():
     p.add_argument('--insert-median', type=float, default=350)
     p.add_argument('--insert-sigma', type=float, default=50)
     p.add_argument('--read-length', type=int, default=150)
+    p.add_argument('--min-sv-len', type=int, help='override the caller default, for example 20')
     args = p.parse_args()
     if args.jobs < 1:
         p.error('--jobs must be positive')
+    if args.min_sv_len is not None and args.min_sv_len < 1:
+        p.error('--min-sv-len must be positive')
     with (args.export_dir / 'batches.tsv').open() as f:
         entries = list(csv.DictReader(f, delimiter='\t'))
     if not entries:
@@ -43,6 +46,8 @@ def main():
                    '--insert-median', str(args.insert_median),
                    '--insert-sigma', str(args.insert_sigma),
                    '--read-length', str(args.read_length)]
+        if args.min_sv_len is not None:
+            command += ['--min-sv-len', str(args.min_sv_len)]
         before = time.monotonic()
         result = subprocess.run(command, capture_output=True, text=True)
         elapsed = time.monotonic() - before
@@ -63,6 +68,7 @@ def main():
               'manifest_sha256': hashlib.sha256((args.export_dir / 'batches.tsv').read_bytes()).hexdigest(),
               'jobs': args.jobs, 'insert_median': args.insert_median,
               'insert_sigma': args.insert_sigma, 'read_length': args.read_length,
+              'min_sv_len': args.min_sv_len,
               'wall_seconds': time.monotonic() - start,
               'child_cpu_seconds': usage1.ru_utime + usage1.ru_stime - usage0.ru_utime - usage0.ru_stime,
               'case_count': len(cases), 'passing_calls': sum(c['passing'] for c in cases),

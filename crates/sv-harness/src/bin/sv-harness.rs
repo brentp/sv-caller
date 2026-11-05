@@ -100,6 +100,13 @@ struct RunArgs {
     /// Which caller to run.
     #[arg(long, value_enum, default_value = "sv")]
     caller: CallerName,
+    /// Production caller minimum net size; diagnostics use the same indel minimum.
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+    min_sv_len: u32,
+
+    /// Absolute breakpoint tolerance for evaluation; use 2 for the 20-49bp lane.
+    #[arg(long, default_value_t = 10)]
+    breakpoint_tolerance: u64,
 
     /// Known sites from a VCF.
     #[arg(long, conflicts_with_all = ["event", "generate"])]
@@ -205,6 +212,8 @@ struct ReplayArgs {
     reference: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "sv")]
     caller: CallerName,
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
+    min_sv_len: u32,
 }
 
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -324,6 +333,7 @@ fn parse_request(args: &RunArgs, start: Instant) -> BoxResult<Request> {
         };
         let filter = CatalogFilter {
             contigs,
+            min_size: sizes.map_or(u64::from(args.min_sv_len), |s| s.0),
             ..CatalogFilter::default()
         };
         let catalog = SiteCatalog::load(path, &filter)?;
@@ -520,7 +530,13 @@ fn run_scope(
             aligner.pilot_time().as_secs_f64()
         ),
     );
-    let harness = Harness::new(&scope, &aligner, profile.clone(), args.seed)?;
+    let harness = Harness::new(&scope, &aligner, profile.clone(), args.seed)?.with_rules(
+        sv_harness::MatchRules {
+            signal_min_indel: args.min_sv_len,
+            breakpoint_tolerance: args.breakpoint_tolerance,
+            ..Default::default()
+        },
+    );
 
     if let Some(dir) = &args.export_batches {
         export_batches(&harness, &cases, !args.no_nulls, dir, start)?;
@@ -559,7 +575,11 @@ fn run_scope(
 
     let mut report = match args.caller {
         CallerName::Oracle => harness.run_oracle_panel(&cases, &options)?,
-        CallerName::Sv => harness.run_panel(&cases, &ProductionCaller::default(), &options)?,
+        CallerName::Sv => harness.run_panel(
+            &cases,
+            &ProductionCaller::with_min_len(args.min_sv_len),
+            &options,
+        )?,
         CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
         CallerName::NaiveCigar => {
             harness.run_panel(&cases, &NaiveCigarCaller::default(), &options)?
@@ -654,12 +674,17 @@ fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
         }
         if !base.same_panel(&new) {
             return Err(
-                "baseline recall requires identical panels, seeds, profiles and aligner settings"
+                "baseline recall requires identical panels, seeds, profiles, aligner settings and scoring rules"
                     .into(),
             );
         }
     } else if !base.same_panel(&new) {
         eprintln!("WARNING: panel inputs differ; this is not a like-for-like comparison");
+    }
+    if base.match_rules.signal_min_indel != new.match_rules.signal_min_indel {
+        eprintln!(
+            "NOTE: diagnostic indel minima differ; primary matching is unchanged, but funnel stages are not directly comparable"
+        );
     }
     let comparison = base.compare(&new);
     print!(
@@ -685,6 +710,17 @@ fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
 #[derive(Default)]
 struct ProductionCaller {
     config: sv_caller::Config,
+}
+
+impl ProductionCaller {
+    fn with_min_len(min_sv_len: u32) -> Self {
+        Self {
+            config: sv_caller::Config {
+                min_sv_len,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 struct HarnessRef<'a>(&'a Reference);
@@ -791,14 +827,15 @@ fn to_output(set: &sv_caller::CallSet) -> CallerOutput {
 }
 
 fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
-    let saved = SavedCase::load(&args.case_dir)?;
+    let mut saved = SavedCase::load(&args.case_dir)?;
+    saved.manifest.rules.signal_min_indel = args.min_sv_len;
     let path = args
         .reference
         .clone()
         .unwrap_or_else(|| saved.manifest.scope_fasta.clone());
     let reference = Reference::open(&path)?;
     let caller: Box<dyn Caller> = match args.caller {
-        CallerName::Sv => Box::new(ProductionCaller::default()),
+        CallerName::Sv => Box::new(ProductionCaller::with_min_len(args.min_sv_len)),
         CallerName::Null => Box::new(NullCaller),
         CallerName::NaiveCigar => Box::new(NaiveCigarCaller::default()),
         CallerName::Oracle => {

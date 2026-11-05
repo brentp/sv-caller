@@ -291,7 +291,7 @@ impl<'a> Harness<'a> {
             })
             .collect();
 
-        Ok(PanelReport::new(
+        let mut report = PanelReport::new(
             name,
             self.scope.id(),
             &self.profile,
@@ -299,7 +299,9 @@ impl<'a> Harness<'a> {
             self.aligner.identity(),
             results?,
             start.elapsed().as_secs_f64(),
-        ))
+        );
+        report.match_rules = self.rules.clone();
+        Ok(report)
     }
 
     fn run_one(

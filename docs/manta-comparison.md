@@ -58,7 +58,7 @@ without checksums must be regenerated, then passed through the Manta runner agai
 
 ## Reading the scores
 
-The primary matcher is unchanged: breakpoints within 10 bp and size within 10%,
+The primary matcher is unchanged: breakpoints within 10 bp and size error within max(10 bp, 10% of truth size),
 or an equivalent haplotype. Insertion calls with no sequence or length can match by
 position and are labeled `length_unknown`. Manta also emits such calls. Therefore
 comparison prints both all baseline matches retained and the subset with lengths
@@ -94,3 +94,16 @@ VCF hashes give a stronger optimization check than unchanged aggregate recall.
 This is a performance runner, not a replacement for the truth-scored panel. It
 must not be used to select region-specific production rules. Library defaults are
 350 +/- 50 and 150-base reads; supply the corresponding flags for a different panel.
+
+
+## Specificity And Small Events
+
+The report and comparison now print scored precision and reference-only window FPR
+alongside recall. They also expose event windows with extras and the excluded
+edge/outside count. Read these as simulated-window metrics, not real-read precision.
+See specificity.md for the before/after Manta comparison and exact denominators.
+
+For the separate 20–49 bp lane, use the full catalog, `--min-sv-len 20`, and
+`--breakpoint-tolerance 2`. Pass `20` as the runner's fifth argument so Manta's
+minimum is equal. Full evaluation rules are recorded in each report; a primary
+rule change cannot pass a recall gate. See small-variants.md for all commands.
