@@ -17,9 +17,10 @@ cases. **Null** is passing calls in reference-only cases.
 
 ## Current Result
 
-The selected caller is **a8**: local assembly, ordinary context reads, fragment-scale
+The selected caller is **a10**: local assembly, ordinary context reads, fragment-scale
 region grouping, contig-tail placement, longer k-mers, corrected paired-clip allele
-accounting, and assembly regions connected by discordant pairs. a6 and a9 were
+accounting, assembly regions connected by discordant pairs, and the configured
+minimum applied to known net event sizes. a6 and a9 were
 measured and rejected. A few lost Manta matches are acceptable when overall
 performance improves; Manta agreement is a diagnostic, not a veto.
 
@@ -29,7 +30,7 @@ performance improves; Manta agreement is a diagnostic, not a veto.
 | Matches with known length | 484 | 423 |
 | Exact matches | 467 | 407 |
 | Benchmark-like (500 bp, 30% size) | 611 (61.8%) | 506 (63.1%) |
-| Extra calls in events | 236 | 211 |
+| Extra calls in events | 234 | 210 |
 | Extra calls in nulls | 1 | 0 |
 | Manta matched | 291 | 247 |
 | Manta matches retained | 271/291 (93.1%) | 234/247 (94.7%) |
@@ -37,7 +38,7 @@ performance improves; Manta agreement is a diagnostic, not a veto.
 
 Relative to the committed caller, primary matches rise from 321 to 551 on chr19 and
 267 to 456 on chr20. Unknown-length matches fall from 167 to 67 and from 142 to 33,
-respectively. Extra calls fall by 21 on chr19 but rise by 10 on chr20; null calls are
+respectively. Extra calls fall by 23 on chr19 but rise by 9 on chr20; null calls are
 unchanged. Similar recall across contigs is encouraging, but it does not establish
 generalization to other samples or real reads.
 
@@ -260,3 +261,37 @@ alignments. Both chromosome panels were re-exported and Manta rerun; subsequent 
 reused all 18 chr19 and 30 chr20 batches in about one second per contig. A forced
 runner failure produced a nonzero exit and no success stamp. Workspace tests,
 no-default-feature harness tests, formatting, clippy and bcftools VCF parsing pass.
+
+## Exact-Reference Contig Shortcut (Not Retained)
+
+An exactly reference-matching contig cannot contain an event or unaligned tail, so
+skipping its WFA alignment is semantically safe. All 1,976 chr19 and 1,604 chr20
+cached-BAM output VCFs remained byte-identical for both implementations tested.
+However, the search itself did not demonstrate a reliable speed improvement:
+
+| Four-worker cached run | chr19 child CPU s | chr20 child CPU s |
+|---|---|---|
+| a8 baseline | 183.02 | 110.01 |
+| a8 baseline repeat | 175.27 | 126.15 |
+| Naive byte-window scan | 161.56 | 122.43 |
+| Optimized substring search | 190.97 | 135.04 |
+
+These are single runs. The first development-only improvement did not hold on
+chr20, and the second implementation was slower on both in this measurement.
+Neither shortcut nor the additional direct dependency is retained. A baseline
+repeat is recorded in the machine-readable results to expose run-to-run variation.
+
+## a10: Enforce The Configured Minimum On Net Event Size
+
+Assembly tail joining can propose a short replacement even though discovery requires
+SVs of at least 50 bases. Apply the same configured minimum after allele selection,
+using the net length change: a 100-base reference span replaced by one base is a
+99-base deletion, not a 100-base deletion. Unknown insertion lengths remain unknown.
+Candidates failing this contract retain a `SmallEvent` filter for inspection.
+
+The default panel loses no primary, length-resolved or benchmark-like matches on
+either contig. Extra event calls fall from 236 to 234 on chr19 and 211 to 210 on
+chr20; null calls remain 1 and 0. This is a caller-contract fix, not a threshold
+chosen to flip those cases. The boundary fixture uses a non-default 100-base minimum
+and checks both sides of the boundary, replacement alleles and unknown lengths.
+No speed improvement is claimed; this adds no read scan or alignment pass.

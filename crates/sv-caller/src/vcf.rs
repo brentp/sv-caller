@@ -19,6 +19,7 @@ const HEADER: &str = "\
 ##INFO=<ID=INDEL,Number=1,Type=Integer,Description=\"CIGAR indel observations\">
 ##INFO=<ID=CL,Number=1,Type=Integer,Description=\"Clip observations\">
 ##INFO=<ID=AS,Number=1,Type=Integer,Description=\"Assembly supporting fragments\">
+##FILTER=<ID=SmallEvent,Description=\"Net size is below the configured SV minimum\">
 ##FILTER=<ID=LowSupport,Description=\"Too few unique supporting fragments\">
 ##FILTER=<ID=NoAltSupport,Description=\"Too few reads prefer this allele to the reference\">
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">

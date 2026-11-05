@@ -315,6 +315,20 @@ fn resolve_duplicated_sequence(
 }
 
 fn apply_filters(c: &mut Candidate, config: &Config) {
+    // Assembly can join two tails into a replacement smaller than the discovery
+    // threshold. Apply the configured minimum to its net change, as for direct
+    // CIGAR/split observations. Unknown insertion length remains unknown.
+    let size = match c.kind {
+        Kind::Del => Some(c.end - c.start - c.seq.as_ref().map_or(0, |s| s.len() as i64)),
+        Kind::Ins => c
+            .inserted
+            .map(i64::from)
+            .or_else(|| c.seq.as_ref().map(|s| s.len() as i64 - (c.end - c.start))),
+        Kind::Unresolved => None,
+    };
+    if size.is_some_and(|size| size < i64::from(config.min_sv_len)) {
+        c.filters.push("SmallEvent");
+    }
     let support = c.fragments.len() as u32;
     let min = if c.precise {
         config.min_support
@@ -897,6 +911,30 @@ mod tests {
             &lib(),
         );
         assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn minimum_event_size_uses_net_change_and_preserves_unknown_lengths() {
+        let config = Config {
+            min_sv_len: 100,
+            ..Config::default()
+        };
+        let check = |kind, start, end, inserted, seq, small| {
+            let mut c = Candidate::new(kind, 0, start, end);
+            c.precise = true;
+            c.fragments.extend([1, 2]);
+            c.inserted = inserted;
+            c.seq = seq;
+            apply_filters(&mut c, &config);
+            assert_eq!(c.filters.contains(&"SmallEvent"), small);
+        };
+        check(Kind::Del, 1000, 1100, None, None, false);
+        check(Kind::Del, 1000, 1100, None, Some(vec![b'A'; 1]), true);
+        check(Kind::Ins, 1000, 1000, Some(99), None, true);
+        check(Kind::Ins, 1000, 1000, Some(100), None, false);
+        check(Kind::Ins, 1000, 1020, None, Some(vec![b'A'; 119]), true);
+        check(Kind::Ins, 1000, 1020, None, Some(vec![b'A'; 120]), false);
+        check(Kind::Ins, 1000, 1000, None, None, false);
     }
 
     #[test]
