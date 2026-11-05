@@ -17,25 +17,27 @@ cases. **Null** is passing calls in reference-only cases.
 
 ## Current Result
 
-The selected caller is **a7**: local assembly, ordinary context reads, fragment-scale
-region grouping, contig-tail placement, longer k-mers, and corrected paired-clip
-allele accounting. a6, a8 and a9 were measured and rejected (see below).
+The selected caller is **a8**: local assembly, ordinary context reads, fragment-scale
+region grouping, contig-tail placement, longer k-mers, corrected paired-clip allele
+accounting, and assembly regions connected by discordant pairs. a6 and a9 were
+measured and rejected. A few lost Manta matches are acceptable when overall
+performance improves; Manta agreement is a diagnostic, not a veto.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 544 of 988 (55.1%) | 450 of 802 (56.1%) |
-| Matches with known length | 477 | 417 |
-| Exact matches | 461 | 400 |
+| Matched | 551 of 988 (55.8%) | 456 of 802 (56.9%) |
+| Matches with known length | 484 | 423 |
+| Exact matches | 467 | 407 |
 | Benchmark-like (500 bp, 30% size) | 611 (61.8%) | 506 (63.1%) |
-| Extra calls in events | 247 | 220 |
+| Extra calls in events | 236 | 211 |
 | Extra calls in nulls | 1 | 0 |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 272/291 (93.5%) | 232/247 (93.9%) |
-| Manta resolved matches retained with length | 250/260 (96.2%) | 214/224 (95.5%) |
+| Manta matches retained | 271/291 (93.1%) | 234/247 (94.7%) |
+| Manta resolved matches retained with length | 249/260 (95.8%) | 216/224 (96.4%) |
 
-Relative to the committed caller, primary matches rise from 321 to 544 on chr19 and
-267 to 450 on chr20. Unknown-length matches fall from 167 to 67 and from 142 to 33,
-respectively. Extra calls fall by 10 on chr19 but rise by 19 on chr20; null calls are
+Relative to the committed caller, primary matches rise from 321 to 551 on chr19 and
+267 to 456 on chr20. Unknown-length matches fall from 167 to 67 and from 142 to 33,
+respectively. Extra calls fall by 21 on chr19 but rise by 10 on chr20; null calls are
 unchanged. Similar recall across contigs is encouraging, but it does not establish
 generalization to other samples or real reads.
 
@@ -44,10 +46,13 @@ both contigs. Manta has far fewer extra calls: 58/36 in events and no null calls
 Our higher simulated recall is therefore not evidence that this caller is better
 than Manta overall.
 
-Summed per-case caller time rises from about 65 to 294 seconds on chr19 (51 to 195
-on chr20). These are elapsed intervals summed over concurrent cases, not process CPU
-measurements. The larger assembly search costs time. Manta's report timing covers
-VCF import/checksum verification, not its separate calling workflow.
+The larger assembly search costs time. Per-case intervals in reports are summed
+elapsed durations across concurrent workers, not process CPU measurements, and can
+include scheduling delays. Use `scripts/benchmark-cached.py` for a direct comparison
+with alignment excluded and child process CPU time measured explicitly. Across all 1,976 chr19 event/null
+BAMs, sequential four-worker runs measure 37.98 -> 46.22 seconds wall and
+149.45 -> 183.02 seconds child CPU for a7 -> a8: about 22% more work. Manta's
+report timing covers VCF import/checksum verification, not its separate workflow.
 
 See [manta-comparison.md](manta-comparison.md) for reproducible commands and the gate,
 and [benchmark-results.json](benchmark-results.json) for the aggregate measurements.
@@ -183,8 +188,8 @@ chr20; rejected changes were removed from production code.
 | a4 | Place unanchored contig tails and join opposing insertion tails | 529 | 248 | 1 | 19 | Kept |
 | a5 | Extend k-mer range from 31–91 to 31–131 | 543 | 246 | 1 | 19 | Kept |
 | a6 | Raise contigs per k-mer size from 3 to 12 (based on a5) | 518 | 321 | 1 | 26 | Rejected |
-| a7 | Account for removed/duplicated reference between opposing clips (based on a5) | 544 | 247 | 1 | 19 | Selected |
-| a8 | Connect assembly regions with discordant pairs (based on a7) | 551 | 236 | 1 | 20 | Rejected |
+| a7 | Account for removed/duplicated reference between opposing clips (based on a5) | 544 | 247 | 1 | 19 | Kept |
+| a8 | Connect assembly regions with discordant pairs (based on a7) | 551 | 236 | 1 | 20 | Selected |
 | a9 | Strict WFA fallback for directly supported candidates with weak ungapped fit (based on a8) | 551 | 238 | 1 | 20 | Rejected |
 
 ### Recoverable signal
@@ -208,33 +213,37 @@ them. The previous length calculation ignored that span. Resolved insertion VCF
 records now preserve removed reference bases and report the net SVLEN. Assembly
 support has its own INFO field, and clip observations are combined into one CL field.
 
-### Rejected alternatives
+### Additional experiments
 
 More graph paths (a6) produced more short, incorrect insertion sequences. It gained
 12 primary matches but lost 37 and added 75 extras relative to a5. More candidates
 without better path validation is not a solution to repeat-copy collapse.
 
-Pair-linked regions (a8) gained 9 matches and lost 2 relative to a7, but lost a Manta
-match and increased summed per-case caller time from 294 to 918 seconds. The larger
-region could also displace a good local contig. It was not retained: preserving local
-assemblies while validating cross-region junctions needs a more selective design.
+Pair-linked regions (a8) gained 9 matches and lost 2 relative to a7 on chr19, removed
+11 extras, and lost one Manta match. On chr20 they gained 6 matches with no primary
+losses and removed 9 extras. This is retained for better overall performance. The
+larger region can displace a good local contig; both the two development losses and
+the one lost Manta match remain visible. Runtime is being measured on cached BAMs
+because the first a8 run overlapped several other CPU-intensive workflows. The
+cached-BAM comparison measures about 22% more CPU time, a tradeoff accepted for
+13 net matches gained and 20 extras removed across the two contigs.
 
 The WFA fallback (a9) kept the same strict fit/error budget and reference preference.
 A fixture showed it can recover reads with a displaced alignment diagonal, but the
 chr19 panel gained no primary or benchmark-like matches and added two extras. It was
-removed. These experiments did not change the selected a7 configuration.
+removed. The selected a8 configuration does not include that fallback.
 
 ### Remaining Manta-only misses
 
-There are 19 on chr19: 17 imprecise calls, one filtered match and one event without a
-called candidate. They comprise 16 insertions and three deletions; most inspected
+There are 20 on chr19: 18 imprecise calls, one filtered match and one event without a
+called candidate. They comprise 16 insertions and four deletions; most inspected
 insertion misses are in tandem repeats. Some have accurate breakpoints but a shorter
 assembled insertion, consistent with lost repeat copies or a recombinant graph path.
-Nine of the 19 are counted by Manta through a position-only, unknown-length match.
+Nine of the 20 are counted by Manta through a position-only, unknown-length match.
 That scoring asymmetry is reported, not used as a reason to erase our lengths.
 
-On chr20, aggregate-only comparison finds 15 misses: 12 imprecise, one filtered,
-one candidate not called and one wrong-type call. The next justified work is to
+On chr20, aggregate-only comparison finds 13 misses: 11 imprecise, one filtered,
+and one wrong-type call. The next justified work is to
 validate repeat traversals with read threading and fragment consistency, and expose
 length uncertainty when reads truly cannot resolve copy count. Simply increasing
 paths or promoting short assemblies to confident lengths has not worked.

@@ -58,21 +58,32 @@ pub fn active_regions(evidence: &Evidence, config: &Config, library: &Library) -
     let unplaced: Vec<usize> = (0..evidence.rescued.len())
         .filter(|&i| evidence.rescued[i].unmapped)
         .collect();
-    let mut events: Vec<(i32, i64, i64, Option<usize>)> = evidence
+    type RegionSignal = (i32, i64, i64, Option<usize>, Option<FragId>);
+    let mut events: Vec<RegionSignal> = evidence
         .reads
         .iter()
         .enumerate()
-        .map(|(i, r)| (r.tid, r.start, r.end, Some(i)))
+        .map(|(i, r)| (r.tid, r.start, r.end, Some(i), Some(r.frag)))
         .collect();
     events.extend(unplaced.iter().map(|&i| {
         let r = &evidence.rescued[i];
-        (r.tid, r.pos, r.pos + 1, None)
+        (r.tid, r.pos, r.pos + 1, None, None)
+    }));
+    // Discordant inward-facing pairs connect the two sides of a deletion, even
+    // when the flanks would otherwise be assembled in different reference windows.
+    let read_len = i64::from(library.read_len);
+    events.extend(evidence.pairs.iter().filter_map(|p| {
+        let start = (p.left - read_len).max(0);
+        let end = p.right + read_len;
+        (end - start <= config.asm_max_region).then_some((p.tid, start, end, None, Some(p.frag)))
     }));
     events.sort_by_key(|e| (e.0, e.1, e.2));
     let mut frags: Vec<BTreeSet<FragId>> = Vec::new();
-    for (tid, start, end, read) in events {
+    for (tid, start, end, read, frag) in events {
         let extend = regions.last().is_some_and(|r| {
-            r.tid == tid && start <= r.end + gap && r.end - r.start < config.asm_max_region
+            r.tid == tid
+                && start <= r.end + gap
+                && end.max(r.end) - r.start <= config.asm_max_region
         });
         if !extend {
             regions.push(Region {
@@ -89,10 +100,9 @@ pub fn active_regions(evidence: &Evidence, config: &Config, library: &Library) -
         region.end = region.end.max(end);
         if let Some(i) = read {
             region.reads.push(i);
-            frags
-                .last_mut()
-                .expect("parallel to regions")
-                .insert(evidence.reads[i].frag);
+        }
+        if let Some(frag) = frag {
+            frags.last_mut().expect("parallel to regions").insert(frag);
         }
     }
     // Count unmapped mates by the fragment they belong to, within mate distance.
@@ -621,6 +631,59 @@ mod tests {
             .step_by(step)
             .map(|i| &seq[i..i + len])
             .collect()
+    }
+
+    #[test]
+    fn discordant_pairs_connect_flanks_and_respect_size_and_fragment_budgets() {
+        use crate::evidence::{Pair, RetainedRead};
+        let read = |start, frag| RetainedRead {
+            tid: 0,
+            start,
+            end: start + 150,
+            lead_clip: 0,
+            trail_clip: 20,
+            seq: vec![b'A'; 150],
+            frag,
+        };
+        let mut e = Evidence {
+            reads: vec![read(1000, 1), read(3000, 2)],
+            ..Evidence::default()
+        };
+        let config = Config {
+            asm_min_reads: 1,
+            ..Config::default()
+        };
+        let library = Library {
+            median: 350.0,
+            sigma: 50.0,
+            read_len: 150,
+        };
+        assert_eq!(active_regions(&e, &config, &library).len(), 2);
+        e.pairs.push(Pair {
+            tid: 0,
+            left: 1150,
+            right: 3000,
+            span: 2150,
+            frag: 1,
+        });
+        let regions = active_regions(&e, &config, &library);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].reads, vec![0, 1]);
+        assert_eq!((regions[0].start, regions[0].end), (1000, 3150));
+        e.pairs[0].right = 10_000;
+        assert_eq!(active_regions(&e, &config, &library).len(), 2);
+        e.reads.clear();
+        e.pairs = vec![
+            Pair {
+                tid: 0,
+                left: 1150,
+                right: 3000,
+                span: 2150,
+                frag: 1
+            };
+            3
+        ];
+        assert!(active_regions(&e, &Config::default(), &library).is_empty());
     }
 
     #[test]

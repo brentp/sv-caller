@@ -2,7 +2,7 @@
   "date": "2026-11-05",
   "seed": 7,
   "profile": "30x; 2x150; fragment 350 +/- 50; substitution rate 0.002; isolated events and matching nulls; single-contig index",
-  "selected_experiment": "a7",
+  "selected_experiment": "a8 (pair-linked assembly)",
   "contigs": {
     "chr19": {
       "baseline": {
@@ -23,19 +23,19 @@
       },
       "caller": {
         "events": 988,
-        "matched": 544,
+        "matched": 551,
         "match_classes": {
-          "exact": 461,
+          "exact": 467,
           "length_unknown": 67,
-          "tolerance": 9,
+          "tolerance": 10,
           "equivalent": 7
         },
         "benchmark_like_matched": 611,
-        "extra_in_events": 247,
+        "extra_in_events": 236,
         "nulls": 988,
         "extra_in_nulls": 1,
-        "caller_failures": 0,
-        "caller_seconds_summed_over_cases": 293.83
+        "caller_seconds_summed_over_cases": 917.92,
+        "caller_failures": 0
       },
       "manta": {
         "events": 988,
@@ -54,22 +54,22 @@
       },
       "manta_comparison": {
         "baseline_matches": 291,
-        "retained_matches": 272,
+        "retained_matches": 271,
         "baseline_resolved_matches": 260,
-        "retained_resolved_matches": 250,
+        "retained_resolved_matches": 249,
         "baseline_benchmark_matches": 301,
-        "retained_benchmark_matches": 286,
+        "retained_benchmark_matches": 285,
         "missed_outcomes": {
           "candidate_not_called": 1,
           "filtered": 1,
-          "imprecise": 17
+          "imprecise": 18
         },
         "missing_from_new": 0,
         "missing_from_base": 0,
-        "gained_count": 272,
-        "lost_count": 19,
-        "extra_added_count": 189,
-        "extra_removed_count": 25
+        "gained_count": 280,
+        "lost_count": 20,
+        "extra_added_count": 179,
+        "extra_removed_count": 26
       }
     },
     "chr20": {
@@ -91,19 +91,19 @@
       },
       "caller": {
         "events": 802,
-        "matched": 450,
+        "matched": 456,
         "match_classes": {
-          "exact": 400,
+          "exact": 407,
           "length_unknown": 33,
-          "tolerance": 12,
-          "equivalent": 5
+          "equivalent": 5,
+          "tolerance": 11
         },
         "benchmark_like_matched": 506,
-        "extra_in_events": 220,
+        "extra_in_events": 211,
         "nulls": 802,
         "extra_in_nulls": 0,
-        "caller_failures": 0,
-        "caller_seconds_summed_over_cases": 194.5
+        "caller_seconds_summed_over_cases": 247.62,
+        "caller_failures": 0
       },
       "manta": {
         "events": 802,
@@ -122,22 +122,21 @@
       },
       "manta_comparison": {
         "baseline_matches": 247,
-        "retained_matches": 232,
+        "retained_matches": 234,
         "baseline_resolved_matches": 224,
-        "retained_resolved_matches": 214,
+        "retained_resolved_matches": 216,
         "baseline_benchmark_matches": 254,
-        "retained_benchmark_matches": 242,
+        "retained_benchmark_matches": 243,
         "missed_outcomes": {
-          "candidate_not_called": 1,
           "filtered": 1,
-          "imprecise": 12,
+          "imprecise": 11,
           "wrong_type": 1
         },
         "missing_from_new": 0,
         "missing_from_base": 0,
-        "gained_count": 218,
-        "lost_count": 15,
-        "extra_added_count": 186,
+        "gained_count": 222,
+        "lost_count": 13,
+        "extra_added_count": 178,
         "extra_removed_count": 14
       }
     }
@@ -288,5 +287,31 @@
       "caller_seconds_summed_over_cases": 1053.52
     }
   },
-  "timing_note": "Summed per-case elapsed caller intervals, not process CPU. Manta timings cover VCF import and digest verification, not external calling."
+  "timing_note": "Summed per-case elapsed caller intervals, not process CPU. Manta timings cover VCF import and digest verification, not external calling.",
+  "cached_caller_benchmarks": {
+    "a7": {
+      "caller_sha256": "037bc20ddc271c40e768771acf40d82b0f085dd29e5dd007288d353117822012",
+      "manifest_sha256": "b4aed8d83ee9c78007474a2e65a7fc3ef83f07af40d9f5618c48d733414edb8e",
+      "jobs": 4,
+      "insert_median": 350,
+      "insert_sigma": 50,
+      "read_length": 150,
+      "wall_seconds": 37.97878896002658,
+      "child_cpu_seconds": 149.447788,
+      "case_count": 1976,
+      "passing_calls": 1132
+    },
+    "pairs": {
+      "caller_sha256": "ba496e647b4bd3d690edb506e7f713b96dd8e76443d742a7713240e9dc6c23d8",
+      "manifest_sha256": "b4aed8d83ee9c78007474a2e65a7fc3ef83f07af40d9f5618c48d733414edb8e",
+      "jobs": 4,
+      "insert_median": 350,
+      "insert_sigma": 50,
+      "read_length": 150,
+      "wall_seconds": 46.219754174002446,
+      "child_cpu_seconds": 183.018655,
+      "case_count": 1976,
+      "passing_calls": 1129
+    }
+  }
 }
