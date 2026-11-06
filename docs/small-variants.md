@@ -110,3 +110,41 @@ This points to missing or misaligned evidence as a development direction; the
 funnel identifies where the current diagnostic loses signal, not necessarily the
 underlying biological cause. No individual chr20 outcomes were used for tuning.
 The current result remains simulated and does not establish real-data precision.
+
+## Development-only mismatch-cluster audit
+
+`research/small_signal_cluster_audit.py` explores whether subthreshold evidence
+might activate assembly for the small-event misses. It uses the known event start
+and scans a ±75 bp oracle window in each event BAM and its paired null. At each
+aligned base it requires primary, nonduplicate reads with MAPQ and base quality at
+least 20, and counts distinct fragment names per non-reference position and base.
+It verifies BAM checksums against the export manifest. This diagnostic does not
+supply truth or read names to the caller.
+
+Among the 24 chr19 cases whose first loss is `no_aligner_signal`, 14 event windows
+and one paired null have a non-reference allele supported by at least two fragments;
+11 events and no paired nulls have one supported by at least three. Two distinct
+alleles each supported by at least two fragments occur in nine events and no nulls.
+Across all 240 chr19 event/null pairs, the respective counts are 144/20, 113/0,
+and 98/0. These include the 211 already matched events.
+These are truth-localized signal counts, not recovered calls or a
+production threshold. The simulated nulls lack background SNPs and small indels,
+and an actual genome-wide scan would encounter unrelated variation and mapping
+artifacts. Before considering an assembly trigger, it needs bounded, quality-aware
+reference comparisons, a study of background-variant and real-read specificity,
+and a complete caller benchmark including runtime.
+
+For example, with `pysam` installed, reproduce the selected-case audit from the
+repository root; `--all-events` additionally audits all evaluated chr19 events:
+
+```bash
+python3 research/small_signal_cluster_audit.py \
+  --report .sv-harness/reports/recovered-round2-small/chr19/precision/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json \
+  --export .sv-harness/manta-small/chr19 \
+  --reference .sv-harness/scopes/human_g1k_v38_decoy_phix.chr19.1898700184ed.fa
+```
+
+The audit prints SHA256 hashes of the report, BAM manifest, and scoped reference.
+For the numbers above they are `bb7a4ceb6b5a59b5eeee8eb566d1792b4836a192982f45c7ffaca17dccedd581`,
+`c997453e02710162b513f4215637fd3d17d6f49028d002c9a33d465e0e53ef61`, and
+`ff5667a2869ae8f7d71e5fb86cff02909aee91b041caab23b42ae62394d53e5c`, respectively.
