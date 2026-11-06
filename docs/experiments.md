@@ -840,3 +840,45 @@ remain possible experiments, but earlier tests here lost specificity or lacked
 strict breakpoint/allele accuracy; they should not be called successes without
 new measurements. Missing RepeatMasker annotation does not imply a nonrepetitive
 locus, and an insertion's zero reference span does not imply zero allele size.
+
+### Fresh structural experiments, 2026-11-06
+
+The isolated annotation-only baseline SHA256
+`2ce1b8ad066b113c932fad480b1414b8d400682e5af95945a06c61920eb0e8f3`
+reproduces every old chr19 primary and resolved match: 580 / 518, 204 extras,
+0/988 nulls. Reports for this round are under `.sv-harness/reports/20261106/`.
+
+Rebuilding the exact additional-walk patch as SHA256
+`d6c0d08a007fbcd2d557122b111ef574be273ef6da84e4ec608d4193a676b3de`
+reproduces the historical 586 primary / 524 resolved matches and 214 extras on
+chr19, with zero null calls. It gains eight primary matches and loses two; 517
+of 518 old resolved matches survive. Thus the earlier positive result was not
+invalidated by replaying a different seed-enrichment implementation. The exact
+additional-walk result is reproducible, but its specificity cost remains.
+
+Full WFA ALT-versus-REF scoring in place of the default anchored fit was tested
+as one structural change. On chr19 >=50 bp events it changes 580 / 518 primary/
+resolved to 579 / 522, with extras 204 -> 216 and 0/988 null calls. Seven old
+primary matches are lost and six gained; 516/518 old resolved matches survive.
+The small chr19 panel gains one resolved match (211 -> 212) with 17 extras and
+0/240 nulls. The WFA-only experimental hash is
+`c3240c53b6ff0f39175339b3f3df0d2ac1dd3490c2b867684aae32a48c16dcae`.
+A second experiment aggregates signed ALT/REF preference across distinct read
+sequences of a fragment so an informative mate can contradict ALT support.
+It has exactly the same aggregate large and small scores in this simulation;
+its focused test does exercise a contradictory mate and duplicate records.
+Its hash is `13813776a590e347424cc0297ea80ec962d80705dcb57acdd730996de2ff30f8`.
+Neither is adopted: the large-event precision is 72.83%, versus 73.98% default.
+No held-out run was used for these unsuccessful specificity changes.
+
+Reducing opt-in repeat-search activation from three to two signal fragments,
+while retaining the three-fragment ALT requirement, independently reproduces
+one additional resolved chr19 match at strict span LLR 10.8, without extra calls
+or old match losses. Held-out chr20 retains 481 primary / 444 resolved matches
+but adds one extra (181 -> 182); both retain zero null calls. The candidate hash
+is `a883324fe8ad620ffcc7607abd5513d87609f043cb274e98d2e6229ce04c8d4d`.
+This does not establish a general improvement; it remains an experiment rather
+than a new default. The small activation change is not being repeatedly tuned.
+
+All scoring/matching rules and informative-fragment definitions stay fixed.
+Concurrent runs do not establish controlled runtime comparisons.
