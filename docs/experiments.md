@@ -596,3 +596,33 @@ Worktrees must not share a Cargo target directory. Fingerprints can collide, so 
 success and hands back another worktree's binary: one experiment scored a run this way before
 noticing. Each worktree now uses its own. Results in this log were rebuilt and measured in the main
 checkout before being committed.
+
+### Recovered precision experiment: keep read evidence, remove blanket suppression
+
+The failed agent left chr19 prototypes at 594/516/168, 593/515/143 and 590/515/146
+(primary/resolved/extras). Those included a blanket two-call window limit, missing
+mate requirements for unknown insertions, and silent reference-error fallback.
+They are not adopted, and their approximately 80.6% precision does not describe the
+corrected implementation.
+
+Retain only explicit read-to-haplotype evidence, including supported alternative
+haplotypes. ALT/REF/unexplained evidence is orthogonal across mates, with each
+fragment counted once in depth and tied reads included in the denominator. Preserve
+long CIGAR/split reads bridging opposite deletion flanks. Include replacement bases
+in deletion score contigs, propagate reference errors, and declare the new VCF
+filters. No blanket call cap, extra mate requirement or automatic allele reselection.
+
+Fresh main-checkout runs versus dbb9c00: chr19 changes 574/519/218 to 580/518/204;
+chr20 471/444/192 to 481/444/181. All baseline primary matches survive. The 16 new
+primary matches are position-only size-withholding gains; one previously exact
+chr19 insertion becomes unresolved. Extras fall by 25, excluded edge/outside calls
+by five, and both contigs retain zero null-window calls. Scored precision rises
+72.47%→73.98% and 71.04%→72.66%, still below Manta. The fresh 20–49 bp lane is
+unchanged at 419 resolved matches and 46 extras. No matching rule or informative
+fragment definition changed.
+
+The bounded check costs more WFA work: the two-worker cached chr19 run measured
+311.82→343.92 child CPU seconds (10.3% observed; overlapping experiments and CPU
+variation prevent a precise speed claim). All 86 caller library tests pass before
+combining with other experiments. See [read-balance.md](read-balance.md) and the
+checksummed aggregate [results](recovered-precision-results.json).

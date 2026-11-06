@@ -79,6 +79,12 @@ pub struct Config {
     pub span_reject: f64,
     /// Longest net change considered when judging a size by fragment lengths.
     pub span_reach: i64,
+    /// A read above this score on REF and every supported local ALT fits none.
+    /// 32 admits, for example, a ten-base gap plus a mismatch; 0 disables the test.
+    pub unexplained_score: i32,
+    /// Minimum fraction of all examined fragments fitting no available haplotype.
+    /// This exploratory threshold is not a calibrated genotype likelihood.
+    pub unexplained_fraction: f64,
     /// Assemble reads that disagree with the reference, to find alleles directly.
     pub assemble: bool,
     /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
@@ -156,6 +162,8 @@ impl Default for Config {
             span_anchor: 30.0,
             span_reject: 10.8,
             span_reach: 1000,
+            unexplained_score: 32,
+            unexplained_fraction: 0.1,
             assemble: true,
             asm_recruit_alternatives: true,
             asm_hidden_split_frags: 2,

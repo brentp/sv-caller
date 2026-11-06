@@ -23,6 +23,8 @@ const HEADER: &str = "\
 ##FILTER=<ID=UnresolvedJunction,Description=\"Pair-span candidate lacks a sequence-supported junction\">
 ##FILTER=<ID=LowSupport,Description=\"Too few unique supporting fragments\">
 ##FILTER=<ID=NoAltSupport,Description=\"Too few reads prefer this allele to the reference\">
+##FILTER=<ID=NoAltPreference,Description=\"Too few local fragments prefer the alternate haplotype to reference\">\n\
+##FILTER=<ID=UnexplainedReads,Description=\"Nearby reads fit neither this allele, reference, nor supported local alternate hypotheses\">\n\
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype, not yet inferred\">
 ##ALT=<ID=DEL,Description=\"Deletion\">

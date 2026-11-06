@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::allele::{ReadScorer, alt_support};
+use crate::allele::{AlleleBalance, ReadScorer, allele_balance, alt_support};
 use crate::assemble::assembled_alleles;
 use crate::bam::Contigs;
 use crate::clips::{ClipCluster, assemble_insertion, cluster_clips, realign};
@@ -276,7 +276,29 @@ pub fn call_evidence(
             .map(|s| s.right - s.left)
             .collect()
     };
-    let mut candidates = merge_same_locus(candidates, &same_repeat, &spans_at, config, library);
+    let mut read_test = |c: &Candidate, alternatives: &[&Candidate]| {
+        let Some(contig) = name_of(c.tid) else {
+            return Ok(None);
+        };
+        allele_balance(
+            c,
+            alternatives,
+            contig,
+            &evidence,
+            reference,
+            &mut scorer,
+            config,
+            library,
+        )
+    };
+    let mut candidates = merge_same_locus_scored(
+        candidates,
+        &same_repeat,
+        &spans_at,
+        &mut read_test,
+        config,
+        library,
+    )?;
     for &i in &rest {
         if !used.contains(&i) {
             candidates.push(unresolved(&clusters[i]));
@@ -536,16 +558,20 @@ fn attach_or_cluster_pairs(
     }
 }
 
+type ReadBalanceTest<'a> =
+    dyn FnMut(&Candidate, &[&Candidate]) -> Result<Option<AlleleBalance>> + 'a;
+
 /// Join same-type candidates at one locus into the best-supported of them, keeping
 /// every supporting fragment. Each group is anchored on its first member, so a run of
 /// candidates cannot chain across a region.
-fn merge_same_locus(
+fn merge_same_locus_scored(
     mut candidates: Vec<Candidate>,
     same_repeat: &dyn Fn(i32, i64, i64) -> bool,
     spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
+    read_test: &mut ReadBalanceTest<'_>,
     config: &Config,
     library: &Library,
-) -> Vec<Candidate> {
+) -> Result<Vec<Candidate>> {
     let window = (config.locus_window * library.median) as i64;
     candidates.sort_by_key(|c| (c.tid, c.kind, c.start, c.end));
     let mut groups: Vec<Vec<Candidate>> = Vec::new();
@@ -568,33 +594,56 @@ fn merge_same_locus(
             groups.push(vec![c]);
         }
     }
-    groups
+    let balances = if config.unexplained_score > 0 {
+        // Index both breakpoints so a long allele ending near this locus is
+        // available without scanning genome-wide hypotheses for every call.
+        let mut hypothesis_anchors: Vec<_> = groups
+            .iter()
+            .flatten()
+            .enumerate()
+            .flat_map(|(id, other)| [other.start, other.end].map(|at| (other.tid, at, id, other)))
+            .collect();
+        hypothesis_anchors.sort_unstable_by_key(|&(tid, at, id, _)| (tid, at, id));
+        let flank = i64::from(library.read_len) * 2;
+        groups
+            .iter()
+            .map(|g| {
+                let c = &g[best_at_locus(g, config)];
+                if c.precise
+                    && c.alt_support.is_some_and(|n| n >= config.min_support)
+                    && c.fragments.len() >= config.min_support as usize
+                    && net_change(c) != i64::MIN
+                    && net_change(c).abs() >= i64::from(config.min_sv_len)
+                {
+                    let mut nearby = Vec::new();
+                    for at in [c.start, c.end] {
+                        let first = hypothesis_anchors
+                            .partition_point(|&(tid, pos, _, _)| (tid, pos) < (c.tid, at - flank));
+                        let last = hypothesis_anchors
+                            .partition_point(|&(tid, pos, _, _)| (tid, pos) <= (c.tid, at + flank));
+                        nearby.extend(
+                            hypothesis_anchors[first..last]
+                                .iter()
+                                .map(|&(_, _, id, other)| (id, other)),
+                        );
+                    }
+                    nearby.sort_unstable_by_key(|&(id, _)| id);
+                    nearby.dedup_by_key(|&mut (id, _)| id);
+                    let hypotheses: Vec<_> = nearby.into_iter().map(|(_, other)| other).collect();
+                    read_test(c, &hypotheses)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![None; groups.len()]
+    };
+    Ok(groups
         .into_iter()
-        .map(|mut g| {
-            let top = g.iter().filter_map(|c| c.alt_support).max().unwrap_or(0);
-            let best = (0..g.len())
-                .max_by_key(|&i| {
-                    // The allele that reads actually prefer, when one can be tested.
-                    let c = &g[i];
-                    let tested = c.alt_support.unwrap_or(0);
-                    // Reads crossing one junction fit any copy count of a repeat, so similar
-                    // support does not choose among them. Assembly errs by collapsing
-                    // copies, so the allele that keeps the most sequence is the likeliest.
-                    let close =
-                        f64::from(tested) >= config.allele_support_fraction * f64::from(top);
-                    (
-                        tested >= config.min_support,
-                        close,
-                        if close { net_change(c) } else { i64::MIN },
-                        tested,
-                        std::cmp::Reverse(c.alt_mismatches),
-                        c.precise,
-                        c.assembled,
-                        c.fragments.len(),
-                        std::cmp::Reverse(i),
-                    )
-                })
-                .expect("a group is not empty");
+        .zip(balances)
+        .map(|(mut g, balance)| {
+            let best = best_at_locus(&g, config);
             // Whether assembly and read alignments themselves disagree about the size.
             let chosen = net_change(&g[best]);
             let competing = g
@@ -605,6 +654,14 @@ fn merge_same_locus(
             if competing {
                 reject_contradicted_length(&mut keep, spans_at, config, library);
             }
+            // A fragment-span veto may already have made an insertion unresolved.
+            // Do not turn that deliberately retained positional observation into an
+            // invented, independently validated complete allele.
+            if (keep.kind == Kind::Del || keep.seq.is_some())
+                && let Some(balance) = balance
+            {
+                apply_read_balance(&mut keep, &balance, config);
+            }
             for other in g {
                 keep.fragments.extend(other.fragments);
                 for (source, n) in other.sources {
@@ -613,7 +670,69 @@ fn merge_same_locus(
             }
             keep
         })
-        .collect()
+        .collect())
+}
+
+/// Keep the original merge interface for policy fixtures, without reference scoring.
+#[cfg(test)]
+fn merge_same_locus(
+    candidates: Vec<Candidate>,
+    same_repeat: &dyn Fn(i32, i64, i64) -> bool,
+    spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
+    config: &Config,
+    library: &Library,
+) -> Vec<Candidate> {
+    merge_same_locus_scored(
+        candidates,
+        same_repeat,
+        spans_at,
+        &mut |_, _| Ok(None),
+        config,
+        library,
+    )
+    .expect("the fixture's read test cannot fail")
+}
+
+fn best_at_locus(g: &[Candidate], config: &Config) -> usize {
+    let top = g.iter().filter_map(|c| c.alt_support).max().unwrap_or(0);
+    (0..g.len())
+        .max_by_key(|&i| {
+            // The allele that reads actually prefer, when one can be tested.
+            let c = &g[i];
+            let tested = c.alt_support.unwrap_or(0);
+            // Reads crossing one junction fit any copy count of a repeat, so similar
+            // support does not choose among them. Assembly errs by collapsing
+            // copies, so the allele that keeps the most sequence is the likeliest.
+            let close = f64::from(tested) >= config.allele_support_fraction * f64::from(top);
+            (
+                tested >= config.min_support,
+                close,
+                if close { net_change(c) } else { i64::MIN },
+                tested,
+                std::cmp::Reverse(c.alt_mismatches),
+                c.precise,
+                c.assembled,
+                c.fragments.len(),
+                std::cmp::Reverse(i),
+            )
+        })
+        .expect("a group is not empty")
+}
+
+/// Negative evidence is conditional on the known local haplotype hypotheses.
+/// Unknown insertion alleles receive no additional requirement on mate tags or
+/// library pairing. Another supported ALT can explain otherwise unmatched reads.
+fn apply_read_balance(c: &mut Candidate, balance: &AlleleBalance, config: &Config) {
+    if balance.alt.len() < config.min_support as usize {
+        c.filters.push("NoAltPreference");
+    } else if balance.contradicts(config) {
+        if c.kind == Kind::Del {
+            c.filters.push("UnexplainedReads");
+        } else if c.kind == Kind::Ins {
+            c.seq = None;
+            c.inserted = None;
+        }
+    }
 }
 
 /// An insertion whose size the spanning fragments contradict reports an unknown length.
@@ -1394,5 +1513,99 @@ mod tests {
         resolved.alt_support = Some(2);
         apply_filters(&mut resolved, &config);
         assert!(resolved.filters.is_empty());
+    }
+    #[test]
+    fn read_balance_failures_propagate_without_silently_using_an_untested_allele() {
+        let mut c = Candidate::new(Kind::Del, 0, 1000, 1060);
+        c.precise = true;
+        c.alt_support = Some(2);
+        c.fragments.extend([1, 2]);
+        let result = merge_same_locus_scored(
+            vec![c],
+            &|_, _, _| false,
+            &|_, _, _| Vec::new(),
+            &mut |_, _| Err(crate::error::Error::Invalid("failed reference read".into())),
+            &Config::default(),
+            &Library {
+                median: 350.0,
+                sigma: 50.0,
+                read_len: 100,
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn independent_nearby_events_are_not_limited_by_a_two_call_window() {
+        let calls = [1000, 1100, 1200].map(|start| {
+            let mut c = Candidate::new(Kind::Del, 0, start, start + 60);
+            c.precise = true;
+            c.alt_support = Some(2);
+            c.fragments.extend([1, 2]);
+            c
+        });
+        let out = merge_same_locus_scored(
+            calls.to_vec(),
+            &|_, _, _| false,
+            &|_, _, _| Vec::new(),
+            &mut |_, _| {
+                Ok(Some(AlleleBalance {
+                    alt: BTreeSet::from([1, 2]),
+                    examined: 2,
+                    ..AlleleBalance::default()
+                }))
+            },
+            &Config::default(),
+            &Library {
+                median: 350.0,
+                sigma: 50.0,
+                read_len: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|c| c.filters.is_empty()));
+    }
+
+    #[test]
+    fn unexplained_reads_filter_deletions_but_only_withhold_insertion_size() {
+        let config = Config::default();
+        let balance = AlleleBalance {
+            alt: BTreeSet::from([1, 2]),
+            neither: BTreeSet::from([3, 4]),
+            examined: 4,
+            ..AlleleBalance::default()
+        };
+        let mut del = Candidate::new(Kind::Del, 0, 1000, 1060);
+        apply_read_balance(&mut del, &balance, &config);
+        assert_eq!(del.filters, ["UnexplainedReads"]);
+        let mut ins = Candidate::new(Kind::Ins, 0, 1000, 1000);
+        ins.seq = Some(vec![b'A'; 60]);
+        ins.inserted = Some(60);
+        apply_read_balance(&mut ins, &balance, &config);
+        assert!(ins.filters.is_empty());
+        assert_eq!(ins.seq, None);
+        assert_eq!(ins.inserted, None);
+    }
+    #[test]
+    fn unresolved_insertion_does_not_require_mate_tags_or_extra_allele_scoring() {
+        let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);
+        c.precise = true;
+        c.fragments.extend([1, 2]);
+        let out = merge_same_locus_scored(
+            vec![c],
+            &|_, _, _| false,
+            &|_, _, _| Vec::new(),
+            &mut |_, _| panic!("unknown sequence cannot be tested as a complete haplotype"),
+            &Config::default(),
+            &Library {
+                median: 350.0,
+                sigma: 50.0,
+                read_len: 100,
+            },
+        )
+        .unwrap();
+        assert!(out[0].filters.is_empty());
+        assert_eq!(out[0].seq, None);
     }
 }

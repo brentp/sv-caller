@@ -18,6 +18,7 @@ caller release.**
 |---|---|
 | [caller-design.md](caller-design.md) | Authoritative scope, shared evidence model, bounded state, pass budget, and extension boundaries |
 | [implementation-plan.md](implementation-plan.md) | Small end-to-end milestones, acceptance criteria, and benchmark-driven extensions |
+| [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |
 | [testing-harness.md](testing-harness.md) | Known, inline, or generated events to heterozygous simulated reads aligned on request, production-function tests, fixed-seed agent iteration, and failure replay |
