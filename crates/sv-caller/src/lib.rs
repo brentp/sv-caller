@@ -16,6 +16,7 @@ pub mod evidence;
 pub mod expand;
 pub mod fit;
 pub mod genotype;
+pub mod paths;
 pub mod pool;
 pub mod reference;
 pub mod repeat;

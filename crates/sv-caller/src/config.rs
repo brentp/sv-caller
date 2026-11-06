@@ -119,6 +119,16 @@ pub struct Config {
     /// Ordinary-length fragments that must cross every base of an allele from recruited
     /// reads. See `crate::pool::bridging_fragments`.
     pub asm_pool_min_bridging: u32,
+    /// Also search for whole haplotypes between reference anchors. See `crate::paths`.
+    pub asm_paths: bool,
+    /// Most alleles compared by that search at one locus.
+    pub asm_paths_max: usize,
+    /// Sizes the anchored search and walks pass on from one locus, the likeliest by whole
+    /// fragments. Fewer than `genotype_max_alleles`, leaving room for other kinds of evidence.
+    pub asm_paths_keep: usize,
+    /// Log likelihood a second allele must add to the likeliest, as the other haplotype, to
+    /// stay a candidate at its locus. Nominal `p = 0.001` as for `span_reject`, uncalibrated.
+    pub asm_paths_second: f64,
     /// Fragments that must agree on a two-part read placement to propose its allele. Those
     /// reads must also look like a real junction; see `hidden_split_alleles`. 0 is off.
     pub asm_hidden_split_frags: usize,
@@ -241,6 +251,10 @@ impl Default for Config {
             asm_pool_max_contigs: 6,
             asm_pool_max_observations: 8_000_000,
             asm_pool_min_bridging: 2,
+            asm_paths: true,
+            asm_paths_max: 24,
+            asm_paths_keep: 1,
+            asm_paths_second: 10.8,
             asm_hidden_split_frags: 2,
             asm_hidden_split_margin: 2,
             asm_min_clip: 5,

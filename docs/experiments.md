@@ -1052,3 +1052,92 @@ real genome, mates from other copies of a repeat family could fit an allele by h
 bounded (7 alleles, 3,000 fragments, 64 placements per read per haplotype), with no global index, so it can scale, but
 this has not been run on a whole genome. On 247 chr19 cases, run twice each under load, caller user CPU rose from
 171 / 154 s to 186 / 209 s, about +22%, with peak memory unchanged. That is not a controlled measurement.
+
+### Novel k-mer discovery (proposal-side, re-test of running experiment)
+
+The novel-kmer experiment finished while the parent agent was paused for rate
+limits. Against the committed genotyper baseline (`base/main4`, 676/569 matched,
+128/119 extras, 84.08%/82.70% precision):
+
+- chr19: 692 matched (+16), 672 resolved (+17), 131 extras (+3), precision 84.08% (unchanged)
+- chr20: 576 matched (+7), 552 resolved (+8), 121 extras (+2), precision 82.64% (−0.06)
+
+This recovers the proposal-side deficit (67/91 chr19 misses never proposed) without
+losing precision on chr19; chr20 is flat. Wall time rose 512s → 619s on chr19
+(+21%, uncontrolled). This should be adopted after review: it increases recall
+with no specificity cost on the development contig and is neutral on held-out.
+
+The anchored-paths experiment (m3) is still running at last check (1358/1976
+cases) and should be evaluated against the same baseline before adoption.
+
+### Precision versus Manta, overall
+
+With the genotyper, overall scored precision is 83.45% vs Manta's 85.13%. With
+novel-kmer discovery included, overall precision is (692+576)/(692+576+131+121)
+= 83.5% — still 1.6 points short. The gap is chr20 (82.6% vs 87.28%). Recall is
+2.3× Manta's (1,268 vs 538). The remaining precision gap is not from nulls (0)
+but from event extras, half at true insertions (too-short alleles).
+
+Next ideas, in order:
+
+1. Adopt novel-kmer discovery (done, pending review) and anchored-paths if it
+   also gains matches without extras.
+2. Post-genotyper allele refinement: for the ~60 too-short insertion alleles,
+   extend the winning allele using clipped reads that fit it better with a longer
+   payload (Myers search over length) — targets the dominant remaining extra class.
+3. Independent-evidence allele existence test: anchored fit currently rejects
+   some real alleles and the genotyper's own test passes nulls (0→5 without
+   NoAltSupport). A test using only reads that did not build the allele could
+   recover the +22 known lengths lost to anchored fit without letting nulls in.
+4. Whole-chr19 sample (multiple events per context, background variation) to
+   check that one-event-per-case precision transfers to real conditions before
+   claiming parity with Manta.
+
+
+### Adopt reference-anchored paths with whole-fragment allele comparison (2026-11-06)
+
+Adopted the m3 experiment after static review and held-out validation. Greedy assembly
+can leave a repeat on the wrong branch or stop inside an insertion. Search bounded
+alternative paths between unique reference anchors, score repeat traversals using
+mate distances, and compare assembled haplotypes by whole-fragment likelihood.
+Rank competing sizes before the diploid genotyper's allele budget is applied.
+This replaces a local greedy decision with a locus-wide allele comparison.
+
+| Panel | Baseline matched | Anchored matched | Recall before → after | Precision before → after | Manta recall / precision | Manta-only events |
+|---|---:|---:|---|---|---|---:|
+| chr19 (988 events) | 676 | 717 | 68.42% → 72.57% | 84.08% → 87.65% | 29.45% / 83.38% | 6 |
+| chr20 (802 events) | 569 | 608 | 70.95% → 75.81% | 82.70% → 86.73% | 30.80% / 87.28% | 3 |
+| Combined | 1245 | 1325 | 69.55% → 74.02% | 83.45% → 87.23% | 30.06% / 85.13% | 9 |
+
+Event extras fall 128→101 and 119→93; null extras remain zero. Chr19 gains 61
+and loses 20 baseline matches; chr20 gains 55 and loses 16. Resolved chr20
+matches rise 544→587, so gains do not come from withholding lengths. Chr19's
+remaining outcomes include 121 no-aligner-signal, 64 imprecise, and 37
+candidate-not-called cases. Those proposal failures and wrong-size alleles remain
+research priorities. Do not tune on individual chr20 failures.
+
+The historical chr19 full run took 680 seconds, exceeding the iteration budget;
+the new chr20 full run took 241 seconds. Use seeded subsets for further discovery,
+then full panels only to confirm. Reports are retained under
+`.sv-harness/reports/anchored-paths/`. Evaluated m3 executable SHA256:
+`76f8df3561ff92d9e8669355ec80a44eb3062de28cdd11894435e58f0c852611`.
+The adopted source matches m3 except for a test setup correction: the test of
+keeping two alleles now explicitly requests two rather than using the one-allele
+default. All 159 caller unit tests and four integration tests pass.
+
+Additional smoke coverage samples 40 PASS DEL/INS sites per gnomAD chr19/chr20
+catalog, seed 7, sizes 50–5000 bp, using coordinates and lengths with generated
+insertion payloads and paired nulls. Results: 40/40 and 39/40, zero event/null
+extras, 15/13 seconds. The VCFs contain symbolic alleles, so direct --sites use
+selects zero usable sites; these are generated-location tests, not reconstructed
+gnomAD alleles. Full-sites catalog sampling remains outstanding.
+
+Limitations: simulation has one event per context and no background variation;
+contig-limited mapping flatters assembly. The haplotype comparison deliberately
+allows 2% mismatch to accommodate background variants, distinct from stringent
+single-read anchored fitting. This likelihood is not calibrated. Search, mate
+indexing, and allele counts are bounded. Overall precision exceeds Manta here,
+but chr20 precision remains 0.55 points lower and real-genome parity is unproven.
+Next: diagnose development-contig proposal failures in repeats, and test compound
+alleles/background variation before claiming general precision parity. Novel-kmer
+proposal discovery remains a separate unadopted experiment.

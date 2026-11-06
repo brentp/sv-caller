@@ -17,6 +17,10 @@ use crate::clips::{assemble_insertion, place};
 use crate::config::{Config, Library};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Side};
+use crate::paths::{
+    AnchoredPath, HaplotypeFit, Mates, PathParams, Tables, WindowFit, fits_only_beyond, search,
+    unexplained,
+};
 use crate::pool::{PoolIndex, anchored_allele, bridging_fragments};
 use crate::reference::RefSource;
 
@@ -61,6 +65,14 @@ impl Region {
 
     /// Every sequence to assemble here: local reads first, then recruited ones.
     pub fn seqs<'a>(&self, evidence: &'a Evidence) -> Vec<Cow<'a, [u8]>> {
+        self.seqs_by_fragment(evidence)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect()
+    }
+
+    /// [`Self::seqs`], with the fragment of each.
+    pub fn seqs_by_fragment<'a>(&self, evidence: &'a Evidence) -> Vec<(FragId, Cow<'a, [u8]>)> {
         let reads = self
             .reads
             .iter()
@@ -79,7 +91,7 @@ impl Region {
             if !self.alternatives.is_empty() {
                 existing.entry(frag).or_default().push(seq);
             }
-            seqs.push(Cow::Borrowed(seq));
+            seqs.push((frag, Cow::Borrowed(seq)));
         }
         let mut seen = HashSet::new();
         for &i in &self.alternatives {
@@ -102,7 +114,7 @@ impl Region {
             {
                 continue;
             }
-            seqs.push(seq);
+            seqs.push((read.frag, seq));
         }
         seqs
     }
@@ -645,6 +657,16 @@ pub struct AssembledAllele {
     pub alt: Option<Vec<u8>>,
     /// Ordinary-length fragments crossing its weakest base, when that was measured.
     pub bridging: u32,
+    /// The anchored search's likeliest allele at its locus.
+    pub anchored: bool,
+    /// Whether whole fragments were compared across this allele's locus.
+    pub compared: bool,
+    /// Its log likelihood relative to the likeliest there, when compared.
+    pub lead: i64,
+    /// Fragments that fit it much better than the reference, wherever their reads were
+    /// aligned. A read in a repeat often sits on the wrong copy, so its own coordinates
+    /// cannot test an allele.
+    pub preferring: Vec<FragId>,
 }
 
 /// A looped walk may have lost repeat copies. When the precision profile is
@@ -669,6 +691,415 @@ fn eligible_contig_differences(
     ))
 }
 
+/// The anchored search's limits under a configuration.
+pub fn path_params(config: &Config, library: &Library) -> PathParams {
+    PathParams {
+        ks: config.asm_kmers.clone(),
+        min_count: config.asm_min_kmer_count,
+        thin: 6,
+        min_share: 0.05,
+        margin: library.read_len as usize,
+        max_paths: config.asm_paths_max,
+        max_steps: 400_000,
+        max_len: config.asm_pool_max_contig,
+        max_laps: 64,
+        min_change: i64::from(config.min_sv_len),
+        max_observations: config.asm_pool_max_observations,
+    }
+}
+
+/// Log prior against an allele that both removes and adds bases: one change in a thousand.
+const COMPLEX_ALLELE_PRIOR: f64 = 6.9;
+/// And per base it replaces: the more it replaces, the more differences it can hide.
+const COMPLEX_BASE_PRIOR: f64 = 0.1;
+/// Log prior for an allele a greedy walk also spelled. Below this gap (nominal `p = 0.001`,
+/// one degree of freedom) fragments do not reject one allele for another.
+const WALKED_ALLELE_PRIOR: f64 = 5.4;
+
+/// Reference searched beyond a window for reads that came from there.
+const NEARBY_REFERENCE: i64 = 2_000;
+
+/// Largest mismatch fraction for a read to count as placed on a haplotype, when comparing
+/// haplotypes. More than a single read's fit allows, since a read holds background variants
+/// as well as errors, and each mismatch already costs its fragment a hundredfold.
+const HAPLOTYPE_MISMATCH: f64 = 0.02;
+
+/// Log odds at which a fragment favours one haplotype over another.
+const PREFERRING_MARGIN: f64 = 6.9;
+
+/// A locus's reads, ready to compare haplotypes of `window`.
+pub struct LocusFit<'a> {
+    fit: HaplotypeFit<'a>,
+    window: &'a [u8],
+    on_window: WindowFit<'a>,
+    /// Each fragment's probability with no event: on the reference, or on whichever path
+    /// with only small differences suits it best.
+    no_event: Vec<f64>,
+}
+
+/// An allele's fit to the locus's fragments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlleleFit {
+    /// Log likelihood of a sample carrying the allele, heterozygous or homozygous.
+    pub likelihood: f64,
+    on_alt: Vec<f64>,
+}
+
+impl<'a> LocusFit<'a> {
+    pub fn new(
+        placed: &[(FragId, &'a [u8])],
+        window: &'a [u8],
+        library: &Library,
+    ) -> Self {
+        let fit = HaplotypeFit::new(placed, library, HAPLOTYPE_MISMATCH);
+        let on_window = fit.on_window(window);
+        let no_event = on_window.probabilities.clone();
+        Self {
+            fit,
+            window,
+            on_window,
+            no_event,
+        }
+    }
+
+    /// Log likelihood of a sample with no event.
+    pub fn reference(&self) -> f64 {
+        self.no_event.iter().map(|p| p.ln()).sum()
+    }
+
+    /// Take these small differences as part of a sample with no event. A sample has small
+    /// variants of its own, and a read holding two of them fits nowhere on the reference but
+    /// does fit an extra copy of a repeat that holds them. Taken fragment by fragment, so
+    /// neither hypothesis gets credit for explaining reads that have nothing to do with it.
+    pub fn allow_background(&mut self, small: &[AnchoredPath]) {
+        for p in small {
+            let on_small = self.fit.allele_probabilities(
+                self.window,
+                &self.on_window,
+                (p.start, p.end),
+                &p.alt,
+            );
+            for (best, s) in self.no_event.iter_mut().zip(on_small) {
+                *best = best.max(s);
+            }
+        }
+    }
+
+    pub fn allele(&self, start: usize, end: usize, alt: &[u8]) -> AlleleFit {
+        let on_alt = self
+            .fit
+            .allele_probabilities(self.window, &self.on_window, (start, end), alt);
+        AlleleFit {
+            likelihood: self.fit.diploid(&on_alt, &self.no_event),
+            on_alt,
+        }
+    }
+
+    /// Fragments that favour the allele over no event clearly enough to count one by one: a
+    /// thousand to one, which a single mismatch cannot do alone.
+    pub fn preferring(&self, allele: &AlleleFit) -> Vec<FragId> {
+        self.fit
+            .preferring(&allele.on_alt, &self.no_event, PREFERRING_MARGIN)
+    }
+
+    /// How much better `other` explains the fragments as the second haplotype beside
+    /// `first`, compared with `first`'s own likeliest genotype.
+    pub fn added_by(&self, first: &AlleleFit, other: &AlleleFit) -> f64 {
+        let both: f64 = first
+            .on_alt
+            .iter()
+            .zip(&other.on_alt)
+            .map(|(a, b)| (0.5 * a + 0.5 * b).ln())
+            .sum();
+        both - first.likelihood
+    }
+}
+
+/// Reads for the anchored search and for comparing alleles: all those at a region, then
+/// `recruited`. Returns sequences to assemble, deduplicated, and reads by fragment to compare
+/// alleles with. Those placed here only by `XA` or MAPQ 0 can complete a path but do not vote
+/// on one: their best place is elsewhere. Reads that fit `nearby` reference, but not the
+/// window, come from beyond it. A path through them would leave the window and come back,
+/// explaining them with no change to the sample, so they take no part.
+fn locus_reads<'a>(
+    held: &'a [(FragId, Cow<'a, [u8]>)],
+    from_alternatives: usize,
+    recruited: &'a [(FragId, Vec<u8>)],
+    window: &[u8],
+    nearby: &[u8],
+    config: &Config,
+) -> (Vec<&'a [u8]>, Vec<(FragId, &'a [u8])>) {
+    let all: Vec<&[u8]> = held
+        .iter()
+        .map(|(_, s)| s.as_ref())
+        .chain(recruited.iter().map(|(_, s)| s.as_slice()))
+        .collect();
+    let beyond: HashSet<&[u8]> = fits_only_beyond(&all, window, nearby, config.fit_max_mismatch)
+        .into_iter()
+        .collect();
+    let mut input: Vec<&[u8]> = Vec::with_capacity(all.len());
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let mut placed: Vec<(FragId, &[u8])> = Vec::with_capacity(all.len());
+    let local = held.len() - from_alternatives;
+    for (i, (f, s)) in held.iter().enumerate() {
+        let s = s.as_ref();
+        if beyond.contains(s) {
+            continue;
+        }
+        input.push(s);
+        if i < local {
+            seen.insert(s);
+            placed.push((*f, s));
+        }
+    }
+    for (f, s) in recruited {
+        if beyond.contains(s.as_slice()) {
+            continue;
+        }
+        placed.push((*f, s));
+        if seen.insert(s) {
+            input.push(s);
+        }
+    }
+    (input, placed)
+}
+
+/// The region's range within `window`, which starts at `lo`.
+fn active_range(region: &Region, lo: i64, window: &[u8]) -> (usize, usize) {
+    (
+        usize::try_from(region.start - lo).unwrap_or(0),
+        usize::try_from(region.end - lo)
+            .unwrap_or(0)
+            .min(window.len()),
+    )
+}
+
+/// The anchored search at a locus: over all reads, and again letting those the reference does not explain offer steps of their own.
+/// At a branch, reads of the other haplotype are often far fewer than the reference's, and a
+/// read that fits the reference says nothing about them. Pairs in `placed` guide both.
+/// Returns the alleles, then the paths with only small differences.
+pub fn locus_paths(
+    input: &[&[u8]],
+    placed: &[(FragId, &[u8])],
+    window: &[u8],
+    active: (usize, usize),
+    config: &Config,
+    library: &Library,
+) -> (Vec<AnchoredPath>, Vec<AnchoredPath>) {
+    let params = path_params(config, library);
+    let Some(tables) = Tables::new(input, &params) else {
+        return Default::default();
+    };
+    let mates = Mates::new(placed, library, config);
+    let (mut found, mut small) = search(
+        &tables,
+        None,
+        mates.as_ref(),
+        &HashSet::new(),
+        window,
+        active,
+        &params,
+    );
+    let left_over = unexplained(input, window, config.fit_max_mismatch);
+    if let Some(priority) = Tables::new(&left_over, &params) {
+        let seen: HashSet<(usize, usize, Vec<u8>)> = found
+            .iter()
+            .chain(&small)
+            .map(|p| (p.start, p.end, p.alt.clone()))
+            .collect();
+        let (more, more_small) = search(
+            &tables,
+            Some(&priority),
+            mates.as_ref(),
+            &seen,
+            window,
+            active,
+            &params,
+        );
+        found.extend(more);
+        small.extend(more_small);
+    }
+    (found, small)
+}
+
+/// A haplotype from the anchored search, and how well whole fragments fit it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredPath {
+    pub path: AnchoredPath,
+    pub likelihood: f64,
+    pub reference: f64,
+}
+
+/// Alleles from the anchored search at a region, likeliest first. For analysis; assembly
+/// compares them together with its other alleles.
+pub fn scored_paths(
+    region: &Region,
+    evidence: &Evidence,
+    window: &[u8],
+    nearby: &[u8],
+    lo: i64,
+    recruited: &[(FragId, Vec<u8>)],
+    config: &Config,
+    library: &Library,
+) -> Vec<ScoredPath> {
+    let held = region.seqs_by_fragment(evidence);
+    let (input, placed) = locus_reads(
+        &held,
+        region.seqs_from_alternatives(evidence),
+        recruited,
+        window,
+        nearby,
+        config,
+    );
+    let (paths, small) = locus_paths(
+        &input,
+        &placed,
+        window,
+        active_range(region, lo, window),
+        config,
+        library,
+    );
+    let mut fit = LocusFit::new(&placed, window, library);
+    fit.allow_background(&small);
+    let mut scored: Vec<ScoredPath> = paths
+        .into_iter()
+        .map(|path| ScoredPath {
+            likelihood: fit.allele(path.start, path.end, &path.alt).likelihood,
+            reference: fit.reference(),
+            path,
+        })
+        .collect();
+    scored.sort_by(|a, b| b.likelihood.total_cmp(&a.likelihood));
+    scored
+}
+
+/// Compare a region's alleles and the anchored search's by how well whole fragments fit
+/// each, and keep the likeliest, flagged, along with those that explain fragments it does
+/// not. An allele with no sequence, or reaching outside the window, cannot be compared and
+/// is left alone. Reads crossing one junction fit many wrong alleles, and only one call can
+/// be right at a locus unless a second explains reads the first leaves over.
+#[allow(clippy::too_many_arguments)]
+fn compare_alleles(
+    region: &Region,
+    evidence: &Evidence,
+    window: &[u8],
+    nearby: &[u8],
+    lo: i64,
+    recruited: &[(FragId, Vec<u8>)],
+    found: BTreeSet<AssembledAllele>,
+    config: &Config,
+    library: &Library,
+) -> BTreeSet<AssembledAllele> {
+    let held = region.seqs_by_fragment(evidence);
+    let (input, placed) = locus_reads(
+        &held,
+        region.seqs_from_alternatives(evidence),
+        recruited,
+        window,
+        nearby,
+        config,
+    );
+    let (paths, small) = locus_paths(
+        &input,
+        &placed,
+        window,
+        active_range(region, lo, window),
+        config,
+        library,
+    );
+    let mut fit = LocusFit::new(&placed, window, library);
+    fit.allow_background(&small);
+    let hi = lo + window.len() as i64;
+    let (mut alleles, other): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|a| a.alt.is_some() && a.start >= lo && a.end <= hi && a.start <= a.end);
+    let mut kept: BTreeSet<_> = other.into_iter().collect();
+    let known: HashSet<(i64, i64, Vec<u8>)> = alleles
+        .iter()
+        .filter_map(|a| Some((a.start, a.end, a.alt.clone()?)))
+        .collect();
+    let walked = alleles.len();
+    for p in paths {
+        let (start, end) = (lo + p.start as i64, lo + p.end as i64);
+        if !known.contains(&(start, end, p.alt.clone())) {
+            alleles.push(AssembledAllele {
+                tid: region.tid,
+                start,
+                end,
+                alt: Some(p.alt),
+                bridging: 0,
+                anchored: false,
+                compared: false,
+                lead: 0,
+                preferring: Vec::new(),
+            });
+        }
+    }
+    if alleles.is_empty() {
+        return kept;
+    }
+    let fits: Vec<AlleleFit> = alleles
+        .iter()
+        .map(|a| {
+            fit.allele(
+                (a.start - lo) as usize,
+                (a.end - lo) as usize,
+                a.alt.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect();
+    // Reads may not separate two alleles, so this also weighs how likely each is before
+    // seeing them. A second change in one allele is rare. A walk's allele is the single
+    // reading of its reads, where the search also lists every lap of a cycle.
+    let replaced = |a: &AssembledAllele| -> f64 {
+        let alt = a.alt.as_deref().map_or(0, <[u8]>::len) as i64;
+        alt.min(a.end - a.start) as f64
+    };
+    let score = |i: usize| -> f64 {
+        let r = replaced(&alleles[i]);
+        fits[i].likelihood
+            - if r > 0.0 {
+                COMPLEX_ALLELE_PRIOR + COMPLEX_BASE_PRIOR * r
+            } else {
+                0.0
+            }
+            + if i < walked { WALKED_ALLELE_PRIOR } else { 0.0 }
+    };
+    let mut order: Vec<usize> = (0..fits.len()).collect();
+    order.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+    let best = order[0];
+    if fits[best].likelihood - fit.reference() < config.asm_paths_second {
+        return kept;
+    }
+    // The likeliest allele of each of the likeliest sizes go on to the diploid model, which
+    // tells sizes apart better. Beyond those, only what explains other fragments stays.
+    let mut sizes: HashSet<i64> = HashSet::new();
+    let mut chosen: HashSet<usize> = HashSet::new();
+    for &i in &order {
+        let a = &alleles[i];
+        let change = a.alt.as_deref().map_or(0, <[u8]>::len) as i64 - (a.end - a.start);
+        if sizes.len() < config.asm_paths_keep && sizes.insert(change) {
+            chosen.insert(i);
+        }
+    }
+    let lead = fits[best].likelihood;
+    for (i, mut a) in alleles.into_iter().enumerate() {
+        if chosen.contains(&i) || fit.added_by(&fits[best], &fits[i]) >= config.asm_paths_second {
+            a.anchored = i == best;
+            a.compared = true;
+            a.lead = (fits[i].likelihood - lead) as i64;
+            // Whole fragments are poor witnesses for an allele that both removes and adds
+            // bases: a path joining two copies of a repeat explains reads on both by chance.
+            // Such an allele must pass on reads at their own coordinates.
+            if replaced(&a) == 0.0 {
+                a.preferring = fit.preferring(&fits[i]);
+            }
+            kept.insert(a);
+        }
+    }
+    kept
+}
+
 /// Assemble every active region at each k-mer size, and collect the alleles found.
 pub fn assembled_alleles(
     evidence: &Evidence,
@@ -682,9 +1113,10 @@ pub fn assembled_alleles(
         return Ok(Vec::new());
     }
     let mut aligner = ContigAligner::new(config.asm_max_score);
-    let mut alleles = BTreeSet::new();
+    let mut all_alleles = BTreeSet::new();
     let pool_index = PoolIndex::new(&evidence.pool, config.asm_pool_max_kmer_reads);
     for region in &regions {
+        let mut alleles = BTreeSet::new();
         let Some(contig_name) = name_of(region.tid) else {
             continue;
         };
@@ -731,6 +1163,10 @@ pub fn assembled_alleles(
                         end: lo + v.end,
                         alt: Some(v.alt),
                         bridging: 0,
+                        anchored: false,
+                        compared: false,
+                        lead: 0,
+                        preferring: Vec::new(),
                     });
                 }
                 tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
@@ -764,16 +1200,21 @@ pub fn assembled_alleles(
                             end: lo + v.end,
                             alt: Some(v.alt),
                             bridging: 0,
+                            anchored: false,
+                            compared: false,
+                            lead: 0,
+                            preferring: Vec::new(),
                         });
                     }
                     tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
                 }
             }
         }
+        let mut recruited = Vec::new();
         if config.asm_pool {
             // In a fixed order: which read is reached first must not vary between runs.
             let seeds: BTreeSet<&Vec<u8>> = tried.iter().collect();
-            let recruited = pool_index.recruit(
+            recruited = pool_index.recruit(
                 seeds.iter().map(|s| s.as_slice()),
                 &window,
                 config.asm_pool_max_reads,
@@ -831,6 +1272,10 @@ pub fn assembled_alleles(
                             end: lo + a.end,
                             alt: Some(a.alt),
                             bridging,
+                            anchored: false,
+                            compared: false,
+                            lead: 0,
+                            preferring: Vec::new(),
                         });
                     }
                 }
@@ -844,6 +1289,10 @@ pub fn assembled_alleles(
                     end,
                     alt: Some(alt),
                     bridging: 0,
+                    anchored: false,
+                    compared: false,
+                    lead: 0,
+                    preferring: Vec::new(),
                 });
             }
         }
@@ -856,8 +1305,19 @@ pub fn assembled_alleles(
             library,
             &mut alleles,
         )?;
+        if config.asm_paths && std::env::var("X_NOPATHS").is_err() {
+            let nearby = reference.fetch(
+                &contig_name,
+                (lo - NEARBY_REFERENCE).max(0) as u64,
+                (lo + window.len() as i64 + NEARBY_REFERENCE) as u64,
+            )?;
+            alleles = compare_alleles(
+                region, evidence, &window, &nearby, lo, &recruited, alleles, config, library,
+            );
+        }
+        all_alleles.append(&mut alleles);
     }
-    Ok(alleles.into_iter().collect())
+    Ok(all_alleles.into_iter().collect())
 }
 
 /// Alleles from reads that fit the reference better in two parts than in one.
@@ -1033,6 +1493,10 @@ fn alleles_from_tails(
                     end: p.end,
                     alt: Some(Vec::new()),
                     bridging: 0,
+                    anchored: false,
+                    compared: false,
+                    lead: 0,
+                    preferring: Vec::new(),
                 });
             }
             Some(p) => {
@@ -1044,6 +1508,10 @@ fn alleles_from_tails(
                     end: p.start,
                     alt: Some(copy),
                     bridging: 0,
+                    anchored: false,
+                    compared: false,
+                    lead: 0,
+                    preferring: Vec::new(),
                 });
             }
             None => novel.push(tail),
@@ -1067,6 +1535,10 @@ fn alleles_from_tails(
                     end: *right_pos,
                     alt: Some(seq),
                     bridging: 0,
+                    anchored: false,
+                    compared: false,
+                    lead: 0,
+                    preferring: Vec::new(),
                 },
                 Some(seq) => {
                     let mut alt = reference.fetch(
@@ -1081,6 +1553,10 @@ fn alleles_from_tails(
                         end: at,
                         alt: Some(alt),
                         bridging: 0,
+                        anchored: false,
+                        compared: false,
+                        lead: 0,
+                        preferring: Vec::new(),
                     }
                 }
                 None => AssembledAllele {
@@ -1089,6 +1565,10 @@ fn alleles_from_tails(
                     end: at,
                     alt: None,
                     bridging: 0,
+                    anchored: false,
+                    compared: false,
+                    lead: 0,
+                    preferring: Vec::new(),
                 },
             };
             alleles.insert(allele);
@@ -1173,6 +1653,147 @@ mod tests {
         w[799] = b'A';
         w[899] = b'C';
         w
+    }
+
+    /// Paired reads over `seq`, as retained reads placed where they lie on it.
+    fn paired_reads(seq: &[u8], step: usize, frag0: u32) -> Vec<RetainedRead> {
+        let mut out = Vec::new();
+        for (i, at) in (0..seq.len() - 350).step_by(step).enumerate() {
+            for begin in [at, at + 200] {
+                out.push(RetainedRead {
+                    tid: 0,
+                    start: begin as i64,
+                    end: begin as i64 + 150,
+                    lead_clip: 0,
+                    trail_clip: 0,
+                    seq: seq[begin..begin + 150].to_vec(),
+                    frag: frag0 + i as u32,
+                });
+            }
+        }
+        out
+    }
+
+    fn apply_allele(window: &[u8], a: &AssembledAllele) -> Vec<u8> {
+        let mut h = window[..a.start as usize].to_vec();
+        h.extend_from_slice(a.alt.as_deref().unwrap());
+        h.extend_from_slice(&window[a.end as usize..]);
+        h
+    }
+
+    fn insertion(at: usize, alt: Vec<u8>) -> AssembledAllele {
+        AssembledAllele {
+            tid: 0,
+            start: at as i64,
+            end: at as i64,
+            alt: Some(alt),
+            bridging: 0,
+            anchored: false,
+            compared: false,
+            lead: 0,
+            preferring: Vec::new(),
+        }
+    }
+
+    fn compare(
+        window: &[u8],
+        reads: Vec<RetainedRead>,
+        found: Vec<AssembledAllele>,
+    ) -> Vec<AssembledAllele> {
+        compare_keeping(window, reads, found, Config::default().asm_paths_keep)
+    }
+
+    fn compare_keeping(
+        window: &[u8],
+        reads: Vec<RetainedRead>,
+        found: Vec<AssembledAllele>,
+        keep: usize,
+    ) -> Vec<AssembledAllele> {
+        let library = Library {
+            median: 350.0,
+            sigma: 30.0,
+            read_len: 150,
+        };
+        let region = Region {
+            tid: 0,
+            start: 900,
+            end: 1_100,
+            reads: (0..reads.len()).collect(),
+            rescued: Vec::new(),
+            context: Vec::new(),
+            alternatives: Vec::new(),
+        };
+        let evidence = Evidence {
+            reads,
+            ..Default::default()
+        };
+        compare_alleles(
+            &region,
+            &evidence,
+            window,
+            window,
+            0,
+            &[],
+            found.into_iter().collect(),
+            &Config {
+                asm_paths_keep: keep,
+                ..Config::default()
+            },
+            &library,
+        )
+        .into_iter()
+        .collect()
+    }
+
+    #[test]
+    fn whole_fragments_choose_among_alleles_and_drop_those_they_do_not_need() {
+        let window = random(2_000, 60);
+        let inserted = random(200, 61);
+        let truth = insertion(1_000, inserted.clone());
+        let wrong = insertion(1_000, inserted[..100].to_vec());
+        let hap = apply_allele(&window, &truth);
+        let mut reads = paired_reads(&window, 9, 0);
+        reads.extend(paired_reads(&hap, 9, 1_000));
+        let found = vec![wrong.clone(), truth.clone()];
+        let kept = compare_keeping(&window, reads.clone(), found.clone(), 1);
+        let winner: Vec<_> = kept.iter().filter(|a| a.anchored).collect();
+        assert_eq!(winner.len(), 1);
+        assert_eq!(winner[0].alt, truth.alt);
+        assert!(!winner[0].preferring.is_empty());
+        assert!(kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200), "{kept:?}");
+        // With room for more sizes, the wrong one goes on too, ranked below.
+        let kept = compare_keeping(&window, reads, found, 2);
+        let lead_of = |alt: &Option<Vec<u8>>| kept.iter().find(|a| &a.alt == alt).unwrap().lead;
+        assert_eq!(lead_of(&truth.alt), 0);
+        assert!(lead_of(&wrong.alt) < 0);
+    }
+
+    #[test]
+    fn an_allele_explaining_other_fragments_stays_beside_the_likeliest() {
+        let window = random(3_000, 62);
+        let first = insertion(1_000, random(200, 63));
+        let second = insertion(1_020, random(300, 64));
+        let mut reads = paired_reads(&apply_allele(&window, &first), 9, 0);
+        reads.extend(paired_reads(&apply_allele(&window, &second), 9, 1_000));
+        let kept = compare(&window, reads, vec![first.clone(), second.clone()]);
+        assert!(kept.iter().any(|a| a.alt == first.alt), "{kept:?}");
+        assert!(kept.iter().any(|a| a.alt == second.alt), "{kept:?}");
+        assert_eq!(kept.iter().filter(|a| a.anchored).count(), 1);
+    }
+
+    #[test]
+    fn an_allele_that_replaces_bases_gets_no_credit_from_whole_fragments() {
+        let window = random(2_000, 65);
+        let mut alt = window[1_000..1_020].to_vec();
+        alt.extend(random(200, 66));
+        let mut complex = insertion(1_000, alt);
+        complex.end = 1_050;
+        let hap = apply_allele(&window, &complex);
+        let mut reads = paired_reads(&window, 9, 0);
+        reads.extend(paired_reads(&hap, 9, 1_000));
+        let kept = compare(&window, reads, vec![complex]);
+        assert!(kept.iter().any(|a| a.anchored));
+        assert!(kept.iter().all(|a| a.preferring.is_empty()), "{kept:?}");
     }
 
     #[test]

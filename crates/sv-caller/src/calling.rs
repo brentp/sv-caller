@@ -100,6 +100,14 @@ pub struct Candidate {
     pub repeat_span_log_likelihood: Option<f64>,
     /// Ordinary-length fragments crossing the allele's weakest base, when measured.
     pub bridging: u32,
+    /// The anchored search's likeliest allele at its locus.
+    pub anchored: bool,
+    /// Its log likelihood relative to that allele, when compared with it. Orders the alleles
+    /// the diploid model gets to see, of which it scores only so many.
+    pub lead: Option<i64>,
+    /// Fragments that fit an assembled allele much better than the reference, wherever
+    /// their reads were aligned.
+    pub preferring: Vec<FragId>,
     /// The diploid model's verdict, when it ran.
     pub genotype: Option<CallGenotype>,
     pub filters: Vec<&'static str>,
@@ -125,6 +133,9 @@ impl Candidate {
             assembled: false,
             repeat_span_log_likelihood: None,
             bridging: 0,
+            anchored: false,
+            lead: None,
+            preferring: Vec::new(),
             genotype: None,
             filters: Vec::new(),
         }
@@ -272,6 +283,9 @@ pub fn call_evidence(
             c.precise = true;
             c.assembled = true;
             c.bridging = a.bridging;
+            c.anchored = a.anchored;
+            c.lead = a.compared.then_some(a.lead);
+            c.preferring = a.preferring;
             c.seq = j.seq.clone();
             if kind == Kind::Ins {
                 c.inserted = Some(change as u32);
@@ -302,7 +316,8 @@ pub fn call_evidence(
         } else {
             read_fit(c, contig, &evidence.reads, reference, config, library)?
         };
-        if let Some(fit) = fit {
+        if let Some(mut fit) = fit {
+            fit.fragments.extend(c.preferring.iter().copied());
             c.alt_support = Some(fit.fragments.len() as u32);
             c.alt_mismatches = fit.mismatches;
             c.alt_fit_method = Some(if config.score_alleles {
@@ -1008,6 +1023,7 @@ fn best_at_locus(g: &[Candidate], config: &Config) -> usize {
             (
                 c.filters.is_empty(),
                 tested >= config.min_support,
+                c.lead,
                 close,
                 if close { c.bridging } else { 0 },
                 if close { net_change(c) } else { i64::MIN },
