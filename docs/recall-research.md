@@ -67,3 +67,13 @@ from each mutated haplotype back to the reference, a shared phased edit set for
 each event/null pair, explicit handling of edits overlapping the target allele,
 and tests of fragment origins on both sides of each insertion/deletion. Until
 then, the committed SNP-only background simulation is the supported stress model.
+A background-indel benchmark also needs truth-aware scoring: if a background
+indel is itself at least the caller's minimum size, an otherwise correct call for
+it would be labeled an extra by today's target-only evaluator. An initial model
+can cap background indels below that minimum while testing the caller's minimum-
+size handling; a general model needs multiple truth alleles and explicit compound-
+allele matching. A 2 bp background insertion upstream of the target, for example,
+shifts downstream haplotype coordinates even when the overall sequence is later
+padded back to its original length. Random edits, placements and coordinate maps
+must be shared across paired event/null cases and checked before interpreting
+informative fragments or precision.
