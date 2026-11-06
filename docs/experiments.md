@@ -739,3 +739,22 @@ their respective reference reports are under
 `.sv-harness/reports/discovery-frontier/chr19/{strict,recall}`. The experimental
 runs used two threads and overlapped other workloads; the older reference used
 three threads, so their elapsed times are not a controlled runtime comparison.
+
+### Optional rejection of looped assembly contigs
+
+Skip a graph walk marked as looped before its variants or tails enter calling,
+with a default-off CLI/config option and saved replay settings. The rationale
+is that the walk may not establish repeat copy count; it can also discard a true
+allele. On chr19/chr20 >=50 bp panels, default 1,061 primary / 962 resolved
+matches and 385 extras change to 1,049 / 945 and 345 extras. Null calls remain
+0/1,790. Scored precision changes 73.37% -> 75.25%, below Manta's 85.13%.
+Both contigs lose and gain individual matches; 503/538 Manta primary matches
+remain versus 504/538 in the default. The 20–49 bp panel changes 419 / 419
+primary/resolved and 46 extras to 412 / 411 and 39 extras, with 0/480 null
+calls in both settings. Leave it opt-in given the sensitivity cost.
+
+The final option and default have identical chr19 small-panel call lists to the
+respective frozen unconditional experiment and previous default. Full details,
+individual panel totals, limitations, hashes, and report paths are in
+[looped-contigs.md](looped-contigs.md). Concurrent runs do not establish a
+runtime comparison. No individual held-out outcomes guided the change.

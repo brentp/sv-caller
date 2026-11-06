@@ -27,6 +27,9 @@ def main():
     repeat_switches = p.add_mutually_exclusive_group()
     repeat_switches.add_argument('--repeat-expansion', action='store_true', help='enable experimental repeat-copy discovery')
     repeat_switches.add_argument('--no-repeat-expansion', action='store_true')
+    loop_switches = p.add_mutually_exclusive_group()
+    loop_switches.add_argument('--reject-looped-contigs', action='store_true')
+    loop_switches.add_argument('--allow-looped-contigs', action='store_true')
     args = p.parse_args()
     if args.jobs < 1:
         p.error('--jobs must be positive')
@@ -61,6 +64,10 @@ def main():
             command += ['--repeat-expansion']
         if args.no_repeat_expansion:
             command += ['--no-repeat-expansion']
+        if args.reject_looped_contigs:
+            command += ['--reject-looped-contigs']
+        if args.allow_looped_contigs:
+            command += ['--allow-looped-contigs']
         before = time.monotonic()
         result = subprocess.run(command, capture_output=True, text=True)
         elapsed = time.monotonic() - before
@@ -85,6 +92,8 @@ def main():
               'repeat_span_min_llr': args.repeat_span_min_llr,
               'repeat_expansion': args.repeat_expansion,
               'no_repeat_expansion': args.no_repeat_expansion,
+              'reject_looped_contigs': args.reject_looped_contigs,
+              'allow_looped_contigs': args.allow_looped_contigs,
               'wall_seconds': time.monotonic() - start,
               'child_cpu_seconds': usage1.ru_utime + usage1.ru_stime - usage0.ru_utime - usage0.ru_stime,
               'case_count': len(cases), 'passing_calls': sum(c['passing'] for c in cases),

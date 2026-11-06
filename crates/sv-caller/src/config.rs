@@ -125,6 +125,8 @@ pub struct Config {
     pub asm_min_anchor: usize,
     /// Differences on a contig this close join into one event.
     pub asm_merge_gap: usize,
+    /// Reject contigs whose graph walk encountered a cycle (experimental precision profile).
+    pub asm_reject_looped: bool,
     /// Propose alleles at reference tandem repeats that differ by whole copies.
     pub expand_repeats: bool,
     /// Longest repeat unit considered for expansion.
@@ -212,6 +214,7 @@ impl Default for Config {
             asm_max_score: 4_000,
             asm_min_anchor: 20,
             asm_merge_gap: 30,
+            asm_reject_looped: false,
             expand_repeats: false,
             expand_max_period: 300,
             expand_pad: 2_000,

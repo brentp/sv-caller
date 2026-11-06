@@ -53,6 +53,12 @@ enum Command {
         /// Disable proposing repeat-copy alleles.
         #[arg(long, conflicts_with = "repeat_expansion")]
         no_repeat_expansion: bool,
+        /// Reject assembly contigs whose graph walk encountered a loop.
+        #[arg(long, conflicts_with = "allow_looped_contigs")]
+        reject_looped_contigs: bool,
+        /// Use the default behavior, allowing looped assembly contigs.
+        #[arg(long, conflicts_with = "reject_looped_contigs")]
+        allow_looped_contigs: bool,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
@@ -83,11 +89,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         repeat_span_min_llr,
         repeat_expansion,
         no_repeat_expansion,
+        reject_looped_contigs,
+        allow_looped_contigs,
     } = Cli::parse().command;
     let start = Instant::now();
     let config = Config {
         min_sv_len,
         expand_repeats: repeat_expansion && !no_repeat_expansion,
+        asm_reject_looped: reject_looped_contigs && !allow_looped_contigs,
         expand_min_span_log_likelihood: repeat_span_min_llr,
         ..Config::default()
     };
@@ -163,6 +172,26 @@ mod tests {
         ];
         args.extend_from_slice(flags);
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn looped_contigs_are_allowed_by_default_and_switches_conflict() {
+        let Command::Call {
+            reject_looped_contigs,
+            allow_looped_contigs,
+            ..
+        } = parse_repeat_flags(&[]).unwrap().command;
+        assert!(!reject_looped_contigs && !allow_looped_contigs);
+        let Command::Call {
+            reject_looped_contigs,
+            ..
+        } = parse_repeat_flags(&["--reject-looped-contigs"])
+            .unwrap()
+            .command;
+        assert!(reject_looped_contigs);
+        assert!(
+            parse_repeat_flags(&["--reject-looped-contigs", "--allow-looped-contigs"]).is_err()
+        );
     }
 
     #[test]

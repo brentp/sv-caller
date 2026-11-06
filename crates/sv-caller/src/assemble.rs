@@ -480,6 +480,28 @@ pub struct AssembledAllele {
     pub alt: Option<Vec<u8>>,
 }
 
+/// A looped walk may have lost repeat copies. When the precision profile is
+/// enabled, exclude it before deduplication so an identical non-looped walk
+/// can still be tested.
+fn eligible_contig_differences(
+    aligner: &mut ContigAligner,
+    contig: &Contig,
+    window: &[u8],
+    config: &Config,
+    tried: &mut HashSet<Vec<u8>>,
+) -> Option<ContigDifferences> {
+    if (config.asm_reject_looped && contig.looped) || !tried.insert(contig.seq.clone()) {
+        return None;
+    }
+    Some(aligner.differences(
+        &contig.seq,
+        window,
+        i64::from(config.min_sv_len),
+        config.asm_min_anchor,
+        config.asm_merge_gap,
+    ))
+}
+
 /// Assemble every active region at each k-mer size, and collect the alleles found.
 pub fn assembled_alleles(
     evidence: &Evidence,
@@ -529,16 +551,11 @@ pub fn assembled_alleles(
                 config.asm_max_contig,
             );
             for contig in contigs {
-                if !tried.insert(contig.seq.clone()) {
+                let Some(found) =
+                    eligible_contig_differences(&mut aligner, &contig, &window, config, &mut tried)
+                else {
                     continue;
-                }
-                let found = aligner.differences(
-                    &contig.seq,
-                    &window,
-                    i64::from(config.min_sv_len),
-                    config.asm_min_anchor,
-                    config.asm_merge_gap,
-                );
+                };
                 for v in found.variants {
                     alleles.insert(AssembledAllele {
                         tid: region.tid,
@@ -1009,6 +1026,55 @@ mod tests {
             3
         ];
         assert!(active_regions(&e, &Config::default(), &library).is_empty());
+    }
+
+    #[test]
+    fn looped_walk_emits_neither_variants_nor_tails_and_does_not_shadow_valid_walk() {
+        let (window, seq) = edited(700, 900, b"");
+        let mut contig = Contig { seq, looped: true };
+        let mut aligner = ContigAligner::new(Config::default().asm_max_score);
+        let mut tried = HashSet::new();
+        let strict = Config {
+            asm_reject_looped: true,
+            ..Config::default()
+        };
+        assert!(
+            eligible_contig_differences(&mut aligner, &contig, &window, &strict, &mut tried)
+                .is_none()
+        );
+        assert!(tried.is_empty());
+        assert!(
+            eligible_contig_differences(
+                &mut aligner,
+                &contig,
+                &window,
+                &Config::default(),
+                &mut HashSet::new()
+            )
+            .is_some()
+        );
+        contig.looped = false;
+        let found = eligible_contig_differences(
+            &mut aligner,
+            &contig,
+            &window,
+            &Config::default(),
+            &mut tried,
+        )
+        .expect("a non-looped walk with the same bases remains eligible");
+        assert_eq!(found.variants.len(), 1);
+        assert_eq!((found.variants[0].start, found.variants[0].end), (700, 900));
+        assert!(found.variants[0].alt.is_empty());
+        assert!(
+            eligible_contig_differences(
+                &mut aligner,
+                &contig,
+                &window,
+                &Config::default(),
+                &mut tried
+            )
+            .is_none()
+        );
     }
 
     #[test]

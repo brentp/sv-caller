@@ -115,6 +115,13 @@ struct RunArgs {
     #[arg(long, conflicts_with = "repeat_expansion")]
     no_repeat_expansion: bool,
 
+    /// Reject assembly contigs whose graph walk encountered a loop.
+    #[arg(long, conflicts_with = "allow_looped_contigs")]
+    reject_looped_contigs: bool,
+    /// Use the default behavior, allowing looped assembly contigs.
+    #[arg(long, conflicts_with = "reject_looped_contigs")]
+    allow_looped_contigs: bool,
+
     /// Absolute breakpoint tolerance for evaluation; use 2 for the 20-49bp lane.
     #[arg(long, default_value_t = 10)]
     breakpoint_tolerance: u64,
@@ -238,6 +245,12 @@ struct ReplayArgs {
     /// Override saved discovery; use --no-repeat-expansion=false to re-enable it.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, conflicts_with = "repeat_expansion")]
     no_repeat_expansion: Option<bool>,
+    /// Reject looped contigs, overriding saved caller settings.
+    #[arg(long, conflicts_with = "allow_looped_contigs")]
+    reject_looped_contigs: bool,
+    /// Allow looped contigs, overriding saved caller settings.
+    #[arg(long, conflicts_with = "reject_looped_contigs")]
+    allow_looped_contigs: bool,
 }
 
 fn finite_f64(text: &str) -> Result<f64, String> {
@@ -612,10 +625,14 @@ fn run_scope(
         CallerName::Oracle => harness.run_oracle_panel(&cases, &options)?,
         CallerName::Sv => harness.run_panel(
             &cases,
-            &ProductionCaller::with_min_len(args.min_sv_len).with_repeat_settings(
-                args.repeat_span_min_llr,
-                args.repeat_expansion && !args.no_repeat_expansion,
-            ),
+            &ProductionCaller::with_min_len(args.min_sv_len)
+                .with_repeat_settings(
+                    args.repeat_span_min_llr,
+                    args.repeat_expansion && !args.no_repeat_expansion,
+                )
+                .with_looped_contig_setting(
+                    args.reject_looped_contigs && !args.allow_looped_contigs,
+                ),
             &options,
         )?,
         CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
@@ -785,6 +802,11 @@ impl ProductionCaller {
         }
     }
 
+    fn with_looped_contig_setting(mut self, reject: bool) -> Self {
+        self.config.asm_reject_looped = reject;
+        self
+    }
+
     fn with_repeat_settings(mut self, threshold: f64, enabled: bool) -> Self {
         self.config.expand_min_span_log_likelihood = threshold;
         self.config.expand_repeats = enabled;
@@ -852,6 +874,10 @@ impl Caller for ProductionCaller {
             (
                 "unexplained_fraction".to_owned(),
                 self.config.unexplained_fraction.to_string(),
+            ),
+            (
+                "asm_reject_looped".to_owned(),
+                self.config.asm_reject_looped.to_string(),
             ),
             (
                 "expand_repeats".to_owned(),
@@ -988,7 +1014,20 @@ fn production_for_replay(
     } else {
         defaults.expand_repeats
     };
-    Ok(ProductionCaller::with_min_len(min).with_repeat_settings(threshold, enabled))
+    let reject_looped = if args.reject_looped_contigs {
+        true
+    } else if args.allow_looped_contigs {
+        false
+    } else if let Some(value) = parameters.get("asm_reject_looped") {
+        value
+            .parse::<bool>()
+            .map_err(|_| "invalid saved asm_reject_looped")?
+    } else {
+        defaults.asm_reject_looped
+    };
+    Ok(ProductionCaller::with_min_len(min)
+        .with_repeat_settings(threshold, enabled)
+        .with_looped_contig_setting(reject_looped))
 }
 
 fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
@@ -1065,6 +1104,86 @@ mod repeat_settings_tests {
             panic!("replay expected")
         };
         args
+    }
+
+    #[test]
+    fn looped_contig_run_and_replay_settings_are_explicit_and_reproducible() {
+        for (flags, expected) in [
+            (vec![], false),
+            (vec!["--reject-looped-contigs"], true),
+            (vec!["--allow-looped-contigs"], false),
+        ] {
+            let mut command = vec!["sv-harness", "run", "--reference", "unused.fa"];
+            command.extend_from_slice(&flags);
+            let Command::Run(args) = Cli::try_parse_from(command).unwrap().command else {
+                panic!("run expected")
+            };
+            let caller = ProductionCaller::with_min_len(args.min_sv_len)
+                .with_looped_contig_setting(
+                    args.reject_looped_contigs && !args.allow_looped_contigs,
+                );
+            assert_eq!(caller.config.asm_reject_looped, expected);
+            assert_eq!(
+                caller.parameters()["asm_reject_looped"],
+                expected.to_string()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sv-harness",
+                "run",
+                "--reference",
+                "unused.fa",
+                "--reject-looped-contigs",
+                "--allow-looped-contigs"
+            ])
+            .is_err()
+        );
+        let mut saved = saved_manifest();
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .asm_reject_looped
+        );
+        saved
+            .caller_parameters
+            .insert("asm_reject_looped".to_owned(), "true".to_owned());
+        assert!(
+            production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .asm_reject_looped
+        );
+        assert!(
+            !production_for_replay(&replay_args(&["--allow-looped-contigs"]), &saved)
+                .unwrap()
+                .config
+                .asm_reject_looped
+        );
+        saved
+            .caller_parameters
+            .insert("asm_reject_looped".to_owned(), "false".to_owned());
+        assert!(
+            production_for_replay(&replay_args(&["--reject-looped-contigs"]), &saved)
+                .unwrap()
+                .config
+                .asm_reject_looped
+        );
+        saved
+            .caller_parameters
+            .insert("asm_reject_looped".to_owned(), "bad".to_owned());
+        assert!(production_for_replay(&replay_args(&[]), &saved).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "sv-harness",
+                "replay",
+                "unused-case",
+                "--reject-looped-contigs",
+                "--allow-looped-contigs"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
