@@ -92,6 +92,23 @@ pub struct Config {
     /// Add a second assembly pass that chooses the longest supported k-mer context
     /// at each extension, falling back to shorter contexts where coverage thins.
     pub asm_multi_context: bool,
+    /// Follow the bases an assembly could not place through reads with no reliable place
+    /// of their own, wherever they mapped. See `crate::pool`.
+    pub asm_pool: bool,
+    /// A k-mer in more pool reads than this is a high-copy repeat, and recruits nothing:
+    /// following it would gather every copy in the genome rather than this one.
+    pub asm_pool_max_kmer_reads: usize,
+    /// Most reads recruited at one locus.
+    pub asm_pool_max_reads: usize,
+    /// Longest contig walked from recruited reads.
+    pub asm_pool_max_contig: usize,
+    /// Most contigs walked from recruited reads at one locus.
+    pub asm_pool_max_contigs: usize,
+    /// Most k-mer observations in a walk over recruited reads, which bounds its memory.
+    pub asm_pool_max_observations: usize,
+    /// Ordinary-length fragments that must cross every base of an allele from recruited
+    /// reads. See `crate::pool::bridging_fragments`.
+    pub asm_pool_min_bridging: u32,
     /// Fragments that must agree on a two-part read placement to propose its allele. Those
     /// reads must also look like a real junction; see `hidden_split_alleles`. 0 is off.
     pub asm_hidden_split_frags: usize,
@@ -202,6 +219,13 @@ impl Default for Config {
             assemble: true,
             asm_recruit_alternatives: true,
             asm_multi_context: true,
+            asm_pool: true,
+            asm_pool_max_kmer_reads: 100,
+            asm_pool_max_reads: 4_000,
+            asm_pool_max_contig: 40_000,
+            asm_pool_max_contigs: 6,
+            asm_pool_max_observations: 8_000_000,
+            asm_pool_min_bridging: 2,
             asm_hidden_split_frags: 2,
             asm_hidden_split_margin: 2,
             asm_min_clip: 5,

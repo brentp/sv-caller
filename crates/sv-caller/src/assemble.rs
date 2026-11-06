@@ -17,6 +17,7 @@ use crate::clips::{assemble_insertion, place};
 use crate::config::{Config, Library};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Side};
+use crate::pool::{PoolIndex, anchored_allele, bridging_fragments};
 use crate::reference::RefSource;
 
 /// A locus with enough disagreeing reads to be worth assembling.
@@ -39,6 +40,23 @@ impl Region {
     /// How many of [`Self::seqs`], which come last, were recruited from alternatives.
     pub fn seqs_from_alternatives(&self, evidence: &Evidence) -> usize {
         self.seqs(evidence).len() - self.reads.len() - self.rescued.len() - self.context.len()
+    }
+
+    /// The reads placed at this locus, with their fragments.
+    pub fn fragments<'a>(&self, evidence: &'a Evidence) -> Vec<(FragId, &'a [u8])> {
+        let reads = self
+            .reads
+            .iter()
+            .map(|&i| (evidence.reads[i].frag, evidence.reads[i].seq.as_slice()));
+        let rescued = self
+            .rescued
+            .iter()
+            .map(|&i| (evidence.rescued[i].frag, evidence.rescued[i].seq.as_slice()));
+        let context = self
+            .context
+            .iter()
+            .map(|&i| (evidence.context[i].frag, evidence.context[i].seq.as_slice()));
+        reads.chain(rescued).chain(context).collect()
     }
 
     /// Every sequence to assemble here: local reads first, then recruited ones.
@@ -258,6 +276,18 @@ pub fn assemble_longest_context(
     max_contigs: usize,
     max_len: usize,
 ) -> Vec<Contig> {
+    assemble_longest_context_within(reads, ks, min_count, max_contigs, max_len, 2_000_000)
+}
+
+/// [`assemble_longest_context`] with its own limit on k-mer observations.
+pub fn assemble_longest_context_within(
+    reads: &[&[u8]],
+    ks: &[usize],
+    min_count: u32,
+    max_contigs: usize,
+    max_len: usize,
+    max_observations: usize,
+) -> Vec<Contig> {
     let mut ks: Vec<usize> = ks
         .iter()
         .copied()
@@ -271,14 +301,13 @@ pub fn assemble_longest_context(
     // The ordinary fixed-k pass remains available if this extra graph would be
     // too large. Bound all count maps before allocating any of them, including
     // repeated observations; distinct keys cannot exceed this total.
-    const MAX_KMER_OBSERVATIONS: usize = 2_000_000;
     let mut observations = 0usize;
     for &k in &ks {
         for read in reads.iter().filter(|read| read.len() >= k) {
             let Some(total) = observations.checked_add(read.len() - k + 1) else {
                 return Vec::new();
             };
-            if total > MAX_KMER_OBSERVATIONS {
+            if total > max_observations {
                 return Vec::new();
             }
             observations = total;
@@ -614,6 +643,8 @@ pub struct AssembledAllele {
     pub end: i64,
     /// `None` is an insertion whose two sides were found, but not its middle.
     pub alt: Option<Vec<u8>>,
+    /// Ordinary-length fragments crossing its weakest base, when that was measured.
+    pub bridging: u32,
 }
 
 /// A looped walk may have lost repeat copies. When the precision profile is
@@ -652,6 +683,7 @@ pub fn assembled_alleles(
     }
     let mut aligner = ContigAligner::new(config.asm_max_score);
     let mut alleles = BTreeSet::new();
+    let pool_index = PoolIndex::new(&evidence.pool, config.asm_pool_max_kmer_reads);
     for region in &regions {
         let Some(contig_name) = name_of(region.tid) else {
             continue;
@@ -698,6 +730,7 @@ pub fn assembled_alleles(
                         start: lo + v.start,
                         end: lo + v.end,
                         alt: Some(v.alt),
+                        bridging: 0,
                     });
                 }
                 tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
@@ -730,9 +763,76 @@ pub fn assembled_alleles(
                             start: lo + v.start,
                             end: lo + v.end,
                             alt: Some(v.alt),
+                            bridging: 0,
                         });
                     }
                     tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
+                }
+            }
+        }
+        if config.asm_pool {
+            // In a fixed order: which read is reached first must not vary between runs.
+            let seeds: BTreeSet<&Vec<u8>> = tried.iter().collect();
+            let recruited = pool_index.recruit(
+                seeds.iter().map(|s| s.as_slice()),
+                &window,
+                config.asm_pool_max_reads,
+            );
+            if !recruited.is_empty() {
+                let have: HashSet<&[u8]> = seqs.iter().copied().collect();
+                let mut input = seqs.clone();
+                input.extend(
+                    recruited
+                        .iter()
+                        .map(|(_, s)| s.as_slice())
+                        .filter(|s| !have.contains(s)),
+                );
+                let mut placed = region.fragments(evidence);
+                placed.extend(recruited.iter().map(|(f, s)| (*f, s.as_slice())));
+                let reach = config.pe_z * library.sigma;
+                let spans = (
+                    (library.median - reach) as i64,
+                    (library.median + reach) as i64,
+                );
+                let contigs = assemble_longest_context_within(
+                    &input,
+                    &config.asm_kmers,
+                    config.asm_min_kmer_count,
+                    config.asm_pool_max_contigs,
+                    config.asm_pool_max_contig,
+                    config.asm_pool_max_observations,
+                );
+                for contig in contigs {
+                    if !tried.insert(contig.seq.clone()) {
+                        continue;
+                    }
+                    let Some(a) = anchored_allele(
+                        &contig.seq,
+                        &window,
+                        i64::from(config.min_sv_len),
+                        library.read_len as usize,
+                    ) else {
+                        continue;
+                    };
+                    // A junction is crossed as well as the bases between them.
+                    let from = a.on_contig.0.saturating_sub(1);
+                    let to = (a.on_contig.1 + 1).min(contig.seq.len());
+                    let bridging = bridging_fragments(
+                        &contig.seq,
+                        &placed,
+                        (from, to),
+                        spans,
+                        config.fit_max_mismatch,
+                    );
+                    if bridging >= config.asm_pool_min_bridging {
+                        alleles.insert(AssembledAllele {
+                            tid: region.tid,
+                            start: lo + a.start,
+                            end: lo + a.end,
+                            alt: Some(a.alt),
+                            bridging,
+                        });
+                    }
                 }
             }
         }
@@ -743,6 +843,7 @@ pub fn assembled_alleles(
                     start,
                     end,
                     alt: Some(alt),
+                    bridging: 0,
                 });
             }
         }
@@ -931,6 +1032,7 @@ fn alleles_from_tails(
                     start: p.start,
                     end: p.end,
                     alt: Some(Vec::new()),
+                    bridging: 0,
                 });
             }
             Some(p) => {
@@ -941,6 +1043,7 @@ fn alleles_from_tails(
                     start: p.start,
                     end: p.start,
                     alt: Some(copy),
+                    bridging: 0,
                 });
             }
             None => novel.push(tail),
@@ -963,6 +1066,7 @@ fn alleles_from_tails(
                     start: *left_pos,
                     end: *right_pos,
                     alt: Some(seq),
+                    bridging: 0,
                 },
                 Some(seq) => {
                     let mut alt = reference.fetch(
@@ -976,6 +1080,7 @@ fn alleles_from_tails(
                         start: at,
                         end: at,
                         alt: Some(alt),
+                        bridging: 0,
                     }
                 }
                 None => AssembledAllele {
@@ -983,6 +1088,7 @@ fn alleles_from_tails(
                     start: at,
                     end: at,
                     alt: None,
+                    bridging: 0,
                 },
             };
             alleles.insert(allele);
@@ -1315,6 +1421,37 @@ mod tests {
         let oversized = vec![b'A'; 2_000_032];
         assert!(assemble_longest_context(&[&oversized], &[31], 2, 3, 3_000).is_empty());
         assert!(!assemble_longest_context(&[b"ACGTACGT", b"ACGTACGT"], &[3], 2, 3, 100).is_empty());
+    }
+
+    #[test]
+    fn the_longest_context_walks_through_a_repeat_short_kmers_collapse() {
+        let unit = random(100, 31);
+        let mut truth = random(200, 32);
+        truth.extend_from_slice(&unit);
+        truth.extend_from_slice(&random(40, 33));
+        truth.extend_from_slice(&unit);
+        truth.extend(random(200, 34));
+        let reads = tiled(&truth, 150, 3);
+        let contigs = assemble_longest_context(&reads, &[31, 61, 131], 2, 1, 5000);
+        assert!(!contigs[0].looped);
+        assert!(
+            covers(&contigs[0].seq, &truth, 5),
+            "{}",
+            contigs[0].seq.len()
+        );
+    }
+
+    #[test]
+    fn the_longest_context_falls_back_where_coverage_is_thin() {
+        // Reads overlap by 60 bases: too little for 131-mers, enough for 31-mers.
+        let truth = random(500, 35);
+        let mut reads = Vec::new();
+        for at in (0..truth.len() - 150).step_by(90) {
+            reads.push(&truth[at..at + 150]);
+            reads.push(&truth[at..at + 150]);
+        }
+        let contigs = assemble_longest_context(&reads, &[31, 131], 2, 1, 5000);
+        assert!(contigs[0].seq.len() >= 400, "{}", contigs[0].seq.len());
     }
 
     #[test]

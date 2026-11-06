@@ -25,25 +25,21 @@ now available; its results and stricter matching rules are in small-variants.md.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 574 of 988 (58.1%) | 471 of 802 (58.7%) |
-| Matches with known length | 519 | 444 |
-| Exact matches | 502 | 430 |
-| Benchmark-like (500 bp, 30% size) | 620 (62.8%) | 509 (63.5%) |
-| Extra calls in events | 218 | 192 |
+| Matched | 660 of 988 (66.8%) | 551 of 802 (68.7%) |
+| Matches with known length | 641 | 525 |
+| Exact matches | 626 | 500 |
+| Extra calls in events | 197 | 174 |
 | Extra calls in nulls | 0 | 0 |
+| Scored precision | 77.01% | 76.00% |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 273/291 (93.8%) | 230/247 (93.1%) |
-| Manta resolved matches retained with length | 254/260 (97.7%) | 215/224 (96.0%) |
+| Manta scored precision | 83.38% | 87.28% |
+| Manta matches retained | 281/291 (96.6%) | 242/247 (98.0%) |
+| Manta resolved matches retained with length | 256/260 (98.5%) | 218/224 (97.3%) |
 
-This table includes the XA and MAPQ 0 recruitment, hidden split reads and fragment-length
-check described at the end of this log. Scored precision is 72.47% on chr19 and 71.04% on chr20, against Manta's
-83.38% and 87.28%.
-
-Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 574 on chr19 and
-267 to 471 on chr20. Unknown-length matches fall from 167 to 55 and from 142 to 27.
-Extra event calls fall from 257 to 218 and from 201 to 192; null calls fall from 1/0
-to 0/0. Similar recall across contigs is encouraging, but does not establish
-performance on other samples or real reads.
+Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 660 on chr19 and 267 to 551
+on chr20. Extra event calls fall from 257 to 197 and from 201 to 174. Similar results across
+contigs are encouraging, but do not establish performance on other samples or real reads. Open
+problems and research directions are in [recall-research.md](recall-research.md).
 
 In the specificity iteration before that recruitment, event extras fall 444 -> 364 across both
 contigs and scored precision rises 69.35% -> 73.18%. Primary matches fall 1,007 ->
@@ -952,3 +948,34 @@ for the specified confidence margin; test sample size was increased instead of
 weakening that margin. The experimental hash is
 `3f1e9d0f16f068437304de5b237f8bacd029129a0490e15880c17b7615625a1c`;
 report: `20261106/chr19/multik-span-filter`. No held-out tuning was performed.
+
+### Recruiting reads from inside long insertions
+
+A trace of the true allele through each stage found that the largest loss for long insertions
+comes before assembly: for 1-5 kb insertions on chr19, reads cover the allele in 85 of 86 events,
+but 65% of reads from inside the insertion never reach assembly. They map elsewhere or nowhere.
+
+`pool.rs` pools reads the reference does not explain, wherever they mapped, and follows the bases
+that leave the local reference through those reads and their mates. A k-mer in over 100 reads
+recruits nothing. Contigs walk with the longest supported context, and alleles are read from unique
+flank k-mers, because WFA cannot align a gap of many kilobases. At least 2 ordinary-length fragments
+must cross every base of an allele. Among close alleles, more such fragments outrank more sequence.
+
+| chr19 / chr20 | Matched | Length known | Exact | Extra | Null | Scored precision |
+|---|---|---|---|---|---|---|
+| Before | 622 / 529 | 564 / 497 | 552 / 473 | 206 / 185 | 0 / 0 | 75.12% / 74.09% |
+| With read pool | 660 / 551 | 641 / 525 | 626 / 500 | 197 / 174 | 0 / 0 | 77.01% / 76.00% |
+
+Gained 43 / 24, lost 5 / 2, of which 1 / 2 lost a known length. This gain does not come from
+withholding sizes: unknown-length matches fall from 58 to 19 and from 32 to 26.
+
+**Limits.** The index holds every k-mer of every pooled read, so this cannot run on a whole genome as
+written, and the real pool size has not been measured. The simulation flatters it: a pool here holds one
+locus's reads, with no other copies of a repeat and no background variation. A stress test adding every
+similar read on chr19 halved exact-size calls for 600 bp to 5 kb, from 74 to 39, with little change in
+wrong-size calls, so contamination costs recall more than precision. The panel's wall time did not rise,
+though it was not a controlled measurement. The 20-49 bp lane has not been re-measured with this change.
+
+Sizes have a hard limit on this library. For chr19 insertions of at least 300 bp, none of the 86 events
+with a longest exact repeat of 150 bp or more got an exact size; a read cannot cross such a repeat, and for
+350 bp or more neither can an ordinary fragment.

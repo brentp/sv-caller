@@ -7,6 +7,23 @@ matches, extra calls, null windows and lost baseline matches. A simulated panel
 with isolated events and an incomplete reference index cannot establish real-genome
 precision. See [experiments.md](experiments.md) for completed experiments.
 
+## Current position
+
+With the read pool, chr19 / chr20 are at 660 / 551 matched, 641 / 525 known length, 197 / 174 extra
+calls, 0 / 0 null calls, and scored precision 77.01% / 76.00%, against Manta's 291 / 247 matched and
+83.38% / 87.28%. The goal is to keep raising recall and to reach Manta's precision.
+
+**Most extra calls are wrong alleles at real events, not calls in empty regions.** On the panel before
+the read pool, 137 of 206 chr19 extra calls sat at events with no match, so each counted as both a miss
+and a false call. Precision here is mainly a matter of allele accuracy. This also means the panel can't
+yet measure calls in truly empty sequence, since nulls have stayed at 0.
+
+**Depth can show what a junction hides.** An 831 bp tandem-repeat deletion at chr19:55093394 has an obvious
+halving of depth across its span, while its junction reads show only small `3I` and `1I` differences,
+because the copies at both edges are nearly identical.
+
+**Tools.** [jigv](https://github.com/brentp/jigv) renders a case's reads for inspection.
+
 ## Evidence from the development panel
 
 Earlier chr19 analysis found 80% of misses in annotated tandem repeats, compared

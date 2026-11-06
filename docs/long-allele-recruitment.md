@@ -1,8 +1,8 @@
 # Long-allele recruitment audit
 
-This is development-contig research, not an adopted calling change. It recovers
-unfinished diagnostics from the long-allele experiment after the agent stopped.
-The broad global-read-pool prototype has no completed panel report and is not merged.
+These are the diagnostics behind the read pool in `crates/sv-caller/src/pool.rs`, which has since
+been completed and adopted: see "Recruiting reads from inside long insertions" in
+[experiments.md](experiments.md).
 
 ## Evidence and confounds
 

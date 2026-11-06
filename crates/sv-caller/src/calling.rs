@@ -82,6 +82,8 @@ pub struct Candidate {
     pub assembled: bool,
     /// Fragment-span log likelihood ratio for a repeat-derived proposal, not a probability.
     pub repeat_span_log_likelihood: Option<f64>,
+    /// Ordinary-length fragments crossing the allele's weakest base, when measured.
+    pub bridging: u32,
     pub filters: Vec<&'static str>,
 }
 
@@ -104,6 +106,7 @@ impl Candidate {
             alt_fit_method: None,
             assembled: false,
             repeat_span_log_likelihood: None,
+            bridging: 0,
             filters: Vec::new(),
         }
     }
@@ -247,6 +250,7 @@ pub fn call_evidence(
             let mut c = Candidate::new(kind, j.tid, j.start, j.end);
             c.precise = true;
             c.assembled = true;
+            c.bridging = a.bridging;
             c.seq = j.seq.clone();
             if kind == Kind::Ins {
                 c.inserted = Some(change as u32);
@@ -781,13 +785,15 @@ fn best_at_locus(g: &[Candidate], config: &Config) -> usize {
             let c = &g[i];
             let tested = c.alt_support.unwrap_or(0);
             // Reads crossing one junction fit any copy count of a repeat, so similar
-            // support does not choose among them. Assembly errs by collapsing
+            // support does not choose among them. Fragments crossing every base do speak to
+            // the size, so they come first. Without them, assembly errs by collapsing
             // copies, so the allele that keeps the most sequence is the likeliest.
             let close = f64::from(tested) >= config.allele_support_fraction * f64::from(top);
             (
                 c.filters.is_empty(),
                 tested >= config.min_support,
                 close,
+                if close { c.bridging } else { 0 },
                 if close { net_change(c) } else { i64::MIN },
                 tested,
                 std::cmp::Reverse(c.alt_mismatches),
@@ -1444,6 +1450,35 @@ mod tests {
             &lib(),
         );
         assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn fragments_crossing_an_allele_outrank_the_longest_allele() {
+        let ins = |len: usize, bridging: u32| {
+            let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);
+            c.precise = true;
+            c.assembled = true;
+            c.seq = Some(vec![b'A'; len]);
+            c.inserted = Some(len as u32);
+            c.alt_support = Some(10);
+            c.bridging = bridging;
+            c
+        };
+        let chosen = |candidates| {
+            let merged = merge_same_locus(
+                candidates,
+                &|_, _, _| false,
+                &|_, _, _| Vec::new(),
+                &Config::default(),
+                &lib(),
+            );
+            assert_eq!(merged.len(), 1);
+            merged[0].inserted
+        };
+        // Without that evidence the longest stands, as assembly errs by collapsing copies.
+        assert_eq!(chosen(vec![ins(446, 0), ins(1090, 0)]), Some(1090));
+        assert_eq!(chosen(vec![ins(446, 12), ins(1090, 2)]), Some(446));
+        assert_eq!(chosen(vec![ins(446, 12), ins(1090, 0)]), Some(446));
     }
 
     #[test]

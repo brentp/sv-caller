@@ -12,6 +12,7 @@ use crate::bam::{
     REVERSE, SECONDARY, SUPPLEMENTARY, UNMAPPED, parse_cigar, ref_span,
 };
 use crate::config::{Config, Library};
+use crate::pool::PoolRead;
 
 /// A mate further than this cannot share a fragment with a read, whatever the event.
 const RESCUE_MATE_DISTANCE: i64 = 100_000;
@@ -175,6 +176,8 @@ pub struct Evidence {
     pub rescued: Vec<RescuedRead>,
     /// XA and MAPQ-zero placements, indexed after the initial scan, for assembly only.
     pub alternatives: AlternativeIndex,
+    /// Reads the reference does not explain, wherever they mapped, for assembly only.
+    pub pool: Vec<PoolRead>,
     pub names: Vec<Vec<u8>>,
     pub diagnostics: Diagnostics,
 }
@@ -248,6 +251,13 @@ impl<'a> Extractor<'a> {
         self.evidence.diagnostics.records += 1;
         if self.config.assemble {
             self.rescue(a);
+            if self.config.asm_pool
+                && !a.has(SECONDARY | SUPPLEMENTARY | QC_FAIL | DUPLICATE)
+                && (a.has(UNMAPPED) || a.mapq < self.config.min_mapq || self.disagrees(a))
+            {
+                let frag = self.frag(&a.name);
+                self.evidence.pool.push(PoolRead::new(a, frag));
+            }
             if self.config.asm_recruit_alternatives
                 && !a.has(UNMAPPED | SECONDARY | SUPPLEMENTARY | QC_FAIL | DUPLICATE)
                 && (a.mapq == 0 || a.xa.is_some())
@@ -770,6 +780,36 @@ mod tests {
             x.push(r);
         }
         x.finish()
+    }
+
+    #[test]
+    fn the_pool_holds_reads_the_reference_does_not_explain() {
+        let clean = read("clean", 100, "100M");
+        let mut low = read("low", 100, "100M");
+        low.mapq = 5;
+        let mut unmapped = read("unmapped", 100, "100M");
+        unmapped.flags = crate::bam::UNMAPPED;
+        let mut mismatched = read("mismatched", 100, "100M");
+        mismatched.edit_distance = Some(3);
+        let mut secondary = read("secondary", 100, "100M");
+        secondary.flags = crate::bam::SECONDARY;
+        secondary.mapq = 0;
+        let e = extract(&[clean, low, unmapped, mismatched, secondary]);
+        let names: Vec<&[u8]> = e
+            .pool
+            .iter()
+            .map(|r| e.names[r.frag as usize].as_slice())
+            .collect();
+        assert_eq!(names, [&b"low"[..], b"unmapped", b"mismatched"]);
+    }
+
+    #[test]
+    fn pooled_reads_are_stored_as_sequenced() {
+        let mut r = read("a", 100, "100M");
+        r.mapq = 0;
+        r.flags = crate::bam::REVERSE;
+        let e = extract(std::slice::from_ref(&r));
+        assert_eq!(e.pool[0].seq, reverse_complement(&r.seq));
     }
 
     #[test]
