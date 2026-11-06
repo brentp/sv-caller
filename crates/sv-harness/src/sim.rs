@@ -7,6 +7,7 @@
 //! [`HapMap`] converts haplotype to reference coordinates. It is deliberately
 //! independent of the caller, so the two cannot agree on the same bug.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -237,7 +238,13 @@ pub fn simulate(
 
     let ref_seq = reference.fetch(contig, ctx_start, ctx_end)?;
 
-    // Hap A is always reference. Hap B carries the event, if any.
+    // Background SNPs are coordinate-preserving and phase-consistent between the
+    // event and its null: the two cases have the same key, context and seed. A
+    // dedicated stream does not alter fragment placement or sequencing errors.
+    let (hap_a, hap_b_ref) =
+        background_haplotypes(&ref_seq, &case.key, seed, profile.background_snp_rate);
+    // Hap B carries the event, if any; event payload overrides any background
+    // base within the replaced reference span. Flanks retain their SNP phase.
     let hap_b;
     let (seq_b, map_b): (&[u8], HapMap) = match &case.kind {
         CaseKind::Event(allele) => {
@@ -246,13 +253,16 @@ pub fn simulate(
                 (allele.end - ctx_start) as usize,
             );
             let mut s = Vec::with_capacity(ref_seq.len() + allele.alt.len());
-            s.extend_from_slice(&ref_seq[..l]);
+            s.extend_from_slice(&hap_b_ref[..l]);
             s.extend_from_slice(&allele.alt);
-            s.extend_from_slice(&ref_seq[r..]);
+            s.extend_from_slice(&hap_b_ref[r..]);
             hap_b = s;
             (&hap_b, HapMap::with_allele(ctx_start, allele))
         }
-        CaseKind::Null { .. } => (&ref_seq, HapMap::identity(ctx_start, ref_seq.len() as u64)),
+        CaseKind::Null { .. } => (
+            &hap_b_ref,
+            HapMap::identity(ctx_start, ref_seq.len() as u64),
+        ),
     };
     let map_a = HapMap::identity(ctx_start, ref_seq.len() as u64);
 
@@ -270,7 +280,7 @@ pub fn simulate(
         discarded_n: 0,
         requested: 0,
     };
-    let mut drawn = sampler.sample(Hap::A, &ref_seq, map_a);
+    let mut drawn = sampler.sample(Hap::A, &hap_a, map_a);
     drawn.extend(sampler.sample(Hap::B, seq_b, map_b));
 
     // Shuffle so read order and names say nothing about the haplotype.
@@ -304,6 +314,43 @@ pub fn simulate(
         origins,
         discarded_n: sampler.discarded_n,
     }))
+}
+
+/// Generate independent-site, biallelic heterozygous SNPs, with random phase.
+/// This deliberately simple per-case model does not represent ancestry, LD,
+/// small indels, multi-allelic sites or a genome-wide coherent sample.
+fn background_haplotypes<'a>(
+    reference: &'a [u8],
+    key: &str,
+    seed: u64,
+    rate: f64,
+) -> (Cow<'a, [u8]>, Cow<'a, [u8]>) {
+    if rate == 0.0 {
+        return (Cow::Borrowed(reference), Cow::Borrowed(reference));
+    }
+    let (mut a, mut b) = (reference.to_vec(), reference.to_vec());
+    // Independent, fixed-draw streams keep lower-rate SNPs and their phase
+    // unchanged when the rate increases, for paired stress comparisons.
+    let mut sites = Stream::new(key, seed, "background-snp-sites-v1");
+    let mut alleles = Stream::new(key, seed, "background-snp-alleles-v1");
+    let mut phases = Stream::new(key, seed, "background-snp-phases-v1");
+    for (i, &base) in reference.iter().enumerate() {
+        let Some(index) = b"ACGT".iter().position(|&v| v == base) else {
+            continue;
+        };
+        let selected = sites.unit() < rate;
+        let alt = b"ACGT"[(index + 1 + alleles.below(3) as usize) % 4];
+        let on_a = phases.coin();
+        if selected {
+            // Skip the reference base so every chosen site is non-reference.
+            if on_a {
+                a[i] = alt;
+            } else {
+                b[i] = alt;
+            }
+        }
+    }
+    (Cow::Owned(a), Cow::Owned(b))
 }
 
 /// Short per-case prefix: unique across a panel but carrying no information.
@@ -746,6 +793,77 @@ mod tests {
                 .iter()
                 .any(|o| o.relation == Relation::RefSpanning)
         );
+    }
+
+    #[test]
+    fn background_snps_are_heterozygous_phased_and_reproducible() {
+        let reference = b"ACGTN".repeat(1000);
+        let (a, b) = background_haplotypes(&reference, "case", 7, 0.1);
+        let (same_a, same_b) = background_haplotypes(&reference, "case", 7, 0.1);
+        assert_eq!(a, same_a);
+        assert_eq!(b, same_b);
+        let (lower_a, lower_b) = background_haplotypes(&reference, "case", 7, 0.05);
+        for i in 0..reference.len() {
+            if lower_a[i] != reference[i] {
+                assert_eq!(a[i], lower_a[i]);
+            }
+            if lower_b[i] != reference[i] {
+                assert_eq!(b[i], lower_b[i]);
+            }
+        }
+        let (next_a, next_b) = background_haplotypes(&reference, "case", 8, 0.1);
+        assert!(a != next_a || b != next_b);
+        let mut count = 0;
+        for ((&r, &x), &y) in reference.iter().zip(a.iter()).zip(b.iter()) {
+            assert!(x == r || y == r, "both haplotypes mutated");
+            if x != r || y != r {
+                count += 1;
+                assert_ne!(r, b'N');
+            }
+        }
+        assert!(count > 200 && count < 600, "{count}");
+        let (zero_a, zero_b) = background_haplotypes(&reference, "case", 7, 0.0);
+        assert!(matches!(zero_a, Cow::Borrowed(_)));
+        assert!(matches!(zero_b, Cow::Borrowed(_)));
+        assert_eq!(zero_a.as_ref(), reference.as_slice());
+        assert_eq!(zero_b.as_ref(), reference.as_slice());
+    }
+
+    #[test]
+    fn background_snps_preserve_fragment_placement_and_match_event_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = reference(dir.path(), 20_000);
+        let clean = SimProfile {
+            base_error: 0.0,
+            ..small_profile()
+        };
+        let noisy = SimProfile {
+            background_snp_rate: 0.05,
+            ..clean.clone()
+        };
+        let event = Case::inline(Allele::deletion("c", 10_000, 500));
+        let null = event.matching_null().unwrap();
+        let baseline = simulate(&event, &r, &clean, 7).unwrap().unwrap();
+        let e = simulate(&event, &r, &noisy, 7).unwrap().unwrap();
+        let n = simulate(&null, &r, &noisy, 7).unwrap().unwrap();
+        assert_eq!(
+            baseline.origins, e.origins,
+            "SNP rate must not move fragments"
+        );
+        assert_eq!(e.context, n.context);
+        let a_reads = |s: &SimulatedCase| {
+            let mut v: Vec<_> = s
+                .origins
+                .iter()
+                .zip(&s.fragments)
+                .filter(|(o, _)| o.hap == Hap::A)
+                .map(|(o, f)| (o.hap_start, o.hap_end, f.seq1.clone(), f.seq2.clone()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(a_reads(&e), a_reads(&n));
+        assert_ne!(a_reads(&baseline), a_reads(&e));
     }
 
     #[test]

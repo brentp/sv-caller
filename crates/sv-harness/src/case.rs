@@ -196,7 +196,7 @@ pub enum CaseKind {
 pub struct Case {
     pub id: String,
     /// Random-stream key. A matching null shares its event's key, so the two
-    /// have the same context and identical reference-haplotype fragments.
+    /// have the same context and identical haplotype-A fragments.
     pub key: String,
     pub kind: CaseKind,
     pub source: CaseSource,
@@ -238,8 +238,8 @@ impl Case {
         }
     }
 
-    /// The matching null: same context, seed and profile, both haplotypes
-    /// reference. Returns `None` if this is already a null.
+    /// The matching null: same context, seed, profile and background variation,
+    /// without the event. Returns `None` if this is already a null.
     pub fn matching_null(&self) -> Option<Self> {
         let CaseKind::Event(a) = &self.kind else {
             return None;

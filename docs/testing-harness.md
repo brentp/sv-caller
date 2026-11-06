@@ -10,8 +10,8 @@ change an algorithm, rerun the affected cases, and inspect a failure in seconds.
 
 The harness is development infrastructure, not a separate caller. It measures
 discovery, breakpoints, typing, and support accounting on realistic alignments. It
-does not establish real-world precision: simulated reads have no background
-variation and little of the mapping difficulty of real data, so a clean null
+does not establish real-world precision: simulated reads omit most background
+variation and have little of the mapping difficulty of real data, so a clean null
 result here is necessary but not sufficient.
 
 ## Decisions
@@ -22,7 +22,7 @@ result here is necessary but not sufficient.
 | Alignment timing | On request; no BAM cache in the normal loop |
 | Target depth | 30x, relative to the diploid reference baseline |
 | Base errors | Uniform substitutions at 1/500 per base, Q27 qualities |
-| Background variation | None yet: no SNPs or small indels |
+| Background variation | Optional independent heterozygous SNPs; no small indels |
 | Index scope | One contig, a contig list, each contig in turn, or the whole genome |
 | Direct alignment generation | Removed; small hand-written record fixtures remain |
 
@@ -37,7 +37,8 @@ Cases come from three sources:
    scope, for rapidly producing many cases without a catalog.
 
 Every event case has a **matching null** with the same context, seed, and profile,
-but both haplotypes equal to the reference. A null can also be requested for any
+but no SV. With the default zero background-SNP rate both haplotypes equal the
+reference. A null can also be requested for any
 region. Any call in a null is reported as an extra call.
 
 ### Known-Site Rules
@@ -83,6 +84,21 @@ skips, never passes.
 The default profile is 2x150 bp FR pairs at 30x, with a fragment-size distribution
 that has realistic tails. A single fixed TLEN cannot exercise PE boundary behavior.
 A 10 kb context at 30x is about 1,000 pairs.
+
+### Optional background SNPs
+
+`--background-snp-rate` selects a per-reference-base probability of an independent
+biallelic heterozygous SNP; its default is zero. Sites, alternate bases and phase use
+separate, dedicated deterministic streams. The matching event and null share a key,
+context and seed, so both have the same phased SNPs in shared reference sequence;
+the event payload overrides positions replaced by the SV. Increasing the rate keeps
+lower-rate SNPs and their phase unchanged. Fragment placement, sequencing error
+draws, SV origin labels, and informative-fragment rules are unchanged. The setting
+is saved in reports and replay manifests; older profiles deserialize to zero. An
+external caller must use BAMs exported from the same profile and alignment run.
+
+This per-case model lacks linkage, ancestry, indels, complex variation and shared
+whole-genome haplotypes; it is a controlled stress test, not a real sample model.
 
 ### Base Errors
 
@@ -372,3 +388,23 @@ Add these when a measured need appears, not before:
 
 Keep the harness small. Its priority is fast, truthful feedback on the same functions
 that process real alignments, not a general read simulator or a workflow engine.
+
+### Initial background-SNP stress result
+
+With the current caller's default settings, seed 7, 30x 2x150 reads, and the
+chr19 240-event 20–49 bp panel, `--background-snp-rate 0.001` produced 204
+resolved primary matches (198 exact, three equivalent and three tolerance), 26
+non-edge extras, 0/240 null windows with calls, and one excluded edge/outside
+call. The earlier zero-background panel has 211 resolved matches, 17 extras,
+0/240 null windows with calls, and one excluded edge/outside call. These are
+separate simulated read inputs, and the aligner's estimated insert model also
+changes slightly; a strict same-panel recall comparison correctly rejects their
+different profiles. The result is a stress indication, not a caller improvement
+or a genome-wide error estimate. Manta has not been measured on this new profile.
+
+The stress report is under `.sv-harness/reports/recovered-round2-small/chr19/`
+in `background-snp-001`. It records harness SHA256
+`87e216346d6f91282247f97425dbf281db70511d2bc14e3d9437193521b04b4d`, the SNP
+rate, and caller settings; the frozen experimental binary also contains an
+unrelated disabled-by-default loop-rejection option. No chr20 tuning or
+background-variation generalization is implied.

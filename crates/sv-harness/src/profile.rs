@@ -40,6 +40,10 @@ pub struct SimProfile {
     pub fragment: FragmentModel,
     /// Per-base probability of a uniform substitution.
     pub base_error: f64,
+    /// Per-reference-base probability of a heterozygous background SNP.
+    /// The matching event and null share the same phased SNPs.
+    #[serde(default)]
+    pub background_snp_rate: f64,
     /// Bases of reference on each side of the event.
     pub flank: u32,
     /// Largest context to simulate. Larger cases are skipped, never truncated.
@@ -57,6 +61,7 @@ impl Default for SimProfile {
                 sigma: 50.0,
             },
             base_error: 1.0 / 500.0,
+            background_snp_rate: 0.0,
             flank: 5_000,
             max_context: 2_000_000,
             mate_tags: MateTags::Filled,
@@ -84,6 +89,9 @@ impl SimProfile {
         }
         if !(0.0..1.0).contains(&self.base_error) {
             return bad(format!("base_error {}", self.base_error));
+        }
+        if !(0.0..1.0).contains(&self.background_snp_rate) {
+            return bad(format!("background_snp_rate {}", self.background_snp_rate));
         }
         if u64::from(self.flank) < self.min_flank() {
             return bad(format!(
@@ -121,13 +129,14 @@ impl SimProfile {
     /// One-line description for reports.
     pub fn summary(&self) -> String {
         format!(
-            "{}x 2x{} insert {}+/-{} err {:.4} Q{} mate-tags {:?}",
+            "{}x 2x{} insert {}+/-{} err {:.4} Q{} background-SNP-rate {:.4} mate-tags {:?}",
             self.depth,
             self.read_len,
             self.fragment.median,
             self.fragment.sigma,
             self.base_error,
             self.base_quality(),
+            self.background_snp_rate,
             self.mate_tags
         )
     }
@@ -162,6 +171,24 @@ mod tests {
     }
 
     #[test]
+    fn old_profiles_default_to_no_background_snps() {
+        let mut legacy = serde_json::to_value(SimProfile::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("background_snp_rate");
+        let profile: SimProfile = serde_json::from_value(legacy).unwrap();
+        assert_eq!(profile.background_snp_rate, 0.0);
+        let updated = SimProfile {
+            background_snp_rate: 0.001,
+            ..profile
+        };
+        let roundtrip: SimProfile =
+            serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
+        assert_eq!(roundtrip, updated);
+    }
+
+    #[test]
     fn nonsense_profiles_are_rejected() {
         let p = |f: fn(&mut SimProfile)| {
             let mut p = SimProfile::default();
@@ -170,6 +197,8 @@ mod tests {
         };
         assert!(p(|p| p.depth = 0.0).is_err());
         assert!(p(|p| p.base_error = 1.0).is_err());
+        assert!(p(|p| p.background_snp_rate = 1.0).is_err());
+        assert!(p(|p| p.background_snp_rate = f64::NAN).is_err());
         assert!(p(|p| p.fragment.median = 100).is_err());
         assert!(p(|p| p.flank = 100).is_err());
         assert!(p(|p| p.fragment.sigma = 0.0).is_err());
