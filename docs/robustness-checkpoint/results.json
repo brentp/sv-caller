@@ -112,10 +112,74 @@
       }
     },
     "background_capped19": {
-      "state": "pending"
+      "events": 40,
+      "matched": 18,
+      "recall": 0.45,
+      "event_extras": 9,
+      "null_extras": 0,
+      "precision": 0.6666666666666666,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 301.990765677,
+      "executable_sha256": "75edc34e15a49485d02d1fad0b46f8f4711fe8c6a903c20e12c2d33a0a141341",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
     },
     "background_capped20": {
-      "state": "pending"
+      "events": 40,
+      "matched": 23,
+      "recall": 0.575,
+      "event_extras": 12,
+      "null_extras": 0,
+      "precision": 0.6571428571428571,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 11,
+        "recall": 0.275,
+        "event_extras": 1,
+        "null_extras": 0,
+        "precision": 0.9166666666666666
+      },
+      "manta_only": 1,
+      "wall_seconds": 298.034271867,
+      "executable_sha256": "75edc34e15a49485d02d1fad0b46f8f4711fe8c6a903c20e12c2d33a0a141341",
+      "event_set_sha256": "0d7d9af14fe1fd3ab7cfff30429b3b22cb03d360bd71234788508a79d74f61a9",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
     },
     "gapped19": {
       "events": 40,

@@ -11,7 +11,8 @@ both change assembly; rebase their small integration hunks when combining them.
 
 | Patch | Research path | Evidence and next step |
 |---|---|---|
-| 01 | No-SV haplotype preserving background variants | Initial chr19 precision 54.05%→67.86%, matches 20→19, nulls 1→0. Retain this specificity gain; investigate the lost true deletion. Capped-resource revalidation pending. |
+| 01 | No-SV haplotype preserving background variants, capped budget | chr19: 20→18 matches, precision 54.05%→66.67%; chr20: 24→23 matches, 61.54%→65.71%. Nulls 1→0 on each. Retain the specificity gain and investigate recall loss. |
+| 01a | Same counterfactual with original assembly alignment budget | Preserve the initial 19-match / 67.86% precision variant as well as 01. Resource cap 01 returns 18 matches / 66.67%; differing successful competitors need investigation. Apply 01 or 01a, not both. |
 | 02 | Gapped whole-fragment placement with actual reference spans | Chr19 precision 54.05%→57.14%, matches unchanged; chr20 unchanged. Full recomputation fixes unsafe cache assumptions. Explore interaction and cost. |
 | 03 | One-short-indel anchored read fit | Separate substitution/gap treatment, fixed right anchor and overhang checks. Standalone stress20 is unchanged: 8 matches, 1 event extra, 1 null, 80% precision. Preserve for further mechanism tests. |
 | 04 | Distinguish reference-compatible clips from unplaced clips | Actual caller-routing regression passes. Chr19 stress40 metrics unchanged, so this alone does not explain the scattered unknown-insertion extras. Preserve for broader validation and ambiguity modeling. |
@@ -46,5 +47,10 @@ Use small panels to explore mechanisms, then broaden before claiming the target.
 The matched chr20 Manta comparator has 11/40 matches, 1 event extra, no null calls
 and 91.67% precision. One event is Manta-only versus our saved baseline. Full
 aggregate results, binary hashes, profiles and selected-event checksums are in
-[results.json](results.json). The capped background-comparison validations still
-running at this checkpoint will be appended to that ledger when complete.
+[results.json](results.json). The capped background-comparison validations are complete and recorded in that ledger.
+
+
+The original-budget variant is preserved separately in 01a; it uses the existing
+assembly score bound (default 4000), rather than the new 1024 optional-comparison
+budget in 01. Serialize resource-intensive trials. This is a meaningful accuracy /
+resource tradeoff, not a reason to discard the stronger initial specificity result.

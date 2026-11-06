@@ -138,3 +138,30 @@ Manta-only versus baseline: 1. Only aggregate held-out results were inspected.
 Summaries, binary hashes and event-universe checksums are in
 `robustness-checkpoint/results.json`; full local reports are under
 `.sv-harness/reports/robustness-checkpoint/`.
+
+
+### Counterfactual budget follow-up
+
+Capped chr19 stress40: 18 matches, 9 event extras, no nulls, 66.67% precision,
+302 s. The original budget retains 19 matches and 67.86% precision. Both variants
+are preserved (01 and 01a). Changing the budget can change which of the first eight
+successful counterfactuals are included, not merely cost. Investigate candidate
+ordering and whether a purported no-SV haplotype retains a cluster of individually
+short gaps whose combined change is structural. Normalize/compose background
+variants without inadvertently preserving part of a true repeat contraction.
+
+
+### Held-out counterfactual checkpoint validation
+
+Capped chr20 stress40: 23/40 matches (baseline 24), 12 event extras (baseline 14),
+zero nulls (baseline one), precision 65.71% (baseline 61.54%), 298 s. Manta-only
+matches remain one; Manta has 11/40 matches, one event extra, no nulls, 91.67% precision.
+Only aggregates inspected. The specificity gain transfers, with a recall cost.
+
+Pooled chr19+chr20 stress subsets (80 events): baseline 44 matches, 30 event extras,
+2 null extras, recall 55.00%, precision 57.89%; capped background competitor 41
+matches, 21 event extras, no nulls, recall 51.25%, precision 66.13%. Manta has 21
+matches, 4 event extras, no nulls, recall 26.25%, precision 84.00%; one Manta-only
+event versus this prototype. This is a valuable specificity direction, not the
+74% / 87% target. Retain both budget versions and recover recall through the
+background-haplotype representation, allele ordering, and assembly-only correction.
