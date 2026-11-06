@@ -1,0 +1,326 @@
+diff --git a/crates/sv-caller/src/paths.rs b/crates/sv-caller/src/paths.rs
+--- a/crates/sv-caller/src/paths.rs
++++ b/crates/sv-caller/src/paths.rs
+@@ -747,14 +747,21 @@
+     seeds
+ }
+ 
+-/// Where a read fits on `haplotype`, sorted, each with its weight.
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Placement {
++    start: i64,
++    span: i64,
++    weight: f64,
++}
++
++/// Where a read fits on `haplotype`, sorted, each with its weight and haplotype span.
+ fn fit_places(
+     read: &[u8],
+     haplotype: &[u8],
+     seeds: &KmerMap<&[u8], Vec<u32>>,
+     max_mismatch: f64,
+-) -> Vec<(i64, f64)> {
+-    if read.len() < SEED || haplotype.len() < read.len() {
++) -> Vec<Placement> {
++    if read.len() < SEED || haplotype.len() + 2 < read.len() {
+         return Vec::new();
+     }
+     let allowed = (read.len() as f64 * max_mismatch).floor() as usize;
+@@ -767,18 +774,97 @@
+     starts.sort_unstable();
+     starts.dedup();
+     starts.truncate(MAX_PLACES);
+-    starts
+-        .into_iter()
+-        .filter(|&s| s >= 0 && s as usize + read.len() <= haplotype.len())
+-        .filter_map(|s| {
++    let mut out = Vec::new();
++    for &s in &starts {
++        if s >= 0 && s as usize + read.len() <= haplotype.len() {
+             let on = &haplotype[s as usize..s as usize + read.len()];
+             let wrong = on.iter().zip(read).filter(|(a, b)| a != b).count();
+-            (wrong <= allowed).then(|| (s, MISMATCH.powi(wrong as i32)))
+-        })
++            if wrong <= allowed {
++                out.push(Placement {
++                    start: s,
++                    span: read.len() as i64,
++                    weight: MISMATCH.powi(wrong as i32),
++                });
++            }
++        }
++    }
++    // Retain the original placement model when a read already fits. Gap rescue
++    // is for otherwise unplaced reads; this also avoids enumerating terminal-gap
++    // copies of a successful ungapped alignment.
++    if !out.is_empty() {
++        return out;
++    }
++    // Indel placements use exactly the same three seed-derived start universe in
++    // reference and allele scoring. The variable span is retained for pair distances.
++    let cap = allowed.min(8);
++    if read.len() >= 80 && cap > 0 {
++        let mut candidates = Vec::new();
++        for &s in &starts {
++            for d in -(cap as i64)..=cap as i64 {
++                let at = s + d;
++                if at >= 0 {
++                    candidates.push(at as usize);
++                }
++            }
++        }
++        candidates.sort_unstable();
++        candidates.dedup();
++        candidates.truncate(MAX_PLACES);
++        for at in candidates {
++            let nmax = (read.len() + cap).min(haplotype.len() - at);
++            if nmax + cap < read.len() {
++                continue;
++            }
++            // One banded DP gives every permitted reference span at this start.
++            for (n, edits) in bounded_prefix_distances(read, &haplotype[at..at + nmax], cap) {
++                if edits > 0 && edits <= cap {
++                    out.push(Placement {
++                        start: at as i64,
++                        span: n as i64,
++                        weight: MISMATCH.powi(edits as i32),
++                    });
++                }
++            }
++        }
++    }
++    out.sort_unstable_by_key(|p| (p.start, p.span));
++    out.dedup_by_key(|p| (p.start, p.span));
++    out
++}
++
++fn bounded_prefix_distances(a: &[u8], b: &[u8], cap: usize) -> Vec<(usize, usize)> {
++    let inf = cap + 1;
++    let mut prev = vec![inf; b.len() + 1];
++    let mut curr = prev.clone();
++    for j in 0..=cap.min(b.len()) {
++        prev[j] = j;
++    }
++    for (i, &x) in a.iter().enumerate() {
++        curr.fill(inf);
++        let row = i + 1;
++        if row <= cap {
++            curr[0] = row;
++        }
++        let lo = row.saturating_sub(cap).max(1);
++        let hi = (row + cap).min(b.len());
++        let mut best = curr[0];
++        for j in lo..=hi {
++            curr[j] = (prev[j] + 1)
++                .min(curr[j - 1] + 1)
++                .min(prev[j - 1] + usize::from(x != b[j - 1]));
++            best = best.min(curr[j]);
++        }
++        if best > cap {
++            return Vec::new();
++        }
++        std::mem::swap(&mut prev, &mut curr);
++    }
++    (a.len().saturating_sub(cap)..=b.len().min(a.len() + cap))
++        .map(|n| (n, prev[n].min(inf)))
+         .collect()
+ }
+ 
+-type ReadPlaces<'a> = KmerMap<&'a [u8], Vec<(i64, f64)>>;
++type ReadPlaces<'a> = KmerMap<&'a [u8], Vec<Placement>>;
+ 
+ /// Reads placed on a locus's reference window, and the fragment probabilities that follow.
+ pub struct WindowFit<'a> {
+@@ -865,10 +951,10 @@
+     }
+ 
+     fn fragment_probability(&self, reads: &[&[u8]], places: &ReadPlaces<'_>, n: f64) -> f64 {
+-        let sum = |r: &[u8]| places[r].iter().map(|p| p.1).sum::<f64>();
++        let sum = |r: &[u8]| places[r].iter().map(|p| p.weight).sum::<f64>();
+         let total = match reads {
+             [a] => sum(a),
+-            [a, b] => self.pair(&places[a], &places[b], a.len() as i64, b.len() as i64),
++            [a, b] => self.pair(&places[a], &places[b]),
+             // More sequences than a pair: a read recruited on both strands, or a mixed-up
+             // fragment. Its distances mean nothing.
+             many => many.iter().map(|r| sum(r)).fold(0.0, f64::max) * SPAN_OUTLIER,
+@@ -904,84 +990,41 @@
+     pub fn allele_probabilities(
+         &self,
+         window: &[u8],
+-        on_window: &WindowFit<'a>,
++        _on_window: &WindowFit<'a>,
+         (start, end): (usize, usize),
+         alt: &[u8],
+     ) -> Vec<f64> {
+-        let reach = on_window.places.keys().map(|r| r.len()).max().unwrap_or(0);
+-        let lo = start.saturating_sub(reach);
+-        let hi = (end + reach).min(window.len());
+-        let mut segment = Vec::with_capacity(hi - lo + alt.len());
+-        segment.extend_from_slice(&window[lo..start]);
+-        segment.extend_from_slice(alt);
+-        segment.extend_from_slice(&window[end..hi]);
+-        let seeds = seed_index(&segment);
+-        let shift = alt.len() as i64 - (end - start) as i64;
+-        let new_end = (start + alt.len()) as i64;
+-        let start = start as i64;
+-        let end = end as i64;
+-
+-        let mut places: ReadPlaces<'a> = KmerMap::default();
+-        // Where a read's places lie: bit 0 beside the change on the left, bit 1 on the right,
+-        // bit 2 anywhere else. A fragment keeps its probability if it has bits 0 or 1 alone.
+-        let mut sides: KmerMap<&[u8], u8> = KmerMap::default();
+-        for (&read, old) in &on_window.places {
+-            let len = read.len() as i64;
+-            let crossing: Vec<(i64, f64)> = fit_places(read, &segment, &seeds, self.max_mismatch)
+-                .into_iter()
+-                .map(|(p, w)| (p + lo as i64, w))
+-                .filter(|&(p, _)| p + len > start && p < new_end)
+-                .collect();
+-            let mut side = if crossing.is_empty() { 0u8 } else { 4 };
+-            let mut moved = Vec::with_capacity(old.len() + crossing.len());
+-            for &(p, w) in old.iter().take_while(|&&(p, _)| p + len <= start) {
+-                moved.push((p, w));
+-                side |= 1;
+-            }
+-            moved.extend_from_slice(&crossing);
+-            for &(p, w) in old {
+-                if p >= end {
+-                    moved.push((p + shift, w));
+-                    side |= 2;
+-                } else if p + len > start {
+-                    // On bases this allele removes or replaces.
+-                    side |= 4;
+-                }
+-            }
+-            places.insert(read, moved);
+-            sides.insert(read, side);
+-        }
+-        let n = (window.len() as i64 + shift).max(1) as f64;
+-        let scale = on_window.len.max(1) as f64 / n;
+-        self.fragments
+-            .iter()
+-            .zip(&on_window.probabilities)
+-            .map(|(reads, &old)| {
+-                let side = reads.iter().fold(0, |s, r| s | sides[*r]);
+-                if side == 1 || side == 2 || side == 0 {
+-                    old * scale
+-                } else {
+-                    self.fragment_probability(reads, &places, n)
+-                }
+-            })
+-            .collect()
+-    }
+-
+-    fn pair(&self, a: &[(i64, f64)], b: &[(i64, f64)], la: i64, lb: i64) -> f64 {
+-        let (sum_a, sum_b): (f64, f64) = (a.iter().map(|p| p.1).sum(), b.iter().map(|p| p.1).sum());
++        // Gapped placements can change the reference span of a read. Reusing cached
++        // starts then requires proving that local and full-window seed enumeration saw
++        // the same repeated placements and that shifted placement ends remain ordered.
++        // Until that algebra is established, score the complete alternate haplotype
++        // with the same routine as probabilities(). This guarantees identical candidate
++        // enumeration, per-read span, and pair-distance calculations.
++        let mut hap = Vec::with_capacity(window.len() - (end - start) + alt.len());
++        hap.extend_from_slice(&window[..start]);
++        hap.extend_from_slice(alt);
++        hap.extend_from_slice(&window[end..]);
++        self.probabilities(&hap)
++    }
++
++    fn pair(&self, a: &[Placement], b: &[Placement]) -> f64 {
++        let (sum_a, sum_b): (f64, f64) = (
++            a.iter().map(|p| p.weight).sum(),
++            b.iter().map(|p| p.weight).sum(),
++        );
+         let lone = (sum_a + sum_b) * SPAN_OUTLIER * SPAN_OUTLIER.sqrt();
+         let reach = (self.library.median + 6.0 * self.library.sigma) as i64;
+         let mut total = 0.0;
+-        for &(pa, wa) in a {
+-            let first = b.partition_point(|p| p.0 < pa - reach);
+-            for &(pb, wb) in &b[first..] {
+-                if pb > pa + reach {
++        for &pa in a {
++            let first = b.partition_point(|p| p.start < pa.start - reach);
++            for &pb in &b[first..] {
++                if pb.start > pa.start + reach {
+                     break;
+                 }
+-                let span = (pa + la).max(pb + lb) - pa.min(pb);
++                let span = (pa.start + pa.span).max(pb.start + pb.span) - pa.start.min(pb.start);
+                 let z = (span as f64 - self.library.median) / self.library.sigma;
+                 let density = (-0.5 * z * z).exp() / (self.library.sigma * 2.506_628_274_631);
+-                total += wa * wb * density.max(SPAN_OUTLIER);
++                total += pa.weight * pb.weight * density.max(SPAN_OUTLIER);
+             }
+         }
+         total.max(lone)
+@@ -1295,6 +1338,69 @@
+     }
+ 
+     #[test]
++    fn banded_prefix_scores_match_unbounded_global_edit_distance() {
++        for seed in 0..30 {
++            let a = random(15, 700 + seed);
++            let mut b = a.clone();
++            b.insert(4, b'A');
++            b.remove(10);
++            b[12] = b'C';
++            b.extend_from_slice(b"GT");
++            for cap in 0..=3 {
++                let scores = bounded_prefix_distances(&a, &b, cap);
++                for n in a.len() - cap..=a.len() + cap {
++                    if n > b.len() {
++                        continue;
++                    }
++                    let mut d = vec![vec![0; n + 1]; a.len() + 1];
++                    for i in 0..=a.len() {
++                        d[i][0] = i;
++                    }
++                    for j in 0..=n {
++                        d[0][j] = j;
++                    }
++                    for i in 1..=a.len() {
++                        for j in 1..=n {
++                            d[i][j] = (d[i - 1][j] + 1)
++                                .min(d[i][j - 1] + 1)
++                                .min(d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
++                        }
++                    }
++                    let got = scores
++                        .iter()
++                        .find(|&&(span, _)| span == n)
++                        .map_or(cap + 1, |&(_, v)| v);
++                    assert_eq!(got, d[a.len()][n].min(cap + 1));
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn gapped_placements_retain_true_reference_span_for_pairs() {
++        let reference = random(600, 991);
++        for (at, remove) in [(180, 0usize), (180, 2usize)] {
++            let mut hap = reference.clone();
++            if remove > 0 {
++                hap.drain(at..at + remove);
++            } else {
++                hap.splice(at..at, [b'A', b'C']);
++            }
++            let read = hap[150..300].to_vec();
++            let seeds = seed_index(&reference);
++            let places = fit_places(&read, &reference, &seeds, 0.02);
++            let expected_span = read.len() as i64 + remove as i64 - if remove == 0 { 2 } else { 0 };
++            assert!(
++                places
++                    .iter()
++                    .any(|p| p.start == 150 && p.span == expected_span),
++                "{remove}: {places:?}"
++            );
++            assert!(places.iter().all(|p| p.weight > 0.0 && p.weight <= 1.0));
++        }
++    }
++
++    #[test]
+     fn reusing_reference_places_gives_the_same_probabilities() {
+         let reference = copies(6);
+         let flanked: Vec<(FragId, Vec<u8>)> = pairs(&copies(9), 7, 0);

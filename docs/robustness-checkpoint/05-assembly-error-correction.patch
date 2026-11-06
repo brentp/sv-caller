@@ -1,0 +1,336 @@
+diff --git a/crates/sv-caller/src/assemble.rs b/crates/sv-caller/src/assemble.rs
+--- a/crates/sv-caller/src/assemble.rs
++++ b/crates/sv-caller/src/assemble.rs
+@@ -746,11 +746,7 @@
+ }
+ 
+ impl<'a> LocusFit<'a> {
+-    pub fn new(
+-        placed: &[(FragId, &'a [u8])],
+-        window: &'a [u8],
+-        library: &Library,
+-    ) -> Self {
++    pub fn new(placed: &[(FragId, &'a [u8])], window: &'a [u8], library: &Library) -> Self {
+         let fit = HaplotypeFit::new(placed, library, HAPLOTYPE_MISMATCH);
+         let on_window = fit.on_window(window);
+         let no_event = on_window.probabilities.clone();
+@@ -886,6 +882,19 @@
+     config: &Config,
+     library: &Library,
+ ) -> (Vec<AnchoredPath>, Vec<AnchoredPath>) {
++    // Correct assembly copies only. Paired-read guidance and all allele/support
++    // scoring keep the original reads, including their errors and small variants.
++    let corrected = crate::correction::correct_assembly_reads(placed);
++    let lookup: HashMap<&[u8], &[u8]> = placed
++        .iter()
++        .zip(&corrected)
++        .map(|((_, original), copy)| (*original, copy.as_slice()))
++        .collect();
++    let copies: Vec<&[u8]> = input
++        .iter()
++        .map(|&r| lookup.get(r).copied().unwrap_or(r))
++        .collect();
++    let input = copies.as_slice();
+     let params = path_params(config, library);
+     let Some(tables) = Tables::new(input, &params) else {
+         return Default::default();
+@@ -1121,7 +1130,12 @@
+             continue;
+         };
+         let sequence_storage = region.seqs(evidence);
+-        let seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
++        let original = region.fragments(evidence);
++        let corrected = crate::correction::correct_assembly_reads(&original);
++        let mut seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
++        for (seq, copy) in seqs.iter_mut().zip(&corrected) {
++            *seq = copy;
++        }
+         let lo = (region.start - config.asm_pad).max(0);
+         let window = reference.fetch(
+             &contig_name,
+@@ -1760,7 +1774,10 @@
+         assert_eq!(winner.len(), 1);
+         assert_eq!(winner[0].alt, truth.alt);
+         assert!(!winner[0].preferring.is_empty());
+-        assert!(kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200), "{kept:?}");
++        assert!(
++            kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200),
++            "{kept:?}"
++        );
+         // With room for more sizes, the wrong one goes on too, ranked below.
+         let kept = compare_keeping(&window, reads, found, 2);
+         let lead_of = |alt: &Option<Vec<u8>>| kept.iter().find(|a| &a.alt == alt).unwrap().lead;
+diff --git a/crates/sv-caller/src/lib.rs b/crates/sv-caller/src/lib.rs
+--- a/crates/sv-caller/src/lib.rs
++++ b/crates/sv-caller/src/lib.rs
+@@ -44,3 +44,5 @@
+     }
+     call_evidence(extractor.finish(), contigs, reference, config, library)
+ }
++
++mod correction;
+diff --git a/crates/sv-caller/src/correction.rs b/crates/sv-caller/src/correction.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/sv-caller/src/correction.rs
+@@ -0,0 +1,260 @@
++//! Conservative 31-mer error correction for assembly input only.
++//!
++//! Do not use the returned reads for likelihoods, fragment support, placement, or allele
++//! scoring. Compute proposals against the complete original read set and apply them only to
++//! the assembly copy. This deliberately corrects only isolated substitution errors with
++//! independent local evidence; it does not repair indels or reads with ambiguous contexts.
++use std::collections::HashMap;
++
++use crate::evidence::FragId;
++
++const K: usize = 31;
++const MAX_READ_LEN: usize = 1_000;
++const MAX_TOTAL_BASES: usize = 2_000_000;
++const BASES: [u8; 4] = *b"ACGT";
++
++#[derive(Clone, Copy, Default)]
++struct Support {
++    ids: [FragId; 3],
++    len: u8,
++}
++
++impl Support {
++    fn add(&mut self, id: FragId) {
++        if self.ids[..usize::from(self.len)].contains(&id) || self.len == 3 {
++            return;
++        }
++        self.ids[usize::from(self.len)] = id;
++        self.len += 1;
++    }
++}
++
++#[inline]
++fn base_code(b: u8) -> Option<u64> {
++    match b.to_ascii_uppercase() {
++        b'A' => Some(0),
++        b'C' => Some(1),
++        b'G' => Some(2),
++        b'T' => Some(3),
++        _ => None,
++    }
++}
++
++#[inline]
++fn encode(seq: &[u8]) -> Option<u64> {
++    let mut word = 0u64;
++    for &b in seq {
++        word = (word << 2) | base_code(b)?;
++    }
++    Some(word)
++}
++
++/// Return assembly copies with only well-supported isolated substitutions corrected.
++/// Work and memory are bounded: overlong reads or oversized batches are returned unchanged.
++pub(crate) fn correct_assembly_reads(reads: &[(FragId, &[u8])]) -> Vec<Vec<u8>> {
++    let total: usize = reads.iter().map(|(_, r)| r.len()).sum();
++    if total > MAX_TOTAL_BASES || reads.iter().any(|(_, r)| r.len() > MAX_READ_LEN) {
++        return reads.iter().map(|(_, r)| r.to_vec()).collect();
++    }
++
++    // Each encoded word records at most three *distinct fragments*. Repeated observations
++    // within a fragment, including duplicate read records, never manufacture support.
++    let mut support: HashMap<u64, Support> = HashMap::new();
++    for &(frag, read) in reads {
++        if read.len() < K {
++            continue;
++        }
++        for start in 0..=read.len() - K {
++            if let Some(word) = encode(&read[start..start + K]) {
++                support.entry(word).or_default().add(frag);
++            }
++        }
++    }
++
++    reads
++        .iter()
++        .map(|&(_, read)| {
++            if read.len() < K {
++                return read.to_vec();
++            }
++            let mut protected = vec![false; read.len()];
++            let mut votes = vec![[0u8; 4]; read.len()];
++
++            // All decisions use original words, never words corrected earlier in this pass.
++            for start in 0..=read.len() - K {
++                let Some(word) = encode(&read[start..start + K]) else {
++                    continue;
++                };
++                let n = support.get(&word).map_or(0, |s| s.len);
++                if n >= 2 {
++                    protected[start..start + K].fill(true);
++                    continue;
++                }
++                if n != 1 {
++                    continue;
++                }
++
++                for offset in 0..K {
++                    let pos = start + offset;
++                    let Some(old) = base_code(read[pos]) else {
++                        continue;
++                    };
++                    let shift = 2 * (K - 1 - offset);
++                    let mask = 3u64 << shift;
++                    for alt in 0..BASES.len() {
++                        if alt as u64 == old {
++                            continue;
++                        }
++                        let candidate = (word & !mask) | ((alt as u64) << shift);
++                        if support.get(&candidate).is_some_and(|s| s.len >= 3) {
++                            votes[pos][alt] = votes[pos][alt].saturating_add(1);
++                        }
++                    }
++                }
++            }
++
++            let mut corrected = read.to_vec();
++            for pos in 0..read.len() {
++                if protected[pos] {
++                    continue;
++                }
++                let mut winner = None;
++                let mut ambiguous = false;
++                for (alt, &count) in votes[pos].iter().enumerate() {
++                    if count >= 3 {
++                        if winner.is_some() {
++                            ambiguous = true;
++                            break;
++                        }
++                        winner = Some(alt);
++                    }
++                }
++                if !ambiguous {
++                    if let Some(alt) = winner {
++                        corrected[pos] = BASES[alt];
++                    }
++                }
++            }
++            corrected
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn template(n: usize) -> Vec<u8> {
++        // Deterministic high-complexity sequence, without relying on external RNG crates.
++        let mut x = 0x9e37_79b9_7f4a_7c15u64;
++        (0..n)
++            .map(|_| {
++                x ^= x << 13;
++                x ^= x >> 7;
++                x ^= x << 17;
++                BASES[(x & 3) as usize]
++            })
++            .collect()
++    }
++
++    fn altered(seq: &[u8], pos: usize, base: u8) -> Vec<u8> {
++        let mut out = seq.to_vec();
++        out[pos] = base;
++        out
++    }
++
++    #[test]
++    fn corrects_an_isolated_substitution_error() {
++        let reference = template(90);
++        let p = 45;
++        let error = if reference[p] == b'A' { b'C' } else { b'A' };
++        let bad = altered(&reference, p, error);
++        let owned = vec![
++            reference.clone(),
++            reference.clone(),
++            reference.clone(),
++            bad.clone(),
++        ];
++        let input: Vec<_> = owned
++            .iter()
++            .enumerate()
++            .map(|(i, r)| (i as FragId, r.as_slice()))
++            .collect();
++        let corrected = correct_assembly_reads(&input);
++        assert_eq!(corrected[3], reference);
++        assert_eq!(owned[3], bad); // caller's original sequence is untouched
++    }
++
++    #[test]
++    fn preserves_an_alternate_haplotype_with_two_fragments() {
++        let reference = template(90);
++        let p = 45;
++        let alt_base = if reference[p] == b'A' { b'C' } else { b'A' };
++        let alternate = altered(&reference, p, alt_base);
++        let owned = vec![
++            reference.clone(),
++            reference.clone(),
++            reference.clone(),
++            alternate.clone(),
++            alternate.clone(),
++        ];
++        let input: Vec<_> = owned
++            .iter()
++            .enumerate()
++            .map(|(i, r)| (i as FragId, r.as_slice()))
++            .collect();
++        let corrected = correct_assembly_reads(&input);
++        assert_eq!(corrected[3], alternate);
++        assert_eq!(corrected[4], alternate);
++    }
++
++    #[test]
++    fn leaves_ambiguous_supported_alternatives_unchanged() {
++        let reference = template(90);
++        let p = 45;
++        let original = reference[p];
++        let first = BASES.iter().copied().find(|&b| b != original).unwrap();
++        let second = BASES
++            .iter()
++            .copied()
++            .find(|&b| b != original && b != first)
++            .unwrap();
++        let target = altered(&reference, p, original); // target base has only one-fragment words below
++        let first_hap = altered(&reference, p, first);
++        let second_hap = altered(&reference, p, second);
++        let mut owned = vec![target.clone()];
++        owned.extend([first_hap.clone(), first_hap.clone(), first_hap]);
++        owned.extend([second_hap.clone(), second_hap.clone(), second_hap]);
++        let input: Vec<_> = owned
++            .iter()
++            .enumerate()
++            .map(|(i, r)| (i as FragId, r.as_slice()))
++            .collect();
++        let corrected = correct_assembly_reads(&input);
++        assert_eq!(corrected[0], target);
++    }
++
++    #[test]
++    fn duplicate_records_from_one_fragment_do_not_create_support() {
++        let reference = template(90);
++        let p = 45;
++        let error = if reference[p] == b'A' { b'C' } else { b'A' };
++        let bad = altered(&reference, p, error);
++        // The corrected words have support from only two distinct IDs; repeat records for
++        // the first fragment must not satisfy the three-fragment candidate threshold.
++        let owned = vec![
++            reference.clone(),
++            reference.clone(),
++            reference.clone(),
++            bad.clone(),
++        ];
++        let ids = [7, 7, 8, 9];
++        let input: Vec<_> = owned
++            .iter()
++            .zip(ids)
++            .map(|(r, id)| (id, r.as_slice()))
++            .collect();
++        let corrected = correct_assembly_reads(&input);
++        assert_eq!(corrected[3], bad);
++    }
++}

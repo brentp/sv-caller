@@ -1164,3 +1164,21 @@ background variants, consistent gapped read placements, and avoiding combinatori
 small-variant paths. See `docs/generalization-study.md` for methods, retained reports,
 limits and full results; `docs/manta-misses-generalization.md` records original
 Manta-only development failures (five candidate-stage deletions, one recruitment miss).
+
+
+### Checkpoint: preserve indel-aware experimental paths (2026-11-06)
+
+Five independently applicable prototypes, tests, metrics and follow-up hypotheses
+are retained under `docs/robustness-checkpoint/`, with detail in
+`docs/robustness-iterations.md`. These are research paths, including useful tradeoffs:
+the initial background-preserving no-SV model improves chr19 precision from 54.05%
+to 67.86% while losing one of twenty matches and eliminating the null false call.
+Gapped placement alone retains all matches, modestly helps chr19 specificity and
+is neutral on chr20. Their combination with anchored gap rescue loses two matches,
+so investigate the interaction rather than treating the components as worthless.
+Short-kmer assembly-only error correction is unit-tested but not panel-evaluated.
+
+This checkpoint leaves the default caller unchanged. The 74% recall / 87% precision
+target remains open. The background-indel simulator is retained as the validation
+foundation. Matched chr20 Manta stress40 comparison: 11/40 matches, one event extra,
+zero nulls, 91.67% precision; one Manta-only match versus the baseline caller.

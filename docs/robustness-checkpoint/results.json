@@ -1,0 +1,299 @@
+{
+  "base_commit": "f504069",
+  "goal": {
+    "recall": 0.74,
+    "precision": 0.87
+  },
+  "production_changes_promoted": false,
+  "trials": {
+    "baseline19": {
+      "events": 40,
+      "matched": 20,
+      "recall": 0.5,
+      "event_extras": 16,
+      "null_extras": 1,
+      "precision": 0.5405405405405406,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 251.973139244,
+      "executable_sha256": "46db36427c97309ad75bcf47778cce388cb708797de4da4ca81c3b5f5f043fa9",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "baseline20": {
+      "events": 40,
+      "matched": 24,
+      "recall": 0.6,
+      "event_extras": 14,
+      "null_extras": 1,
+      "precision": 0.6153846153846154,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 11,
+        "recall": 0.275,
+        "event_extras": 1,
+        "null_extras": 0,
+        "precision": 0.9166666666666666
+      },
+      "manta_only": 1,
+      "wall_seconds": 144.766901973,
+      "executable_sha256": "df3b977c305d988f5f9eb2ac82dfcf242fb5ef133e9bd54b60e8ab6b7e723354",
+      "event_set_sha256": "0d7d9af14fe1fd3ab7cfff30429b3b22cb03d360bd71234788508a79d74f61a9",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "background_initial19": {
+      "events": 40,
+      "matched": 19,
+      "recall": 0.475,
+      "event_extras": 9,
+      "null_extras": 0,
+      "precision": 0.6785714285714286,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 196.732533104,
+      "executable_sha256": "663db55cd15e513d13a311d49a937875911e49fb601c878df4821023dd27a68d",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "background_capped19": {
+      "state": "pending"
+    },
+    "background_capped20": {
+      "state": "pending"
+    },
+    "gapped19": {
+      "events": 40,
+      "matched": 20,
+      "recall": 0.5,
+      "event_extras": 14,
+      "null_extras": 1,
+      "precision": 0.5714285714285714,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 351.442183487,
+      "executable_sha256": "389a2003f7e545dd48ef9d5655b4f3d80c521b87bb36a66a2536f851c3f959c5",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "gapped20": {
+      "events": 40,
+      "matched": 24,
+      "recall": 0.6,
+      "event_extras": 14,
+      "null_extras": 1,
+      "precision": 0.6153846153846154,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 11,
+        "recall": 0.275,
+        "event_extras": 1,
+        "null_extras": 0,
+        "precision": 0.9166666666666666
+      },
+      "manta_only": 1,
+      "wall_seconds": 472.328838465,
+      "executable_sha256": "389a2003f7e545dd48ef9d5655b4f3d80c521b87bb36a66a2536f851c3f959c5",
+      "event_set_sha256": "0d7d9af14fe1fd3ab7cfff30429b3b22cb03d360bd71234788508a79d74f61a9",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "anchored19": {
+      "events": 20,
+      "matched": 8,
+      "recall": 0.4,
+      "event_extras": 1,
+      "null_extras": 1,
+      "precision": 0.8,
+      "state": "measured",
+      "manta": {
+        "events": 20,
+        "matched": 6,
+        "recall": 0.3,
+        "event_extras": 1,
+        "null_extras": 0,
+        "precision": 0.8571428571428571
+      },
+      "manta_only": 0,
+      "wall_seconds": 201.389022429,
+      "executable_sha256": "e81bec98581091bbb9fcd67bc93d27c26bb9526676f924c03bb31100a2e4db13",
+      "event_set_sha256": "c331599a9f594b72037ead64859acb29f7a161f99c7688ef68349494407ab814",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "clip19": {
+      "events": 40,
+      "matched": 20,
+      "recall": 0.5,
+      "event_extras": 16,
+      "null_extras": 1,
+      "precision": 0.5405405405405406,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 345.883400764,
+      "executable_sha256": "47e9c1998d37e5682b7ba93230905e444d94ae9e9c2b989c8d06dcfac00a3a4c",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "combined19": {
+      "events": 40,
+      "matched": 18,
+      "recall": 0.45,
+      "event_extras": 9,
+      "null_extras": 0,
+      "precision": 0.6666666666666666,
+      "state": "measured",
+      "manta": {
+        "events": 40,
+        "matched": 10,
+        "recall": 0.25,
+        "event_extras": 3,
+        "null_extras": 0,
+        "precision": 0.7692307692307693
+      },
+      "manta_only": 0,
+      "wall_seconds": 291.591155821,
+      "executable_sha256": "677734fcbb1e913d6857f7ab237c55634c3adeb676d7ec5bff4fd4c3a9879491",
+      "event_set_sha256": "dc25c266f9a35192cb24434ea5d16e6c11ef8fe546c177212b464e22e0b8c92e",
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.005,
+        "background_snp_rate": 0.001,
+        "background_indel_rate": 0.0002,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      }
+    },
+    "assembly_correction": {
+      "state": "unit-tested; panel evaluation pending"
+    }
+  }
+}

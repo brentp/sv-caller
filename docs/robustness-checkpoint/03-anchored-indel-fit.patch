@@ -1,0 +1,250 @@
+diff --git a/crates/sv-caller/src/fit.rs b/crates/sv-caller/src/fit.rs
+--- a/crates/sv-caller/src/fit.rs
++++ b/crates/sv-caller/src/fit.rs
+@@ -1,9 +1,9 @@
+ //! Testing a candidate by asking whether whole reads fit the allele it proposes.
+ //!
+-//! A clipped read's aligned part fixes its diagonal, so no alignment is needed: on the
+-//! correct allele the whole read, clip included, matches with only sequencing errors.
+-//! On a nearby wrong placement it does not. This covers alleles with known sequence,
+-//! with no gaps inside a read, and needs no alignment-file access.
++//! A clipped read's aligned part anchors its left or right edge. Whole-read
++//! ungapped fits are retained; otherwise a bounded single short indel can explain
++//! background variation while preserving the substitution and junction-overhang
++//! checks. This needs no additional alignment-file access.
+ 
+ use std::collections::BTreeSet;
+ 
+@@ -17,7 +17,7 @@
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct Fit {
+     pub fragments: BTreeSet<FragId>,
+-    /// Mismatches summed over fitting reads, to separate placements that fit equally.
++    /// Mismatches plus short-gap penalties, to rank placements with equal support.
+     pub mismatches: u32,
+ }
+ 
+@@ -75,14 +75,106 @@
+                 window.iter().zip(&r.seq).filter(|(x, y)| x != y).count() as u32
+             })
+             .min();
+-        if let Some(m) = best
+-            && m <= allowed
+-        {
++        let chosen = best.filter(|&m| m <= allowed).or_else(|| {
++            best_gapped_fit(
++                &r.seq,
++                &alt,
++                [(left_anchor, false), (right_anchor, true)]
++                    .into_iter()
++                    .filter_map(|(a, right)| a.map(|v| (v, right))),
++                [junction_left, junction_right],
++                overhang,
++                allowed,
++            )
++        });
++        if let Some(penalty) = chosen {
+             fit.fragments.insert(r.frag);
+-            fit.mismatches += m;
++            fit.mismatches += penalty;
+         }
+     }
+     Ok(Some(fit))
++}
++
++/// Find a read placement with one short background indel. The unclipped alignment
++/// anchors its left or right edge; only bases beside the indel are allowed to move.
++/// Substitutions retain the existing budget, while one gap counts as one background
++/// difference. Gap bases never supply overhang across the target SV junction.
++fn best_gapped_fit(
++    read: &[u8],
++    allele: &[u8],
++    anchors: impl Iterator<Item = (i64, bool)>,
++    junctions: [i64; 2],
++    overhang: i64,
++    allowed: u32,
++) -> Option<u32> {
++    const MAX_SMALL_INDEL: usize = 8;
++    let mut best = None;
++    for (anchor, right) in anchors {
++        for gap in 1..=MAX_SMALL_INDEL.min(read.len().saturating_sub(1)) {
++            for read_extra in [true, false] {
++                let n = if read_extra {
++                    read.len() - gap
++                } else {
++                    read.len() + gap
++                };
++                let begin = if right {
++                    anchor + read.len() as i64 - n as i64
++                } else {
++                    anchor
++                };
++                if begin < 0 || begin as usize + n > allele.len() {
++                    continue;
++                }
++                let on = &allele[begin as usize..begin as usize + n];
++                let shared = if read_extra { n } else { read.len() };
++                let mut prefix = vec![0u32; shared + 1];
++                let mut suffix = vec![0u32; shared + 1];
++                for i in 0..shared {
++                    prefix[i + 1] = prefix[i] + u32::from(read[i] != on[i]);
++                }
++                for i in (0..shared).rev() {
++                    suffix[i] = suffix[i + 1]
++                        + if read_extra {
++                            u32::from(read[i + gap] != on[i])
++                        } else {
++                            u32::from(read[i] != on[i + gap])
++                        };
++                }
++                for q in 1..shared {
++                    let wrong = prefix[q] + suffix[q];
++                    if wrong > allowed {
++                        continue;
++                    }
++                    let crosses = junctions.iter().any(|&j| {
++                        let x = j - begin;
++                        let g0 = q as i64;
++                        let g1 = g0 + gap as i64;
++                        if !read_extra && x > g0 && x < g1 {
++                            return false;
++                        }
++                        let left = x - if !read_extra && x >= g1 {
++                            gap as i64
++                        } else {
++                            0
++                        };
++                        let right = n as i64
++                            - x
++                            - if !read_extra && x <= g0 {
++                                gap as i64
++                            } else {
++                                0
++                            };
++                        left >= overhang && right >= overhang
++                    });
++                    if crosses {
++                        let penalty = wrong + gap as u32 + 1;
++                        best = Some(best.map_or(penalty, |v: u32| v.min(penalty)));
++                    }
++                }
++            }
++        }
++    }
++    best
+ }
+ 
+ #[cfg(test)]
+@@ -147,6 +239,112 @@
+     }
+ 
+     #[test]
++    fn anchored_fit_allows_a_short_background_indel_and_substitution() {
++        let seq = random(4000, 31);
++        let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
++        let mut alt = seq[..1000].to_vec();
++        alt.extend_from_slice(&seq[1500..]);
++        let mut read = alt[950..1050].to_vec();
++        read.splice(30..30, [b'A', b'C', b'G']);
++        read[10] = if read[10] == b'A' { b'C' } else { b'A' };
++        let reads = [RetainedRead {
++            tid: 0,
++            start: 950,
++            end: 1000,
++            lead_clip: 0,
++            trail_clip: 50,
++            seq: read.clone(),
++            frag: 7,
++        }];
++        let fit = read_fit(
++            &deletion(1000, 1500),
++            "c",
++            &reads,
++            &r,
++            &Config::default(),
++            &library(),
++        )
++        .unwrap()
++        .unwrap();
++        assert!(fit.fragments.contains(&7));
++        assert!(
++            fit.mismatches >= 4,
++            "gap penalty should affect ranking: {fit:?}"
++        );
++        let wrong = read_fit(
++            &deletion(1020, 1520),
++            "c",
++            &reads,
++            &r,
++            &Config::default(),
++            &library(),
++        )
++        .unwrap()
++        .unwrap();
++        assert!(wrong.fragments.is_empty());
++    }
++
++    #[test]
++    fn gapped_read_cannot_supply_sv_junction_overhang() {
++        let seq = random(4000, 32);
++        let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
++        let mut alt = seq[..1000].to_vec();
++        alt.extend_from_slice(&seq[1500..]);
++        let mut read = alt[995..1035].to_vec();
++        read.splice(20..20, [b'A', b'C']);
++        let reads = [RetainedRead {
++            tid: 0,
++            start: 995,
++            end: 1000,
++            lead_clip: 0,
++            trail_clip: 37,
++            seq: read,
++            frag: 8,
++        }];
++        let fit = read_fit(
++            &deletion(1000, 1500),
++            "c",
++            &reads,
++            &r,
++            &Config::default(),
++            &library(),
++        )
++        .unwrap()
++        .unwrap();
++        assert!(fit.fragments.is_empty());
++    }
++
++    #[test]
++    fn right_anchored_gap_rescue_preserves_the_read_end() {
++        let seq = random(4000, 33);
++        let reference = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
++        let mut read = seq[960..1000].to_vec();
++        read.extend_from_slice(&seq[1500..1560]);
++        read.drain(20..23);
++        let reads = [RetainedRead {
++            tid: 0,
++            start: 1500,
++            end: 1560,
++            lead_clip: 37,
++            trail_clip: 0,
++            seq: read,
++            frag: 9,
++        }];
++        let fit = read_fit(
++            &deletion(1000, 1500),
++            "c",
++            &reads,
++            &reference,
++            &Config::default(),
++            &library(),
++        )
++        .unwrap()
++        .unwrap();
++        assert!(fit.fragments.contains(&9));
++        assert!(fit.mismatches >= 4);
++    }
++
++    #[test]
+     fn a_read_on_the_right_flank_uses_its_end_as_the_anchor() {
+         let seq = random(4_000, 2);
+         let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));

@@ -1,0 +1,278 @@
+diff --git a/crates/sv-caller/src/clips.rs b/crates/sv-caller/src/clips.rs
+--- a/crates/sv-caller/src/clips.rs
++++ b/crates/sv-caller/src/clips.rs
+@@ -118,9 +118,37 @@
+     pub end: i64,
+ }
+ 
+-/// Look for the clip's consensus in the local reference. Hits within the smallest
+-/// SV size mean the read does not show a large event, so they return nothing even
+-/// if a further hit exists: in a repeat, the nearest explanation wins.
++/// Whether local realignment explains a clip without supporting a long junction.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ClipClassification {
++    /// No acceptable local-reference placement was found.
++    Unplaced,
++    /// The best local placement is too close to support a large SV.
++    ReferenceCompatible,
++    /// The best placement supports a junction at least `min_sv_len` away.
++    Junction(Placement),
++}
++
++/// Look for the clip's consensus in the local reference. The detailed result keeps
++/// a short reference-compatible hit distinct from a clip with no reference hit.
++pub fn classify_realign(
++    cluster: &ClipCluster<'_>,
++    consensus: &[u8],
++    contig: &str,
++    reference: &dyn RefSource,
++    config: &Config,
++) -> Result<ClipClassification> {
++    classify(
++        cluster.pos,
++        cluster.side,
++        consensus,
++        contig,
++        reference,
++        config,
++    )
++}
++
++/// Compatibility wrapper for callers that only need long junction placements.
+ pub fn realign(
+     cluster: &ClipCluster<'_>,
+     consensus: &[u8],
+@@ -128,17 +156,13 @@
+     reference: &dyn RefSource,
+     config: &Config,
+ ) -> Result<Option<Placement>> {
+-    place(
+-        cluster.pos,
+-        cluster.side,
+-        consensus,
+-        contig,
+-        reference,
+-        config,
+-    )
+-}
+-
+-/// Look for bases hanging off a breakpoint at `pos` in the local reference.
++    match classify_realign(cluster, consensus, contig, reference, config)? {
++        ClipClassification::Junction(p) => Ok(Some(p)),
++        ClipClassification::Unplaced | ClipClassification::ReferenceCompatible => Ok(None),
++    }
++}
++
++/// Compatibility wrapper for callers that only need long junction placements.
+ pub fn place(
+     pos: i64,
+     side: Side,
+@@ -147,9 +171,24 @@
+     reference: &dyn RefSource,
+     config: &Config,
+ ) -> Result<Option<Placement>> {
++    match classify(pos, side, consensus, contig, reference, config)? {
++        ClipClassification::Junction(p) => Ok(Some(p)),
++        ClipClassification::Unplaced | ClipClassification::ReferenceCompatible => Ok(None),
++    }
++}
++
++/// Classify a clip consensus against its local reference window.
++pub fn classify(
++    pos: i64,
++    side: Side,
++    consensus: &[u8],
++    contig: &str,
++    reference: &dyn RefSource,
++    config: &Config,
++) -> Result<ClipClassification> {
+     let seed_len = config.realign_seed as usize;
+     if consensus.len() < seed_len {
+-        return Ok(None);
++        return Ok(ClipClassification::Unplaced);
+     }
+     let window = config.realign_window as i64;
+     let from = (pos - window).max(0);
+@@ -182,7 +221,6 @@
+             if mismatches > allowed {
+                 continue;
+             }
+-            // The far edge of the adjacency on the reference.
+             let far = match side {
+                 Side::Left => from + i as i64,
+                 Side::Right => from + (i + consensus.len()) as i64,
+@@ -195,12 +233,12 @@
+         }
+     }
+     let Some(far) = best else {
+-        return Ok(None);
++        return Ok(ClipClassification::Unplaced);
+     };
+     if best_rank.1 < i64::from(config.min_sv_len) {
+-        return Ok(None);
+-    }
+-    Ok(Some(match side {
++        return Ok(ClipClassification::ReferenceCompatible);
++    }
++    Ok(ClipClassification::Junction(match side {
+         Side::Left => Placement {
+             start: pos,
+             end: far,
+@@ -349,6 +387,10 @@
+         let clips = [clip(2000, Side::Left, &foreign, 0)];
+         let c = cluster_clips(&clips, 10);
+         assert_eq!(
++            classify_realign(&c[0], &c[0].consensus(), "c", &r, &config()).unwrap(),
++            ClipClassification::Unplaced
++        );
++        assert_eq!(
+             realign(&c[0], &c[0].consensus(), "c", &r, &config()).unwrap(),
+             None
+         );
+@@ -367,10 +409,15 @@
+         // away. The near hit means no large event is shown.
+         let mut seq = random(5_000, 4);
+         let unit = seq[2000..2030].to_vec();
+-        seq[3500..3530].copy_from_slice(&unit);
++        seq[2700..2730].copy_from_slice(&unit);
+         let r = reference(&seq);
+         let clips = [clip(2000, Side::Left, &unit, 0)];
+         let c = cluster_clips(&clips, 10);
++        assert_eq!(
++            classify_realign(&c[0], &c[0].consensus(), "c", &r, &config()).unwrap(),
++            ClipClassification::ReferenceCompatible,
++            "the nearest best hit is reference-compatible even when another hit is distant"
++        );
+         assert_eq!(
+             realign(&c[0], &c[0].consensus(), "c", &r, &config()).unwrap(),
+             None
+diff --git a/crates/sv-caller/src/calling.rs b/crates/sv-caller/src/calling.rs
+--- a/crates/sv-caller/src/calling.rs
++++ b/crates/sv-caller/src/calling.rs
+@@ -8,7 +8,9 @@
+ use crate::allele::{AlleleBalance, ReadScorer, allele_balance, alt_support};
+ use crate::assemble::assembled_alleles;
+ use crate::bam::Contigs;
+-use crate::clips::{ClipCluster, assemble_insertion, cluster_clips, realign};
++use crate::clips::{
++    ClipClassification, ClipCluster, assemble_insertion, classify_realign, cluster_clips,
++};
+ use crate::config::{Config, Library};
+ use crate::error::Result;
+ use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
+@@ -223,18 +225,26 @@
+         let Some(contig) = name_of(cluster.tid) else {
+             continue;
+         };
+-        if let Some(p) = realign(cluster, &consensus[i], contig, reference, config)? {
+-            placed[i] = true;
+-            for clip in &cluster.clips {
+-                junctions.push(Junction {
+-                    tid: cluster.tid,
+-                    start: p.start,
+-                    end: p.end,
+-                    inserted: 0,
+-                    seq: None,
+-                    source: Source::Realigned,
+-                    frag: clip.frag,
+-                });
++        match classify_realign(cluster, &consensus[i], contig, reference, config)? {
++            ClipClassification::Unplaced => {}
++            ClipClassification::ReferenceCompatible => {
++                // Explained by nearby reference, but not evidence for a long junction.
++                // Keep it out of unknown two-sided insertion pairing.
++                placed[i] = true;
++            }
++            ClipClassification::Junction(p) => {
++                placed[i] = true;
++                for clip in &cluster.clips {
++                    junctions.push(Junction {
++                        tid: cluster.tid,
++                        start: p.start,
++                        end: p.end,
++                        inserted: 0,
++                        seq: None,
++                        source: Source::Realigned,
++                        frag: clip.frag,
++                    });
++                }
+             }
+         }
+     }
+@@ -1464,6 +1474,76 @@
+             clips[1].clone(),
+         ];
+         assert!(call(&duplicates).is_empty());
++    }
++
++    #[test]
++    fn reference_compatible_clips_do_not_become_unknown_insertions() {
++        use crate::evidence::Clip;
++        let mut state = 11u64;
++        let seq: Vec<u8> = (0..5000)
++            .map(|_| {
++                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
++                b"ACGT"[(state >> 60) as usize & 3]
++            })
++            .collect();
++        let r = reference(&seq);
++        let config = Config {
++            assemble: false,
++            genotype: false,
++            ..Config::default()
++        };
++        let run = |left: Vec<u8>, right: Vec<u8>| {
++            let clips = vec![
++                Clip {
++                    tid: 0,
++                    pos: 2000,
++                    side: Side::Left,
++                    seq: left.clone(),
++                    frag: 1,
++                },
++                Clip {
++                    tid: 0,
++                    pos: 2000,
++                    side: Side::Left,
++                    seq: left,
++                    frag: 2,
++                },
++                Clip {
++                    tid: 0,
++                    pos: 2000,
++                    side: Side::Right,
++                    seq: right.clone(),
++                    frag: 3,
++                },
++                Clip {
++                    tid: 0,
++                    pos: 2000,
++                    side: Side::Right,
++                    seq: right,
++                    frag: 4,
++                },
++            ];
++            call_evidence(
++                Evidence {
++                    clips,
++                    ..Default::default()
++                },
++                &vec![("c".to_owned(), 5000)],
++                &r,
++                &config,
++                &lib(),
++            )
++            .unwrap()
++        };
++        let near = run(
++            seq[2000..2060].to_vec(),
++            seq[1940..2000].iter().rev().copied().collect(),
++        );
++        assert!(near.calls.is_empty());
++        let novel = run(vec![b'A'; 60], vec![b'C'; 60]);
++        assert_eq!(novel.calls.len(), 1);
++        assert_eq!(novel.calls[0].kind, Kind::Ins);
++        assert!(novel.calls[0].seq.is_none());
+     }
+ 
+     #[test]

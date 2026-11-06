@@ -1,0 +1,198 @@
+diff --git a/crates/sv-caller/src/assemble.rs b/crates/sv-caller/src/assemble.rs
+--- a/crates/sv-caller/src/assemble.rs
++++ b/crates/sv-caller/src/assemble.rs
+@@ -554,6 +554,67 @@
+         let ops = self.aligner.cigar().operations_slice();
+         differences_of(ops, contig, window, min_change, min_anchor, merge_gap)
+     }
++
++    /// Replace each SV-sized gap in a complex replacement with its reference sequence,
++    /// while preserving substitutions and short indels as a no-SV background haplotype.
++    /// Returns `None` when alignment fails or no large gap was found.
++    fn without_large_gaps(
++        &mut self,
++        contig: &[u8],
++        window: &[u8],
++        min_gap: usize,
++    ) -> Option<Vec<u8>> {
++        if contig.is_empty() || window.is_empty() {
++            return None;
++        }
++        self.aligner.align_end2end(contig, window);
++        if !matches!(self.aligner.status(), AlignStatus::Completed) {
++            return None;
++        }
++        let ops = self.aligner.cigar().operations_slice();
++        let first = 0;
++        let last = ops.len();
++        let (mut r, mut q) = (first, 0usize);
++        let mut out = Vec::with_capacity(contig.len().min(window.len()) + 32);
++        let mut found = false;
++        let mut i = first;
++        while i < last {
++            let op = ops[i];
++            if op == b'I' || op == b'D' {
++                let mut j = i + 1;
++                while j < last && ops[j] == op {
++                    j += 1;
++                }
++                let n = j - i;
++                if n >= min_gap {
++                    found = true;
++                    if op == b'I' {
++                        out.extend_from_slice(&window[r..r + n]);
++                        r += n;
++                    } else {
++                        q += n;
++                    }
++                } else if op == b'I' {
++                    r += n;
++                } else {
++                    out.extend_from_slice(&contig[q..q + n]);
++                    q += n;
++                }
++                i = j;
++                continue;
++            }
++            match op {
++                b'M' | b'X' => {
++                    out.push(contig[q]);
++                    r += 1;
++                    q += 1;
++                }
++                _ => {}
++            }
++            i += 1;
++        }
++        (found && !out.is_empty()).then_some(out)
++    }
+ }
+ 
+ /// Read differences from alignment operations: `M`/`X` consume both, `I` consumes the
+@@ -746,11 +807,7 @@
+ }
+ 
+ impl<'a> LocusFit<'a> {
+-    pub fn new(
+-        placed: &[(FragId, &'a [u8])],
+-        window: &'a [u8],
+-        library: &Library,
+-    ) -> Self {
++    pub fn new(placed: &[(FragId, &'a [u8])], window: &'a [u8], library: &Library) -> Self {
+         let fit = HaplotypeFit::new(placed, library, HAPLOTYPE_MISMATCH);
+         let on_window = fit.on_window(window);
+         let no_event = on_window.probabilities.clone();
+@@ -1033,6 +1090,46 @@
+                 lead: 0,
+                 preferring: Vec::new(),
+             });
++        }
++    }
++    // A long replacement can carry background SNPs and small indels alongside its
++    // structural change. Give the no-event model the same small differences with
++    // SV-sized gaps restored from reference, so they cannot by themselves support
++    // a wrong copy-number allele. Bound work and consider only replacement alleles.
++    let mut counterfactuals = 0usize;
++    // This optional competitor must have a smaller resource budget than primary
++    // assembly alignment. Failing to build it leaves the baseline model intact.
++    const MAX_COUNTERFACTUAL_SCORE: i32 = 1_024;
++    let max_score = config.asm_max_score.clamp(1, MAX_COUNTERFACTUAL_SCORE);
++    let mut aligner = ContigAligner::new(max_score);
++    for a in &alleles {
++        if counterfactuals >= 8 {
++            break;
++        }
++        let Some(alt) = a.alt.as_deref() else {
++            continue;
++        };
++        if alt.is_empty()
++            || a.end <= a.start
++            || alt.len().abs_diff((a.end - a.start) as usize) > max_score as usize
++        {
++            continue;
++        }
++        let start = (a.start - lo) as usize;
++        let end = (a.end - lo) as usize;
++        if end > window.len() {
++            continue;
++        }
++        if let Some(background_alt) =
++            aligner.without_large_gaps(alt, &window[start..end], config.min_sv_len as usize)
++        {
++            fit.allow_background(&[AnchoredPath {
++                start,
++                end,
++                alt: background_alt,
++                cost: 0,
++            }]);
++            counterfactuals += 1;
+         }
+     }
+     if alleles.is_empty() {
+@@ -1760,12 +1857,65 @@
+         assert_eq!(winner.len(), 1);
+         assert_eq!(winner[0].alt, truth.alt);
+         assert!(!winner[0].preferring.is_empty());
+-        assert!(kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200), "{kept:?}");
++        assert!(
++            kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200),
++            "{kept:?}"
++        );
+         // With room for more sizes, the wrong one goes on too, ranked below.
+         let kept = compare_keeping(&window, reads, found, 2);
+         let lead_of = |alt: &Option<Vec<u8>>| kept.iter().find(|a| &a.alt == alt).unwrap().lead;
+         assert_eq!(lead_of(&truth.alt), 0);
+         assert!(lead_of(&wrong.alt) < 0);
++    }
++
++    #[test]
++    fn undoing_an_sv_sized_gap_keeps_background_substitutions_and_small_indels() {
++        let reference = random(3_000, 221);
++        let mut background = reference.clone();
++        background[180] = if background[180] == b'A' { b'C' } else { b'A' };
++        background.splice(420..421, [b'G', b'T']);
++        background.drain(700..753);
++        background[1_900] = if background[1_900] == b'C' {
++            b'G'
++        } else {
++            b'C'
++        };
++
++        let mut aligner = ContigAligner::new(100_000);
++        let counterfactual = aligner
++            .without_large_gaps(&background, &reference, 50)
++            .unwrap();
++        assert_eq!(counterfactual.len(), reference.len() + 1);
++        assert_eq!(counterfactual[180], background[180]);
++        assert_eq!(&counterfactual[420..422], b"GT");
++        assert_eq!(counterfactual[1_900 + 53], background[1_900]);
++
++        // A genuine small insertion survives as background rather than being undone.
++        let only_small = &reference[..420];
++        let mut small_hap = only_small.to_vec();
++        small_hap.splice(200..200, [b'G', b'T']);
++        assert!(
++            aligner
++                .without_large_gaps(&small_hap, only_small, 50)
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn undoing_a_large_insertion_keeps_small_background_changes() {
++        let reference = random(2_000, 231);
++        let mut background = reference.clone();
++        background[100] = if background[100] == b'A' { b'C' } else { b'A' };
++        background.splice(300..302, [b'G']);
++        let mut structural = background.clone();
++        structural.splice(800..800, random(200, 232));
++        let mut aligner = ContigAligner::new(100_000);
++        assert_eq!(
++            aligner
++                .without_large_gaps(&structural, &reference, 50)
++                .unwrap(),
++            background
++        );
+     }
+ 
+     #[test]
