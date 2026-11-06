@@ -400,7 +400,7 @@ call. The earlier zero-background panel has 211 resolved matches, 17 extras,
 separate simulated read inputs, and the aligner's estimated insert model also
 changes slightly; a strict same-panel recall comparison correctly rejects their
 different profiles. The result is a stress indication, not a caller improvement
-or a genome-wide error estimate. Manta has not been measured on this new profile.
+or a genome-wide error estimate.
 
 The stress report is under `.sv-harness/reports/recovered-round2-small/chr19/`
 in `background-snp-001`. It records harness SHA256
@@ -408,3 +408,18 @@ in `background-snp-001`. It records harness SHA256
 rate, and caller settings; the frozen experimental binary also contains an
 unrelated disabled-by-default loop-rejection option. No chr20 tuning or
 background-variation generalization is implied.
+
+Manta 1.6.0, run with a 20 bp scoring minimum on the same exported alignments,
+has 160 resolved matches (157 exact and three tolerance), four non-edge extras,
+and 0/240 null calls. Thus its scored precision is 97.56%, versus 88.70% for
+the caller; the caller retains 155/160 Manta primary matches with length.
+The reports pass the harness same-panel check. The Manta batch runner verified
+the input BAM hashes and its output signatures; the export manifest SHA256 is
+`45307d18f806686719918faf0db34ecef85a419586b9e0c48d4b154b020588d5`.
+The caller and Manta report hashes are
+`69f0f594ba83de5bf73071daf2919d65ae4d375d663c829d83ab99fecb0c7c02` and
+`b4f9e861e674411fe253237f4ff89d817a0d848f40f99de9a65df7f7ba66bb52`.
+The Manta export and report are under `.sv-harness/manta-small-snp/chr19` and
+`.sv-harness/reports/recovered-round2-small/chr19/background-snp-001-manta`.
+These are chr19 development simulations only; there is no held-out or real-genome
+claim for this background model.
