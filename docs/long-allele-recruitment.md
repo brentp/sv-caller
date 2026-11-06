@@ -64,3 +64,34 @@ waves, preserve read-end/orientation/source provenance, and begin with the exist
 graph budgets to isolate the recruitment effect. This needs an in-memory evidence
 pass, not another BAM scan. Recruited sequence must not become extra independent
 support, and ambiguous internal paths must retain unknown length.
+
+## Bounded collector prototype
+
+`research/bounded_remote_recruit.rs` is a standalone experiment, not part of the
+caller. It indexes only requested 31-mer seeds, streams retained source sequences
+once, resolves their orientation against each seed, and deduplicates by fragment
+and canonical full sequence against local and remote copies. Saturated seeds and
+loci fail closed instead of using a truncated, order-dependent sample. It allows
+at most 8,192 distinct seeds, eight locus-orientations and 64 source records per
+seed, 256 source candidates and 100,000 recruited bases per locus; reads longer
+than 4,096 bases are skipped. These are conservative prototype limits, not
+calibrated calling thresholds. Its lookup cost is proportional to 31 times the
+eligible sequence bases plus bounded seed fanout; local identities and source
+input still occupy memory separately. Saturation is counted before deduplication,
+so redundant sources can make it drop useful reads.
+
+Run the seven standalone tests with:
+
+```bash
+rustc --edition=2024 --test research/bounded_remote_recruit.rs -o /tmp/sv-bounded-recruit-tests
+/tmp/sv-bounded-recruit-tests
+```
+
+This prototype has no measured recall, precision, or production runtime. It does
+not find terminal seeds, add mates, or reassemble contigs. Integration requires
+bounded reference-novel terminal seed collection, stable IDs and orientation from
+all three retained pools, assembly with the original graph budgets, saturation
+reporting, and opt-in development/held-out evaluation. The current fragment ID
+plus sequence identity cannot distinguish identical ends of the same fragment:
+conservative deduplication can therefore lose sequence coverage. It must never
+count recruited copies as independent support.
