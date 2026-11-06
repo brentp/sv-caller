@@ -16,6 +16,7 @@ pub mod evidence;
 pub mod fit;
 pub mod reference;
 pub mod repeat;
+pub mod spans;
 pub mod vcf;
 
 pub use bam::Alignment;

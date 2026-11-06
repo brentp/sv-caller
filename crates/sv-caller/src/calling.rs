@@ -15,6 +15,7 @@ use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
 use crate::fit::read_fit;
 use crate::reference::RefSource;
 use crate::repeat::best_period_identity;
+use crate::spans::{best_change, log_likelihood, repeat_extent};
 
 /// A called type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -250,7 +251,32 @@ pub fn call_evidence(
                         >= config.min_repeat_identity
                 })
     };
-    let mut candidates = merge_same_locus(candidates, &same_repeat, config, library);
+    // Fragments at a locus that span it and any repeat around it, by their outer lengths.
+    let spans_at = |tid: i32, start: i64, end: i64| -> Vec<i64> {
+        let Some(contig) = name_of(tid) else {
+            return Vec::new();
+        };
+        let pad = 2 * config.max_repeat_period as i64 + config.span_reach;
+        let lo = (start - pad).max(0);
+        let Ok(seq) = reference.fetch(contig, lo as u64, (end + pad).max(0) as u64) else {
+            return Vec::new();
+        };
+        let extent = |at: i64| repeat_extent(&seq, (at - lo) as usize, config.max_repeat_period);
+        let (a, _) = extent(start);
+        let (_, b) = extent(end);
+        let (a, b) = (start.min(lo + a as i64), end.max(lo + b as i64));
+        let anchor = config.span_anchor as i64;
+        let from = evidence
+            .spans
+            .partition_point(|s| (s.tid, s.left) < (tid, a - pad));
+        evidence.spans[from..]
+            .iter()
+            .take_while(|s| s.tid == tid && s.left < a)
+            .filter(|s| s.left + anchor <= a && s.right - anchor >= b)
+            .map(|s| s.right - s.left)
+            .collect()
+    };
+    let mut candidates = merge_same_locus(candidates, &same_repeat, &spans_at, config, library);
     for &i in &rest {
         if !used.contains(&i) {
             candidates.push(unresolved(&clusters[i]));
@@ -516,6 +542,7 @@ fn attach_or_cluster_pairs(
 fn merge_same_locus(
     mut candidates: Vec<Candidate>,
     same_repeat: &dyn Fn(i32, i64, i64) -> bool,
+    spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
     config: &Config,
     library: &Library,
 ) -> Vec<Candidate> {
@@ -568,7 +595,16 @@ fn merge_same_locus(
                     )
                 })
                 .expect("a group is not empty");
+            // Whether assembly and read alignments themselves disagree about the size.
+            let chosen = net_change(&g[best]);
+            let competing = g
+                .iter()
+                .map(net_change)
+                .any(|n| n != i64::MIN && (n - chosen).abs() > config.cluster_radius as i64);
             let mut keep = g.swap_remove(best);
+            if competing {
+                reject_contradicted_length(&mut keep, spans_at, config, library);
+            }
             for other in g {
                 keep.fragments.extend(other.fragments);
                 for (source, n) in other.sources {
@@ -578,6 +614,43 @@ fn merge_same_locus(
             keep
         })
         .collect()
+}
+
+/// An insertion whose size the spanning fragments contradict reports an unknown length.
+/// Spans are a noisy witness inside a repeat, so this is for a locus that also proposed
+/// other sizes: two independent signs that its size is unsettled.
+fn reject_contradicted_length(
+    c: &mut Candidate,
+    spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
+    config: &Config,
+    library: &Library,
+) {
+    if config.span_reject <= 0.0 || c.kind != Kind::Ins || !c.precise {
+        return;
+    }
+    // A size below the reporting minimum stays known, so that it stays filtered.
+    let n = net_change(c);
+    if n < i64::from(config.min_sv_len) {
+        return;
+    }
+    let spans = spans_at(c.tid, c.start, c.end);
+    if spans.len() < config.span_min_fragments {
+        return;
+    }
+    let ll = log_likelihood(&spans, n, library, config.span_anchor);
+    // The inserted bases come from reads, so the question is which gain, not whether one.
+    // A loss fitting better means that fragments are misplaced, not that the size is wrong.
+    let (_, top) = best_change(
+        &spans,
+        library,
+        config.span_anchor,
+        i64::from(config.min_sv_len),
+        config.span_reach,
+    );
+    if top - ll >= config.span_reject {
+        c.seq = None;
+        c.inserted = None;
+    }
 }
 
 /// The size change a candidate proposes, positive for a gain, when its sequence is known.
@@ -1052,6 +1125,7 @@ mod tests {
         let out = merge_same_locus(
             vec![mk(1000, &[1, 2]), mk(1100, &[2, 3, 4]), mk(5000, &[9, 10])],
             &|_, _, _| false,
+            &|_, _, _| Vec::new(),
             &Config::default(),
             &lib(),
         );
@@ -1059,6 +1133,91 @@ mod tests {
         assert_eq!(out[0].start, 1100, "best supported placement");
         assert_eq!(out[0].fragments.len(), 4, "fragment 2 is counted once");
         assert_eq!(out[1].start, 5000);
+    }
+
+    #[test]
+    fn insertion_size_is_dropped_only_when_spanning_fragments_contradict_it() {
+        let library = Library {
+            median: 350.0,
+            sigma: 50.0,
+            read_len: 150,
+        };
+        let config = Config {
+            span_reject: 10.8,
+            ..Config::default()
+        };
+        // Half the fragments show the reference, half a 60 bp gain.
+        let mut mixture: Vec<i64> = (0..20).map(|i| 300 + 5 * i).collect();
+        mixture.extend((0..20).map(|i| 240 + 5 * i));
+        let call = |size: usize, spans: Vec<i64>| {
+            let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);
+            c.precise = true;
+            c.seq = Some(vec![b'A'; size]);
+            c.inserted = Some(size as u32);
+            reject_contradicted_length(&mut c, &|_, _, _| spans.clone(), &config, &library);
+            c.inserted
+        };
+        assert_eq!(call(60, mixture.clone()), Some(60), "consistent size kept");
+        assert_eq!(
+            call(240, mixture.clone()),
+            None,
+            "contradicted size dropped"
+        );
+        assert_eq!(
+            call(240, mixture[..3].to_vec()),
+            Some(240),
+            "too few fragments to contradict anything"
+        );
+        assert_eq!(call(30, mixture), Some(30), "stays known below the minimum");
+        // Far longer spans fit a loss best, which says fragments are misplaced. No gain
+        // fits them better than another, so a size supported by reads is kept.
+        let long: Vec<i64> = (0..30).map(|i| 500 + 5 * i).collect();
+        assert_eq!(
+            call(120, long),
+            Some(120),
+            "a better loss is no contradiction"
+        );
+    }
+
+    #[test]
+    fn a_contradicted_size_is_dropped_only_where_sizes_compete() {
+        let library = lib();
+        let config = Config {
+            span_reject: 10.8,
+            ..Config::default()
+        };
+        let mk = |size: usize, f: u32| {
+            let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);
+            c.precise = true;
+            c.seq = Some(vec![b'A'; size]);
+            c.inserted = Some(size as u32);
+            c.alt_support = Some(10);
+            c.add(f, Source::Assembly);
+            c
+        };
+        let mut spans: Vec<i64> = (0..30).map(|i| 300 + 4 * i).collect();
+        spans.extend((0..30).map(|i| 240 + 4 * i));
+        let merged = |group: Vec<Candidate>| {
+            merge_same_locus(
+                group,
+                &|_, _, _| false,
+                &|_, _, _| spans.clone(),
+                &config,
+                &library,
+            )
+        };
+        let alone = merged(vec![mk(240, 1)]);
+        assert_eq!(
+            alone[0].inserted,
+            Some(240),
+            "no disagreement to corroborate"
+        );
+        let competing = merged(vec![mk(240, 1), mk(120, 2)]);
+        assert_eq!(competing.len(), 1);
+        assert_eq!(
+            competing[0].inserted, None,
+            "two signs the size is unsettled"
+        );
     }
 
     #[test]
@@ -1072,6 +1231,7 @@ mod tests {
         let merged = merge_same_locus(
             vec![mk(1000, 2000, 1), mk(1010, 2010, 2)],
             &|_, _, _| false,
+            &|_, _, _| Vec::new(),
             &Config::default(),
             &lib(),
         );
@@ -1079,6 +1239,7 @@ mod tests {
         let distinct = merge_same_locus(
             vec![mk(1000, 1100, 1), mk(1050, 3000, 2)],
             &|_, _, _| false,
+            &|_, _, _| Vec::new(),
             &Config::default(),
             &lib(),
         );

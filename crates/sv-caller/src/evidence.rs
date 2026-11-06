@@ -98,6 +98,15 @@ pub struct Pair {
     pub frag: FragId,
 }
 
+/// The unclipped outer extent of a properly oriented fragment near signal, whatever its
+/// length. Such a fragment measures any event lying wholly between its ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub tid: i32,
+    pub left: i64,
+    pub right: i64,
+}
+
 /// A read with SV signal, kept for realignment to candidate alleles. Sequence is in
 /// reference orientation, as in BAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +165,8 @@ pub struct Evidence {
     pub junctions: Vec<Junction>,
     pub clips: Vec<Clip>,
     pub pairs: Vec<Pair>,
+    /// Outer extents of the fragments near signal, of any length.
+    pub spans: Vec<Span>,
     /// In coordinate order, because records are scanned in coordinate order.
     pub reads: Vec<RetainedRead>,
     /// Ordinary reads near a read with signal, for assembly only.
@@ -177,6 +188,8 @@ pub struct Extractor<'a> {
     evidence: Evidence,
     /// Ordinary reads awaiting a decision, which is whether signal appears close by.
     waiting: VecDeque<ContextRead>,
+    /// Fragment extents awaiting the same decision.
+    waiting_spans: VecDeque<Span>,
     /// Where the most recent read with signal ended.
     last_signal: Option<(i32, i64)>,
 }
@@ -207,12 +220,16 @@ impl<'a> Extractor<'a> {
             ids: HashMap::new(),
             evidence: Evidence::default(),
             waiting: VecDeque::new(),
+            waiting_spans: VecDeque::new(),
             last_signal: None,
         }
     }
 
     pub fn finish(mut self) -> Evidence {
         self.evidence.alternatives.build();
+        self.evidence
+            .spans
+            .sort_unstable_by_key(|s| (s.tid, s.left, s.right));
         self.evidence
     }
 
@@ -260,6 +277,7 @@ impl<'a> Extractor<'a> {
         if self.config.assemble {
             self.keep_context(a, signal, frag);
         }
+        self.keep_span(a, signal);
         if signal {
             self.evidence.reads.push(RetainedRead {
                 tid: a.tid,
@@ -332,6 +350,70 @@ impl<'a> Extractor<'a> {
             }
             _ => self.waiting.push_back(read),
         }
+    }
+
+    /// Keep the extents of fragments that reach signal. Each is recorded once, from its
+    /// left read, using both reads' clips so that a read crossing a junction still
+    /// reports where its fragment ends. Unknown mate tags give no observation.
+    fn keep_span(&mut self, a: &Alignment, signal: bool) {
+        let reach = self.config.asm_context;
+        let longest = self.longest_span();
+        while self
+            .waiting_spans
+            .front()
+            .is_some_and(|s| s.tid != a.tid || s.left + longest + reach < a.pos)
+        {
+            self.waiting_spans.pop_front();
+        }
+        if signal {
+            let (near, far): (Vec<Span>, Vec<Span>) = self
+                .waiting_spans
+                .drain(..)
+                .partition(|s| s.right + reach >= a.pos);
+            self.evidence.spans.extend(near);
+            self.waiting_spans.extend(far);
+        }
+        let Some(span) = self.outer_span(a) else {
+            return;
+        };
+        match self.last_signal {
+            Some((tid, end)) if tid == a.tid && a.pos <= end + reach => {
+                self.evidence.spans.push(span);
+            }
+            _ => self.waiting_spans.push_back(span),
+        }
+    }
+
+    fn longest_span(&self) -> i64 {
+        (self.library.median + 6.0 * self.library.sigma) as i64 + self.config.span_reach
+    }
+
+    fn outer_span(&self, a: &Alignment) -> Option<Span> {
+        if !a.has(PAIRED)
+            || a.has(MATE_UNMAPPED | REVERSE)
+            || !a.has(MATE_REVERSE)
+            || a.tid != a.mate_tid
+            || a.pos > a.mate_pos
+            || a.mate_mapq? < self.config.min_mapq
+        {
+            return None;
+        }
+        let mate = parse_cigar(a.mate_cigar.as_deref()?)?;
+        let lead = match a.cigar.first() {
+            Some(&(b'S', l)) => i64::from(l),
+            _ => 0,
+        };
+        let trail = match mate.last() {
+            Some(&(b'S', l)) if mate.len() > 1 => i64::from(l),
+            _ => 0,
+        };
+        let left = a.pos - lead;
+        let right = a.mate_pos + ref_span(&mate) + trail;
+        (right > left && right - left <= self.longest_span()).then_some(Span {
+            tid: a.tid,
+            left,
+            right,
+        })
     }
 
     /// Keep a read that has no reliable place of its own but a mate to say where it is.

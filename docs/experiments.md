@@ -25,23 +25,23 @@ now available; its results and stricter matching rules are in small-variants.md.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 567 of 988 (57.4%) | 461 of 802 (57.5%) |
-| Matches with known length | 520 | 446 |
-| Exact matches | 503 | 431 |
-| Benchmark-like (500 bp, 30% size) | 614 (62.1%) | 498 (62.1%) |
-| Extra calls in events | 225 | 202 |
+| Matched | 574 of 988 (58.1%) | 471 of 802 (58.7%) |
+| Matches with known length | 519 | 444 |
+| Exact matches | 502 | 430 |
+| Benchmark-like (500 bp, 30% size) | 620 (62.8%) | 509 (63.5%) |
+| Extra calls in events | 218 | 192 |
 | Extra calls in nulls | 0 | 0 |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 272/291 (93.5%) | 230/247 (93.1%) |
-| Manta resolved matches retained with length | 254/260 (97.7%) | 216/224 (96.4%) |
+| Manta matches retained | 273/291 (93.8%) | 230/247 (93.1%) |
+| Manta resolved matches retained with length | 254/260 (97.7%) | 215/224 (96.0%) |
 
-This table includes the XA and MAPQ 0 recruitment and hidden split reads described at the
-end of this log. Scored precision is 71.59% on chr19 and 69.53% on chr20, against Manta's
+This table includes the XA and MAPQ 0 recruitment, hidden split reads and fragment-length
+check described at the end of this log. Scored precision is 72.47% on chr19 and 71.04% on chr20, against Manta's
 83.38% and 87.28%.
 
-Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 567 on chr19 and
-267 to 461 on chr20. Unknown-length matches fall from 167 to 47 and from 142 to 15.
-Extra event calls fall from 257 to 225 on chr19 and rise slightly from 201 to 202 on chr20; null calls fall from 1/0
+Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 574 on chr19 and
+267 to 471 on chr20. Unknown-length matches fall from 167 to 55 and from 142 to 27.
+Extra event calls fall from 257 to 218 and from 201 to 192; null calls fall from 1/0
 to 0/0. Similar recall across contigs is encouraging, but does not establish
 performance on other samples or real reads.
 
@@ -508,3 +508,46 @@ remaining new extra calls are mostly the right locus with the wrong size.
 This is a recall gain paid for in precision, and chr20's trade is worse than chr19's. Simulated
 cases hold one event each, so real regions will have more competing proposals and the only-proposal
 rule will fire less often, which should cost recall rather than precision.
+
+### Fragment lengths for repeat allele size
+
+Fragments spanning a locus measure net size independently of reads crossing a junction.
+Outer spans are kept near signal, and only fragments bracketing the locus and its repeat,
+found from reference sequence, count. A mixture likelihood includes a term for fragments
+being invisible unless both reads keep a flank anchor; without it, every insertion looks
+like the reference.
+
+- **Choosing alleles by likelihood: rejected.** On chr19 it gained 0 and lost 1. Among 21
+  contested loci the longest-allele rule was right 16 times and likelihood 17. On 53 more,
+  the true allele was not among the candidates, so no selection rule can help. Most wrong
+  sizes need better alleles, not better choosing.
+- **Kept: withhold a contradicted size.** An insertion reports an unknown length when at
+  least 6 fragments bracket it, the best-fitting gain outscores its size by at least 10.8,
+  and the locus also proposed a size differing by more than `cluster_radius`.
+
+Against the hidden split read commit, on chr19 and chr20:
+
+| Measure | chr19 | chr20 |
+|---|---|---|
+| Matched | 567 to 574 | 461 to 471 |
+| Length known | 520 to 519 | 446 to 444 |
+| Extra | 225 to 218 | 202 to 192 |
+| Null | 0 to 0 | 0 to 0 |
+| Scored precision | 71.59% to 72.47% | 69.53% to 71.04% |
+| Gained / lost | 7 / 0 | 10 / 0 |
+
+**Read these gains carefully.** A length-unknown call scores as a match, so matched rises
+because a wrong size is withheld, not because any size was found. Dropping every insertion
+size would raise this metric too, which is why length known has to be read beside it. The
+value is honesty about the size, and fewer wrong-size calls.
+
+Limits:
+
+- The threshold is not calibrated. It is lambda times -ln(0.001), with lambda 1.56 estimated
+  on chr19 without truth; chr20's lambda is 2.64, so p = 0.001 is nominal. A lower threshold
+  of 8 scored higher on chr19 and was not chosen, and the threshold was not changed after
+  chr20 was seen.
+- The competing-size condition came from inspecting 13 chr19 calls.
+- chr20 aggregates were seen once for an earlier threshold of 8 before the final run.
+- Pairs never supply a size: the best-fitting gain sat near 100-180 whatever the truth.
+  Insertions over about 300 bp have almost no spanning signal.

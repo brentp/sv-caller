@@ -65,6 +65,20 @@ pub struct Config {
     /// Alleles at one locus with at least this share of the best read support are treated
     /// as equally supported, and the one keeping the most sequence is chosen.
     pub allele_support_fraction: f64,
+    /// Fewest fragments spanning a locus, and its repeat, for their lengths to judge a size.
+    pub span_min_fragments: usize,
+    /// Bases each read must keep in a flank to be placed, for fragment-length evidence.
+    pub span_anchor: f64,
+    /// A chosen insertion this many log-likelihood units below the likeliest gain reports
+    /// an unknown length rather than a size the fragments contradict. 0 is off. Twice the
+    /// gap is a likelihood ratio on two free parameters (size and allele fraction), so a
+    /// gap `T` has nominal `p = exp(-T / lambda)`, where `lambda` is the inflation of the
+    /// median gap over tested calls relative to chi-squared. This is nominal `p = 0.001` at
+    /// the development estimate of 1.56. It is not calibrated: `lambda` was 2.64 on another
+    /// contig, and fragments inside repeats break the model's assumptions.
+    pub span_reject: f64,
+    /// Longest net change considered when judging a size by fragment lengths.
+    pub span_reach: i64,
     /// Assemble reads that disagree with the reference, to find alleles directly.
     pub assemble: bool,
     /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
@@ -138,6 +152,10 @@ impl Default for Config {
             max_repeat_span: 20_000,
             min_repeat_identity: 0.5,
             allele_support_fraction: 0.8,
+            span_min_fragments: 6,
+            span_anchor: 30.0,
+            span_reject: 10.8,
+            span_reach: 1000,
             assemble: true,
             asm_recruit_alternatives: true,
             asm_hidden_split_frags: 2,
