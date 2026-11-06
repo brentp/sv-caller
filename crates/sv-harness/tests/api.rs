@@ -138,6 +138,7 @@ fn a_correct_call_matches_even_with_lost_alignments() {
             alt: None,
             inserted_len: None,
             support: Some(9),
+            repeat_span_log_likelihood: None,
             filters: vec![],
         }),
     };
@@ -213,6 +214,7 @@ fn comparison_baseline(dir: &std::path::Path) -> sv_harness::PanelReport {
                 alt: Some(vec![b'A'; 80]),
                 inserted_len: Some(80),
                 support: Some(9),
+                repeat_span_log_likelihood: None,
                 filters: vec![],
             }),
         },
@@ -392,4 +394,72 @@ fn small_variant_cli_rejects_a_zero_minimum_before_loading_inputs() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid value"));
+}
+
+#[test]
+fn caller_parameters_persist_in_reports_and_saved_cases_without_changing_match_rules() {
+    struct ConfiguredCaller;
+    impl Caller for ConfiguredCaller {
+        fn name(&self) -> &str {
+            "settings-fixture"
+        }
+        fn parameters(&self) -> std::collections::BTreeMap<String, String> {
+            std::collections::BTreeMap::from([("repeat_threshold".to_owned(), "-1.25".to_owned())])
+        }
+        fn call(&self, _input: &CallerInput<'_>) -> std::result::Result<CallerOutput, CallerError> {
+            Ok(CallerOutput::default())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = scope(dir.path());
+    let h = Harness::new(&s, &UnmappingAligner, profile(), 7).unwrap();
+    let case = Case::inline(Allele::deletion("c", 20000, 500));
+    let artifacts = dir.path().join("artifacts");
+    let report = h
+        .run_panel(
+            &[case],
+            &ConfiguredCaller,
+            &RunOptions {
+                include_nulls: false,
+                artifacts: sv_harness::ArtifactPolicy::All,
+                out_dir: Some(artifacts.clone()),
+                ..RunOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.caller_parameters, ConfiguredCaller.parameters());
+    assert_eq!(report.match_rules, *h.rules());
+    let case_dir = std::fs::read_dir(&artifacts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = sv_harness::SavedCase::load(case_dir).unwrap();
+    assert_eq!(saved.manifest.caller_name, "settings-fixture");
+    assert_eq!(
+        saved.manifest.caller_parameters,
+        ConfiguredCaller.parameters()
+    );
+    let mut legacy = serde_json::to_value(&report).unwrap();
+    legacy.as_object_mut().unwrap().remove("caller_parameters");
+    let loaded: sv_harness::PanelReport = serde_json::from_value(legacy).unwrap();
+    assert!(loaded.caller_parameters.is_empty());
+    assert!(loaded.same_panel(&report));
+}
+
+#[test]
+fn repeat_span_scores_are_optional_and_do_not_change_harness_pass_status() {
+    let mut call: Call = serde_json::from_value(serde_json::json!({
+        "contig": "c", "start": 1000, "end": 1060, "kind": "DEL",
+        "inserted_len": null, "support": 3, "filters": []
+    }))
+    .unwrap();
+    assert_eq!(call.repeat_span_log_likelihood, None);
+    call.repeat_span_log_likelihood = Some(-2.5);
+    let loaded: Call = serde_json::from_value(serde_json::to_value(&call).unwrap()).unwrap();
+    assert_eq!(loaded.repeat_span_log_likelihood, Some(-2.5));
+    assert!(loaded.is_pass());
+    call.filters.push("LowRepeatSpanEvidence".to_owned());
+    assert!(!call.is_pass());
 }

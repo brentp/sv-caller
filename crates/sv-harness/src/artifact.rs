@@ -3,6 +3,7 @@
 //! A saved case holds its BAM, because an aligner upgrade can change what a seed
 //! regenerates. Replay from the saved BAM needs no aligner or index.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,11 @@ pub struct CaseManifest {
     pub context: Region,
     pub truncated: bool,
     pub command: Option<String>,
+    /// Older artifacts omit these and replay with current caller defaults.
+    #[serde(default)]
+    pub caller_name: String,
+    #[serde(default)]
+    pub caller_parameters: BTreeMap<String, String>,
 }
 
 const MANIFEST: &str = "case.json";
@@ -78,6 +84,7 @@ pub(crate) fn write_case_artifacts(
     result: &CaseResult,
     m: &Materialized,
     command: Option<&str>,
+    caller: Option<&dyn Caller>,
 ) -> Result<PathBuf> {
     let dir = out_dir.join(dir_name(&result.case.id));
     std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
@@ -94,6 +101,8 @@ pub(crate) fn write_case_artifacts(
         context: m.sim.context.clone(),
         truncated: m.sim.truncated,
         command: command.map(str::to_owned),
+        caller_name: caller.map_or("oracle", |c| c.name()).to_owned(),
+        caller_parameters: caller.map_or_else(BTreeMap::new, |c| c.parameters()),
     };
     write_json(&dir.join(MANIFEST), &manifest)?;
     write_json(&dir.join(ORIGINS), &m.sim.origins)?;

@@ -5,6 +5,7 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import math
 from pathlib import Path
 import resource
 import subprocess
@@ -22,11 +23,17 @@ def main():
     p.add_argument('--insert-sigma', type=float, default=50)
     p.add_argument('--read-length', type=int, default=150)
     p.add_argument('--min-sv-len', type=int, help='override the caller default, for example 20')
+    p.add_argument('--repeat-span-min-llr', type=float, help='override the repeat span threshold (0 is permissive)')
+    repeat_switches = p.add_mutually_exclusive_group()
+    repeat_switches.add_argument('--repeat-expansion', action='store_true', help='enable experimental repeat-copy discovery')
+    repeat_switches.add_argument('--no-repeat-expansion', action='store_true')
     args = p.parse_args()
     if args.jobs < 1:
         p.error('--jobs must be positive')
     if args.min_sv_len is not None and args.min_sv_len < 1:
         p.error('--min-sv-len must be positive')
+    if args.repeat_span_min_llr is not None and not math.isfinite(args.repeat_span_min_llr):
+        p.error('--repeat-span-min-llr must be finite')
     with (args.export_dir / 'batches.tsv').open() as f:
         entries = list(csv.DictReader(f, delimiter='\t'))
     if not entries:
@@ -48,6 +55,12 @@ def main():
                    '--read-length', str(args.read_length)]
         if args.min_sv_len is not None:
             command += ['--min-sv-len', str(args.min_sv_len)]
+        if args.repeat_span_min_llr is not None:
+            command += ['--repeat-span-min-llr', str(args.repeat_span_min_llr)]
+        if args.repeat_expansion:
+            command += ['--repeat-expansion']
+        if args.no_repeat_expansion:
+            command += ['--no-repeat-expansion']
         before = time.monotonic()
         result = subprocess.run(command, capture_output=True, text=True)
         elapsed = time.monotonic() - before
@@ -69,6 +82,9 @@ def main():
               'jobs': args.jobs, 'insert_median': args.insert_median,
               'insert_sigma': args.insert_sigma, 'read_length': args.read_length,
               'min_sv_len': args.min_sv_len,
+              'repeat_span_min_llr': args.repeat_span_min_llr,
+              'repeat_expansion': args.repeat_expansion,
+              'no_repeat_expansion': args.no_repeat_expansion,
               'wall_seconds': time.monotonic() - start,
               'child_cpu_seconds': usage1.ru_utime + usage1.ru_stime - usage0.ru_utime - usage0.ru_stime,
               'case_count': len(cases), 'passing_calls': sum(c['passing'] for c in cases),

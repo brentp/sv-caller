@@ -1,8 +1,9 @@
 //! Command line for the harness. All behavior lives in the library.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -103,6 +104,16 @@ struct RunArgs {
     /// Production caller minimum net size; diagnostics use the same indel minimum.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
     min_sv_len: u32,
+
+    /// Minimum fragment-span log likelihood ratio for repeat alleles; 0 is permissive.
+    #[arg(long, default_value_t = 10.8, value_parser = finite_f64, allow_hyphen_values = true)]
+    repeat_span_min_llr: f64,
+    /// Enable experimental repeat-copy allele discovery.
+    #[arg(long, conflicts_with = "no_repeat_expansion")]
+    repeat_expansion: bool,
+    /// Disable proposing repeat-copy alleles.
+    #[arg(long, conflicts_with = "repeat_expansion")]
+    no_repeat_expansion: bool,
 
     /// Absolute breakpoint tolerance for evaluation; use 2 for the 20-49bp lane.
     #[arg(long, default_value_t = 10)]
@@ -212,8 +223,28 @@ struct ReplayArgs {
     reference: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "sv")]
     caller: CallerName,
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
-    min_sv_len: u32,
+    /// Override the saved caller's minimum size; otherwise reuse it.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    min_sv_len: Option<u32>,
+    /// Override the saved repeat span threshold; older artifacts use the current default.
+    #[arg(long, value_parser = finite_f64, allow_hyphen_values = true)]
+    repeat_span_min_llr: Option<f64>,
+    /// Enable repeat-copy discovery, overriding a saved disabled setting.
+    #[arg(long, conflicts_with = "no_repeat_expansion")]
+    repeat_expansion: bool,
+    /// Override saved discovery; use --no-repeat-expansion=false to re-enable it.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true, conflicts_with = "repeat_expansion")]
+    no_repeat_expansion: Option<bool>,
+}
+
+fn finite_f64(text: &str) -> Result<f64, String> {
+    let value: f64 = text
+        .parse()
+        .map_err(|_| "expected a finite number".to_owned())?;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| "expected a finite number".to_owned())
 }
 
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -577,7 +608,10 @@ fn run_scope(
         CallerName::Oracle => harness.run_oracle_panel(&cases, &options)?,
         CallerName::Sv => harness.run_panel(
             &cases,
-            &ProductionCaller::with_min_len(args.min_sv_len),
+            &ProductionCaller::with_min_len(args.min_sv_len).with_repeat_settings(
+                args.repeat_span_min_llr,
+                args.repeat_expansion && !args.no_repeat_expansion,
+            ),
             &options,
         )?,
         CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
@@ -686,6 +720,31 @@ fn compare(args: &CompareArgs) -> BoxResult<ExitCode> {
             "NOTE: diagnostic indel minima differ; primary matching is unchanged, but funnel stages are not directly comparable"
         );
     }
+    if base.caller_parameters != new.caller_parameters {
+        let keys: BTreeSet<_> = base
+            .caller_parameters
+            .keys()
+            .chain(new.caller_parameters.keys())
+            .collect();
+        let changes: Vec<_> = keys
+            .into_iter()
+            .filter(|key| base.caller_parameters.get(*key) != new.caller_parameters.get(*key))
+            .map(|key| {
+                format!(
+                    "{key}: {} -> {}",
+                    base.caller_parameters
+                        .get(key)
+                        .map(String::as_str)
+                        .unwrap_or("unrecorded"),
+                    new.caller_parameters
+                        .get(key)
+                        .map(String::as_str)
+                        .unwrap_or("unrecorded")
+                )
+            })
+            .collect();
+        eprintln!("Caller settings changed: {}", changes.join(", "));
+    }
     let comparison = base.compare(&new);
     print!(
         "{}",
@@ -721,6 +780,12 @@ impl ProductionCaller {
             },
         }
     }
+
+    fn with_repeat_settings(mut self, threshold: f64, enabled: bool) -> Self {
+        self.config.expand_min_span_log_likelihood = threshold;
+        self.config.expand_repeats = enabled;
+        self
+    }
 }
 
 struct HarnessRef<'a>(&'a Reference);
@@ -738,9 +803,61 @@ impl sv_caller::RefSource for HarnessRef<'_> {
     }
 }
 
+/// Hash the running executable once for report provenance. Linux's proc handle keeps
+/// pointing to the mapped executable even if another build replaces its path.
+fn executable_sha256() -> &'static str {
+    static SHA: OnceLock<String> = OnceLock::new();
+    SHA.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let hash = || -> std::io::Result<String> {
+            let input = std::fs::File::open("/proc/self/exe")
+                .or_else(|_| std::fs::File::open(std::env::current_exe()?))?;
+            let mut input = std::io::BufReader::new(input);
+            let mut digest = Sha256::new();
+            let mut buf = [0; 64 * 1024];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+            }
+            Ok(format!("{:x}", digest.finalize()))
+        };
+        hash().unwrap_or_else(|_| "unavailable".to_owned())
+    })
+}
+
 impl Caller for ProductionCaller {
     fn name(&self) -> &str {
         "sv-caller"
+    }
+
+    fn parameters(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "executable_sha256".to_owned(),
+                executable_sha256().to_owned(),
+            ),
+            ("min_sv_len".to_owned(), self.config.min_sv_len.to_string()),
+            (
+                "unexplained_score".to_owned(),
+                self.config.unexplained_score.to_string(),
+            ),
+            (
+                "unexplained_fraction".to_owned(),
+                self.config.unexplained_fraction.to_string(),
+            ),
+            (
+                "expand_repeats".to_owned(),
+                self.config.expand_repeats.to_string(),
+            ),
+            (
+                "expand_min_span_log_likelihood".to_owned(),
+                self.config.expand_min_span_log_likelihood.to_string(),
+            ),
+        ])
     }
 
     fn call(&self, input: &CallerInput<'_>) -> Result<CallerOutput, CallerError> {
@@ -814,6 +931,7 @@ fn to_output(set: &sv_caller::CallSet) -> CallerOutput {
             alt: c.seq.clone(),
             inserted_len: c.inserted.map(u64::from),
             support: Some(c.support),
+            repeat_span_log_likelihood: c.repeat_span_log_likelihood,
             filters: c.filters.iter().map(|f| (*f).to_owned()).collect(),
         })
         .collect();
@@ -826,16 +944,65 @@ fn to_output(set: &sv_caller::CallSet) -> CallerOutput {
     }
 }
 
+fn production_for_replay(
+    args: &ReplayArgs,
+    saved: &sv_harness::CaseManifest,
+) -> BoxResult<ProductionCaller> {
+    let defaults = sv_caller::Config::default();
+    let empty_parameters = BTreeMap::new();
+    let parameters = if saved.caller_name == "sv-caller" {
+        &saved.caller_parameters
+    } else {
+        &empty_parameters
+    };
+    let min = if let Some(min) = args.min_sv_len {
+        min
+    } else if let Some(value) = parameters.get("min_sv_len") {
+        let parsed: u32 = value.parse().map_err(|_| "invalid saved min_sv_len")?;
+        if parsed == 0 {
+            return Err("invalid saved min_sv_len".into());
+        }
+        parsed
+    } else {
+        saved.rules.signal_min_indel
+    };
+    let threshold = if let Some(threshold) = args.repeat_span_min_llr {
+        threshold
+    } else if let Some(value) = parameters.get("expand_min_span_log_likelihood") {
+        finite_f64(value).map_err(|_| "invalid saved repeat span threshold")?
+    } else {
+        defaults.expand_min_span_log_likelihood
+    };
+    let enabled = if args.repeat_expansion {
+        true
+    } else if let Some(disabled) = args.no_repeat_expansion {
+        !disabled
+    } else if let Some(value) = parameters.get("expand_repeats") {
+        value
+            .parse::<bool>()
+            .map_err(|_| "invalid saved expand_repeats")?
+    } else {
+        defaults.expand_repeats
+    };
+    Ok(ProductionCaller::with_min_len(min).with_repeat_settings(threshold, enabled))
+}
+
 fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
     let mut saved = SavedCase::load(&args.case_dir)?;
-    saved.manifest.rules.signal_min_indel = args.min_sv_len;
+    if let Some(min) = args.min_sv_len {
+        saved.manifest.rules.signal_min_indel = min;
+    }
     let path = args
         .reference
         .clone()
         .unwrap_or_else(|| saved.manifest.scope_fasta.clone());
     let reference = Reference::open(&path)?;
     let caller: Box<dyn Caller> = match args.caller {
-        CallerName::Sv => Box::new(ProductionCaller::with_min_len(args.min_sv_len)),
+        CallerName::Sv => {
+            let caller = production_for_replay(args, &saved.manifest)?;
+            saved.manifest.rules.signal_min_indel = caller.config.min_sv_len;
+            Box::new(caller)
+        }
         CallerName::Null => Box::new(NullCaller),
         CallerName::NaiveCigar => Box::new(NaiveCigarCaller::default()),
         CallerName::Oracle => {
@@ -850,4 +1017,235 @@ fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+#[cfg(test)]
+mod repeat_settings_tests {
+    use super::*;
+
+    fn saved_manifest() -> sv_harness::CaseManifest {
+        sv_harness::CaseManifest {
+            case: Case::inline(sv_harness::Allele::deletion("c", 1000, 60)),
+            seed: 7,
+            profile: SimProfile::default(),
+            rules: sv_harness::MatchRules::default(),
+            scope: "fixture".to_owned(),
+            scope_fasta: PathBuf::from("unused.fa"),
+            reference_fingerprint: "fixture".to_owned(),
+            aligner: sv_harness::AlignerIdentity {
+                name: "fixture".to_owned(),
+                version: "0".to_owned(),
+                options: String::new(),
+                insert_model: None,
+            },
+            context: Region {
+                contig: "c".to_owned(),
+                start: 0,
+                end: 10000,
+            },
+            truncated: false,
+            command: None,
+            caller_name: "sv-caller".to_owned(),
+            caller_parameters: BTreeMap::from([
+                ("min_sv_len".to_owned(), "20".to_owned()),
+                ("expand_repeats".to_owned(), "true".to_owned()),
+                ("expand_min_span_log_likelihood".to_owned(), "0".to_owned()),
+            ]),
+        }
+    }
+
+    fn replay_args(flags: &[&str]) -> ReplayArgs {
+        let mut args = vec!["sv-harness", "replay", "unused-case"];
+        args.extend_from_slice(flags);
+        let Command::Replay(args) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("replay expected")
+        };
+        args
+    }
+
+    #[test]
+    fn run_flags_forward_finite_thresholds_and_discovery_switch() {
+        let Command::Run(args) = Cli::try_parse_from([
+            "sv-harness",
+            "run",
+            "--reference",
+            "unused.fa",
+            "--repeat-span-min-llr",
+            "-1.25",
+            "--no-repeat-expansion",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("run expected")
+        };
+        let caller = ProductionCaller::with_min_len(args.min_sv_len).with_repeat_settings(
+            args.repeat_span_min_llr,
+            args.repeat_expansion && !args.no_repeat_expansion,
+        );
+        assert_eq!(caller.config.expand_min_span_log_likelihood, -1.25);
+        assert!(!caller.config.expand_repeats);
+        assert_eq!(caller.parameters()["expand_repeats"], "false");
+        for invalid in ["NaN", "inf", "-inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "sv-harness",
+                    "run",
+                    "--reference",
+                    "unused.fa",
+                    "--repeat-span-min-llr",
+                    invalid
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn replay_reuses_saved_settings_and_applies_only_explicit_overrides() {
+        let saved = saved_manifest();
+        let caller = production_for_replay(&replay_args(&[]), &saved).unwrap();
+        assert_eq!(caller.config.min_sv_len, 20);
+        assert_eq!(caller.config.expand_min_span_log_likelihood, 0.0);
+        assert!(caller.config.expand_repeats);
+        let caller = production_for_replay(
+            &replay_args(&[
+                "--repeat-span-min-llr",
+                "-3.5",
+                "--no-repeat-expansion",
+                "--min-sv-len",
+                "50",
+            ]),
+            &saved,
+        )
+        .unwrap();
+        assert_eq!(caller.config.min_sv_len, 50);
+        assert_eq!(caller.config.expand_min_span_log_likelihood, -3.5);
+        assert!(!caller.config.expand_repeats);
+        assert_eq!(
+            saved.caller_parameters["expand_min_span_log_likelihood"],
+            "0"
+        );
+    }
+
+    #[test]
+    fn replay_can_explicitly_reenable_saved_disabled_discovery() {
+        let mut saved = saved_manifest();
+        saved
+            .caller_parameters
+            .insert("expand_repeats".to_owned(), "false".to_owned());
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .expand_repeats
+        );
+        assert!(
+            production_for_replay(&replay_args(&["--no-repeat-expansion=false"]), &saved)
+                .unwrap()
+                .config
+                .expand_repeats
+        );
+    }
+
+    #[test]
+    fn legacy_saved_cases_fall_back_without_accepting_corrupt_saved_settings() {
+        let mut value = serde_json::to_value(saved_manifest()).unwrap();
+        value.as_object_mut().unwrap().remove("caller_name");
+        value.as_object_mut().unwrap().remove("caller_parameters");
+        let mut saved: sv_harness::CaseManifest = serde_json::from_value(value).unwrap();
+        saved.rules.signal_min_indel = 20;
+        let caller = production_for_replay(&replay_args(&[]), &saved).unwrap();
+        assert_eq!(caller.config.min_sv_len, 20);
+        assert_eq!(
+            caller.config.expand_min_span_log_likelihood,
+            sv_caller::Config::default().expand_min_span_log_likelihood
+        );
+        assert!(!caller.config.expand_repeats);
+        saved.caller_name = "sv-caller".to_owned();
+        saved.caller_parameters.insert(
+            "expand_min_span_log_likelihood".to_owned(),
+            "NaN".to_owned(),
+        );
+        assert!(production_for_replay(&replay_args(&[]), &saved).is_err());
+    }
+    #[test]
+    fn run_discovery_is_opt_in_and_threshold_alone_does_not_enable_it() {
+        for flags in [
+            vec![],
+            vec!["--repeat-span-min-llr", "0"],
+            vec!["--repeat-expansion"],
+        ] {
+            let mut command = vec!["sv-harness", "run", "--reference", "unused.fa"];
+            command.extend_from_slice(&flags);
+            let Command::Run(args) = Cli::try_parse_from(command).unwrap().command else {
+                panic!("run expected")
+            };
+            let caller = ProductionCaller::with_min_len(args.min_sv_len).with_repeat_settings(
+                args.repeat_span_min_llr,
+                args.repeat_expansion && !args.no_repeat_expansion,
+            );
+            assert_eq!(
+                caller.config.expand_repeats,
+                flags.contains(&"--repeat-expansion")
+            );
+            assert_eq!(
+                caller.parameters()["expand_repeats"],
+                if flags.contains(&"--repeat-expansion") {
+                    "true"
+                } else {
+                    "false"
+                }
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sv-harness",
+                "run",
+                "--reference",
+                "unused.fa",
+                "--repeat-expansion",
+                "--no-repeat-expansion"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn replay_positive_switch_overrides_saved_disabled_discovery() {
+        let mut saved = saved_manifest();
+        saved
+            .caller_parameters
+            .insert("expand_repeats".to_owned(), "false".to_owned());
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .expand_repeats
+        );
+        assert!(
+            production_for_replay(&replay_args(&["--repeat-expansion"]), &saved)
+                .unwrap()
+                .config
+                .expand_repeats
+        );
+        assert!(
+            !production_for_replay(&replay_args(&["--repeat-span-min-llr", "0"]), &saved)
+                .unwrap()
+                .config
+                .expand_repeats
+        );
+        for negative in ["--no-repeat-expansion", "--no-repeat-expansion=false"] {
+            assert!(
+                Cli::try_parse_from([
+                    "sv-harness",
+                    "replay",
+                    "unused-case",
+                    "--repeat-expansion",
+                    negative
+                ])
+                .is_err()
+            );
+        }
+    }
 }

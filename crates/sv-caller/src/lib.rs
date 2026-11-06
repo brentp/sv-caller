@@ -13,6 +13,7 @@ pub mod clips;
 pub mod config;
 pub mod error;
 pub mod evidence;
+pub mod expand;
 pub mod fit;
 pub mod reference;
 pub mod repeat;

@@ -32,6 +32,11 @@ pub type CallerError = Box<dyn std::error::Error + Send + Sync>;
 pub trait Caller: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Caller settings for audit and replay. This contains no truth or scoring rules.
+    fn parameters(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     /// Run on one sample. `call` is invoked concurrently across cases.
     fn call(&self, input: &CallerInput<'_>) -> Result<CallerOutput, CallerError>;
 }
@@ -65,7 +70,7 @@ impl CallKind {
 
 /// One call. Coordinates are 0-based half-open, like an allele: reference
 /// `[start, end)` is replaced. An insertion has `start == end`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Call {
     pub contig: String,
     pub start: u64,
@@ -79,6 +84,9 @@ pub struct Call {
     pub inserted_len: Option<u64>,
     /// Unique supporting fragments.
     pub support: Option<u32>,
+    /// Signed fragment-span evidence for a repeat allele, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_span_log_likelihood: Option<f64>,
     /// Empty means PASS. A filtered call is kept to attribute misses.
     pub filters: Vec<String>,
 }
@@ -323,6 +331,7 @@ impl Caller for NaiveCigarCaller {
                 alt,
                 inserted_len: (!first.is_del).then_some(u64::from(len)),
                 support: Some(support),
+                repeat_span_log_likelihood: None,
                 filters,
             });
         }

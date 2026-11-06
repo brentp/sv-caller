@@ -18,6 +18,8 @@ caller release.**
 |---|---|
 | [caller-design.md](caller-design.md) | Authoritative scope, shared evidence model, bounded state, pass budget, and extension boundaries |
 | [implementation-plan.md](implementation-plan.md) | Small end-to-end milestones, acceptance criteria, and benchmark-driven extensions |
+| [discovery-filtering.md](discovery-filtering.md) | Opt-in repeat discovery, span evidence, filter thresholds and replay |
+| [long-allele-recruitment.md](long-allele-recruitment.md) | Long-insertion read-recruitment audit and bounded next experiment |
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |

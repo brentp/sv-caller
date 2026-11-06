@@ -626,3 +626,38 @@ The bounded check costs more WFA work: the two-worker cached chr19 run measured
 variation prevent a precise speed claim). All 86 caller library tests pass before
 combining with other experiments. See [read-balance.md](read-balance.md) and the
 checksummed aggregate [results](recovered-precision-results.json).
+
+### Repeat discovery as a filterable, opt-in candidate set
+
+Recover the unfinished repeat expansion, fixing start/end interval indexing and
+requiring a full valid read placement across the junction. Retain locally supported
+repeat proposals with their fragment-span log likelihood and a LowRepeatSpanEvidence
+FILTER, instead of discarding weak-span proposals. Filtered hypotheses remain
+inspectable and cannot seed merge groups, lend support to passing alleles, or
+explain away reads for another allele. Per-read likelihood sums use deterministic
+fragment order; repeat discovery remains off unless explicitly enabled.
+
+On the unchanged 1,790-event panel against 18689ed (962 resolved, 385 extras),
+span LLR thresholds of 10.8 / 5.4 / 0 yield 963 / 964 / 967 resolved matches and
+385 / 386 / 388 extras. All have zero calls in 1,790 null windows. The permissive
+setting gains six resolved loci and loses one old resolved locus: five net gains
+for three extras. The strict threshold removes those three extras, retains all
+baseline loci, and gains one resolved chr19 event; it recovers no additional chr20
+event. On 480 small events the same thresholds keep 419 resolved, with 46 / 47 / 48
+extras and zero calls in 480 null windows. These simulations do not calibrate
+real-genome specificity, and the score is not a posterior probability.
+
+Both CLIs expose the settings; VCF RSPAN_LLR and FILTER fields and the candidate TSV
+carry evidence for downstream use. Reports and saved cases record caller settings,
+replay reuses them unless overridden, and legacy metadata defaults remain readable.
+Comparisons display differing settings while preserving scoring rules. A stricter
+rerun can preserve an earlier passing representative that a permissive merge replaced;
+post-filtering alone cannot reconstruct it. See [discovery-filtering.md](discovery-filtering.md)
+and its checksummed [results](discovery-filtering-results.json).
+
+A sequential repeat of the checksummed two-worker chr19 timing for the earlier
+read-balance change measured 250.35 -> 254.99 child CPU seconds (+1.9%), versus
+311.82 -> 343.92 in the first runs that overlapped other experiments. These runs
+illustrate machine-load variation and are not a precise runtime regression estimate.
+Long-allele recruitment research and the unfinished global-pool resource issues are
+recorded separately in [long-allele-recruitment.md](long-allele-recruitment.md).

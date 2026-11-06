@@ -38,6 +38,9 @@ impl Stratum {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelReport {
     pub caller: String,
+    /// Algorithm settings; differences are allowed when comparing the same panel.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caller_parameters: BTreeMap<String, String>,
     pub scope: String,
     pub profile: SimProfile,
     pub seed: u64,
@@ -115,6 +118,7 @@ impl PanelReport {
     ) -> Self {
         Self {
             caller: caller.to_owned(),
+            caller_parameters: BTreeMap::new(),
             scope: scope.to_owned(),
             profile: profile.clone(),
             seed,

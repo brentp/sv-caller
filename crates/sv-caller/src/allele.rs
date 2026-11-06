@@ -16,7 +16,7 @@ use crate::evidence::{Evidence, FragId, RetainedRead};
 use crate::fit::Fit;
 use crate::reference::RefSource;
 
-const MISMATCH: i32 = 4;
+pub(crate) const MISMATCH: i32 = 4;
 
 /// Scores a whole read against any part of a contig. Lower is better; zero is an
 /// exact match.
@@ -227,6 +227,7 @@ pub fn allele_balance(
                 if std::ptr::eq(c, *other)
                     || other.tid != c.tid
                     || !other.precise
+                    || !other.filters.is_empty()
                     || other.alt_support.is_none_or(|n| n < config.min_support)
                     || other.start > c.end + flank
                     || other.end < c.start - flank
@@ -483,6 +484,8 @@ mod tests {
         assert_eq!(explained.alt, BTreeSet::from([1]));
         assert!(explained.neither.is_empty());
         assert_eq!(explained.examined, 3);
+        b.filters.push("LowRepeatSpanEvidence");
+        assert_eq!(classify(&[&b]).neither, BTreeSet::from([2, 3]));
     }
 
     #[test]

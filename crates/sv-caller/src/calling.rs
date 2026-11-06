@@ -28,7 +28,7 @@ pub enum Kind {
 
 /// One candidate and its supporting fragments. Unresolved candidates stay here for
 /// inspection even though they produce no call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub kind: Kind,
     pub tid: i32,
@@ -49,6 +49,8 @@ pub struct Candidate {
     pub alt_mismatches: u32,
     /// Proposed by assembly rather than by a read's own alignment.
     pub assembled: bool,
+    /// Fragment-span log likelihood ratio for a repeat-derived proposal, not a probability.
+    pub repeat_span_log_likelihood: Option<f64>,
     pub filters: Vec<&'static str>,
 }
 
@@ -69,6 +71,7 @@ impl Candidate {
             alt_support: None,
             alt_mismatches: 0,
             assembled: false,
+            repeat_span_log_likelihood: None,
             filters: Vec::new(),
         }
     }
@@ -81,7 +84,7 @@ impl Candidate {
 
 /// A call as written to the VCF. `[start, end)` is replaced; an insertion has
 /// `start == end`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SvCall {
     pub contig: String,
     pub start: u64,
@@ -93,6 +96,8 @@ pub struct SvCall {
     pub support: u32,
     pub sources: BTreeMap<Source, u32>,
     pub precise: bool,
+    /// Fragment-span log likelihood ratio for a repeat-derived proposal, not a probability.
+    pub repeat_span_log_likelihood: Option<f64>,
     pub filters: Vec<&'static str>,
 }
 
@@ -236,6 +241,19 @@ pub fn call_evidence(
             }
         }
     }
+    if config.expand_repeats {
+        let owned_name = |tid: i32| name_of(tid).map(str::to_owned);
+        let more = crate::expand::expanded_alleles(
+            &evidence,
+            &owned_name,
+            reference,
+            &candidates,
+            &mut scorer,
+            config,
+            library,
+        )?;
+        candidates.extend(more);
+    }
     // In a repeat, evidence for one insertion scatters across the block, because any
     // copy can absorb the bases. So insertions join if the span between them repeats.
     let same_repeat = |tid: i32, a: i64, b: i64| {
@@ -329,6 +347,7 @@ pub fn call_evidence(
             support: c.fragments.len() as u32,
             sources: c.sources.clone(),
             precise: c.precise,
+            repeat_span_log_likelihood: c.repeat_span_log_likelihood,
             filters: c.filters.clone(),
         });
     }
@@ -565,13 +584,18 @@ type ReadBalanceTest<'a> =
 /// every supporting fragment. Each group is anchored on its first member, so a run of
 /// candidates cannot chain across a region.
 fn merge_same_locus_scored(
-    mut candidates: Vec<Candidate>,
+    candidates: Vec<Candidate>,
     same_repeat: &dyn Fn(i32, i64, i64) -> bool,
     spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
     read_test: &mut ReadBalanceTest<'_>,
     config: &Config,
     library: &Library,
 ) -> Result<Vec<Candidate>> {
+    // Failed confidence checks must not seed merge groups, lend fragments to
+    // a passing call, or displace an established allele. Keep them separately
+    // as diagnostic hypotheses for downstream filtering and inspection.
+    let (mut candidates, mut prefiltered): (Vec<_>, Vec<_>) =
+        candidates.into_iter().partition(|c| c.filters.is_empty());
     let window = (config.locus_window * library.median) as i64;
     candidates.sort_by_key(|c| (c.tid, c.kind, c.start, c.end));
     let mut groups: Vec<Vec<Candidate>> = Vec::new();
@@ -609,7 +633,8 @@ fn merge_same_locus_scored(
             .iter()
             .map(|g| {
                 let c = &g[best_at_locus(g, config)];
-                if c.precise
+                if c.filters.is_empty()
+                    && c.precise
                     && c.alt_support.is_some_and(|n| n >= config.min_support)
                     && c.fragments.len() >= config.min_support as usize
                     && net_change(c) != i64::MIN
@@ -639,7 +664,7 @@ fn merge_same_locus_scored(
     } else {
         vec![None; groups.len()]
     };
-    Ok(groups
+    let mut merged: Vec<_> = groups
         .into_iter()
         .zip(balances)
         .map(|(mut g, balance)| {
@@ -670,7 +695,9 @@ fn merge_same_locus_scored(
             }
             keep
         })
-        .collect())
+        .collect();
+    merged.append(&mut prefiltered);
+    Ok(merged)
 }
 
 /// Keep the original merge interface for policy fixtures, without reference scoring.
@@ -705,6 +732,7 @@ fn best_at_locus(g: &[Candidate], config: &Config) -> usize {
             // copies, so the allele that keeps the most sequence is the likeliest.
             let close = f64::from(tested) >= config.allele_support_fraction * f64::from(top);
             (
+                c.filters.is_empty(),
                 tested >= config.min_support,
                 close,
                 if close { net_change(c) } else { i64::MIN },
@@ -1587,6 +1615,80 @@ mod tests {
         assert_eq!(ins.seq, None);
         assert_eq!(ins.inserted, None);
     }
+    #[test]
+    fn a_filtered_discovery_hypothesis_cannot_replace_a_passing_allele() {
+        let mut established = Candidate::new(Kind::Del, 0, 1000, 1090);
+        established.precise = true;
+        established.alt_support = Some(2);
+        established.fragments.extend([1, 2]);
+        let mut weak = Candidate::new(Kind::Del, 0, 1000, 1120);
+        weak.precise = true;
+        weak.alt_support = Some(10);
+        weak.fragments.extend(1..=10);
+        weak.repeat_span_log_likelihood = Some(4.0);
+        weak.filters.push("LowRepeatSpanEvidence");
+        let selected = merge_same_locus(
+            vec![established, weak],
+            &|_, _, _| false,
+            &|_, _, _| vec![],
+            &Config::default(),
+            &Library {
+                median: 350.0,
+                sigma: 50.0,
+                read_len: 150,
+            },
+        );
+        assert_eq!(selected.len(), 2);
+        let passing: Vec<_> = selected.iter().filter(|c| c.filters.is_empty()).collect();
+        assert_eq!(passing.len(), 1);
+        assert_eq!(passing[0].end, 1090);
+        assert_eq!(
+            passing[0].fragments.len(),
+            2,
+            "Weak hypotheses do not lend support"
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|c| c.repeat_span_log_likelihood == Some(4.0))
+        );
+    }
+
+    #[test]
+    fn filtered_hypotheses_do_not_change_the_merge_group_anchor() {
+        let make = |start, end| {
+            let mut c = Candidate::new(Kind::Del, 0, start, end);
+            c.precise = true;
+            c.alt_support = Some(2);
+            c.fragments.extend([1, 2]);
+            c
+        };
+        let passing = vec![make(1000, 1500), make(1200, 1600)];
+        let mut with_weak = passing.clone();
+        let mut weak = make(750, 1350);
+        weak.filters.push("LowRepeatSpanEvidence");
+        with_weak.push(weak);
+        let run = |c| {
+            merge_same_locus(
+                c,
+                &|_, _, _| false,
+                &|_, _, _| vec![],
+                &Config::default(),
+                &Library {
+                    median: 350.0,
+                    sigma: 50.0,
+                    read_len: 150,
+                },
+            )
+        };
+        let expected = run(passing);
+        let actual: Vec<_> = run(with_weak)
+            .into_iter()
+            .filter(|c| c.filters.is_empty())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn unresolved_insertion_does_not_require_mate_tags_or_extra_allele_scoring() {
         let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);

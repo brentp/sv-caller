@@ -275,7 +275,18 @@ impl<'a> Harness<'a> {
                 if let (Some(sample), Some(dir)) = (&sample, &options.out_dir)
                     && options.artifacts.should_write(&result)
                 {
-                    write_case_artifacts(dir, self, &result, sample, options.command.as_deref())?;
+                    let caller = match subject {
+                        Subject::Caller(c) => Some(c),
+                        Subject::Oracle => None,
+                    };
+                    write_case_artifacts(
+                        dir,
+                        self,
+                        &result,
+                        sample,
+                        options.command.as_deref(),
+                        caller,
+                    )?;
                 }
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if let Some(report) = options.on_progress {
@@ -301,6 +312,10 @@ impl<'a> Harness<'a> {
             start.elapsed().as_secs_f64(),
         );
         report.match_rules = self.rules.clone();
+        report.caller_parameters = match subject {
+            Subject::Caller(c) => c.parameters(),
+            Subject::Oracle => Default::default(),
+        };
         Ok(report)
     }
 
@@ -357,6 +372,7 @@ fn oracle_output(case: &Case) -> CallerOutput {
             alt: Some(a.alt.clone()),
             inserted_len: (a.kind() == SvKind::Ins).then_some(a.alt.len() as u64),
             support: None,
+            repeat_span_log_likelihood: None,
             filters: Vec::new(),
         })
         .into_iter()

@@ -294,6 +294,7 @@ impl VcfCaller {
             alt: r.alt.clone(),
             inserted_len: r.inserted_len,
             support: r.support,
+            repeat_span_log_likelihood: None,
             filters: r.filters.clone(),
         };
         if r.kind == RecordKind::Dup {

@@ -12,6 +12,7 @@ const HEADER: &str = "\
 ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of structural variant\">
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the variant on the reference\">
 ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Change in length\">
+##INFO=<ID=RSPAN_LLR,Number=1,Type=Float,Description=\"Repeat fragment-span ALT versus REF log likelihood ratio; not a calibrated probability\">\n\
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints are uncertain\">
 ##INFO=<ID=DV,Number=1,Type=Integer,Description=\"Unique supporting fragments\">
 ##INFO=<ID=SR,Number=1,Type=Integer,Description=\"Split-read observations\">
@@ -25,6 +26,7 @@ const HEADER: &str = "\
 ##FILTER=<ID=NoAltSupport,Description=\"Too few reads prefer this allele to the reference\">
 ##FILTER=<ID=NoAltPreference,Description=\"Too few local fragments prefer the alternate haplotype to reference\">\n\
 ##FILTER=<ID=UnexplainedReads,Description=\"Nearby reads fit neither this allele, reference, nor supported local alternate hypotheses\">\n\
+##FILTER=<ID=LowRepeatSpanEvidence,Description=\"Repeat candidate lacks the selected fragment-span evidence threshold\">\n\
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype, not yet inferred\">
 ##ALT=<ID=DEL,Description=\"Deletion\">
@@ -65,7 +67,7 @@ pub fn write_candidates(mut out: impl Write, set: &CallSet, contigs: &Contigs) -
     let io = |e| crate::Error::Io("candidate table".to_owned(), e);
     writeln!(
         out,
-        "contig\tstart\tend\tkind\tprecise\tinserted\tseq_len\tfragments\talt_support\talt_mismatches\tsources\tfilters"
+        "contig\tstart\tend\tkind\tprecise\tinserted\tseq_len\tfragments\talt_support\talt_mismatches\trepeat_span_llr\tsources\tfilters"
     )
     .map_err(io)?;
     for c in &set.candidates {
@@ -81,7 +83,7 @@ pub fn write_candidates(mut out: impl Write, set: &CallSet, contigs: &Contigs) -
         let missing = || ".".to_owned();
         writeln!(
             out,
-            "{contig}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{contig}\t{}\t{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             c.start,
             c.end,
             c.kind,
@@ -91,6 +93,8 @@ pub fn write_candidates(mut out: impl Write, set: &CallSet, contigs: &Contigs) -
             c.fragments.len(),
             c.alt_support.map_or_else(missing, |v| v.to_string()),
             c.alt_mismatches,
+            c.repeat_span_log_likelihood
+                .map_or_else(missing, |v| v.to_string()),
             sources.join(","),
             c.filters.join(","),
         )
@@ -155,6 +159,9 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
         c.end.max(c.start).max(anchor0 + 1),
         c.support
     );
+    if let Some(score) = c.repeat_span_log_likelihood {
+        let _ = write!(info, ";RSPAN_LLR={score}");
+    }
     if let Some(l) = svlen {
         let _ = write!(info, ";SVLEN={l}");
     }
@@ -201,6 +208,7 @@ mod tests {
             support: 3,
             sources: BTreeMap::new(),
             precise: true,
+            repeat_span_log_likelihood: None,
             filters: Vec::new(),
         };
         let text = record(0, &call, &reference).unwrap();
@@ -212,9 +220,13 @@ mod tests {
         let result = format!("{}{}{}", "ACG", fields[4], "GT");
         assert_eq!(result, "ACGTTTGT");
         call.seq = None;
+        call.repeat_span_log_likelihood = Some(4.5);
+        call.filters.push("LowRepeatSpanEvidence");
         let pure = record(0, &call, &reference).unwrap();
         assert!(pure.contains("\tT\t<DEL>\t"));
         assert!(pure.contains("SVLEN=-6"));
+        assert!(pure.contains("LowRepeatSpanEvidence"));
+        assert!(pure.contains("RSPAN_LLR=4.5"));
     }
 
     #[test]
@@ -234,6 +246,7 @@ mod tests {
                 (crate::evidence::Source::Assembly, 4),
             ]),
             precise: true,
+            repeat_span_log_likelihood: None,
             filters: Vec::new(),
         };
         let text = record(0, &call, &reference).unwrap();

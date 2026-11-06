@@ -698,6 +698,7 @@ mod tests {
             alt: None,
             inserted_len: None,
             support: Some(5),
+            repeat_span_log_likelihood: None,
             filters: vec![],
         }
     }

@@ -44,10 +44,29 @@ enum Command {
         /// Smallest net variant size to pass (use 20 for a sub-50bp lane).
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..))]
         min_sv_len: u32,
+        /// Minimum fragment-span log likelihood ratio for repeat alleles; 0 is permissive.
+        #[arg(long, default_value_t = 10.8, value_parser = finite_f64, allow_hyphen_values = true)]
+        repeat_span_min_llr: f64,
+        /// Enable experimental repeat-copy allele discovery.
+        #[arg(long, conflicts_with = "no_repeat_expansion")]
+        repeat_expansion: bool,
+        /// Disable proposing repeat-copy alleles.
+        #[arg(long, conflicts_with = "repeat_expansion")]
+        no_repeat_expansion: bool,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
     },
+}
+
+fn finite_f64(text: &str) -> Result<f64, String> {
+    let value: f64 = text
+        .parse()
+        .map_err(|_| "expected a finite number".to_owned())?;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| "expected a finite number".to_owned())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -61,10 +80,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sample,
         candidates,
         min_sv_len,
+        repeat_span_min_llr,
+        repeat_expansion,
+        no_repeat_expansion,
     } = Cli::parse().command;
     let start = Instant::now();
     let config = Config {
         min_sv_len,
+        expand_repeats: repeat_expansion && !no_repeat_expansion,
+        expand_min_span_log_likelihood: repeat_span_min_llr,
         ..Config::default()
     };
     let library = Library {
@@ -116,4 +140,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         set.candidates.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_repeat_flags(flags: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec![
+            "sv-caller",
+            "call",
+            "--bam",
+            "unused.bam",
+            "--reference",
+            "unused.fa",
+            "--out",
+            "unused.vcf",
+            "--insert-median",
+            "350",
+            "--insert-sigma",
+            "50",
+        ];
+        args.extend_from_slice(flags);
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn repeat_threshold_defaults_and_finite_negative_overrides_parse() {
+        let Command::Call {
+            repeat_span_min_llr,
+            no_repeat_expansion,
+            ..
+        } = parse_repeat_flags(&[]).unwrap().command;
+        assert_eq!(repeat_span_min_llr, 10.8);
+        assert!(!no_repeat_expansion);
+        let Command::Call {
+            repeat_span_min_llr,
+            no_repeat_expansion,
+            ..
+        } = parse_repeat_flags(&["--repeat-span-min-llr", "-2.5", "--no-repeat-expansion"])
+            .unwrap()
+            .command;
+        assert_eq!(repeat_span_min_llr, -2.5);
+        assert!(no_repeat_expansion);
+        for invalid in ["NaN", "inf", "-inf"] {
+            assert!(parse_repeat_flags(&["--repeat-span-min-llr", invalid]).is_err());
+        }
+    }
+    #[test]
+    fn repeat_discovery_is_opt_in_and_conflicting_switches_are_rejected() {
+        for flags in [vec![], vec!["--repeat-span-min-llr", "0"]] {
+            let Command::Call {
+                repeat_expansion, ..
+            } = parse_repeat_flags(&flags).unwrap().command;
+            assert!(!repeat_expansion);
+        }
+        let Command::Call {
+            repeat_expansion,
+            no_repeat_expansion,
+            ..
+        } = parse_repeat_flags(&["--repeat-expansion"]).unwrap().command;
+        assert!(repeat_expansion);
+        assert!(!no_repeat_expansion);
+        assert!(parse_repeat_flags(&["--repeat-expansion", "--no-repeat-expansion"]).is_err());
+    }
 }

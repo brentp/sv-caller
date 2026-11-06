@@ -125,6 +125,36 @@ pub struct Config {
     pub asm_min_anchor: usize,
     /// Differences on a contig this close join into one event.
     pub asm_merge_gap: usize,
+    /// Propose alleles at reference tandem repeats that differ by whole copies.
+    pub expand_repeats: bool,
+    /// Longest repeat unit considered for expansion.
+    pub expand_max_period: usize,
+    /// Reference searched for repeats on each side of a region with signal.
+    pub expand_pad: i64,
+    /// Longest region with signal handled as one.
+    pub expand_max_region: i64,
+    /// Lowest identity between neighbouring copies for a repeat to expand.
+    pub expand_min_repeat_identity: f64,
+    /// Most repeats expanded around one region, longest first.
+    pub expand_max_repeats: usize,
+    /// Most copy changes tried per sign at one repeat. Beyond this they are thinned.
+    pub expand_max_changes: usize,
+    /// Most alleles per repeat aligned to reads, those with the most votes.
+    pub expand_max_scored: usize,
+    /// Bases a read needs on each side of a junction to vote for it.
+    pub expand_min_overhang: usize,
+    /// Also propose gains of whole copies, not only losses.
+    pub expand_gains: bool,
+    /// Fewest fragments preferring an expanded allele to propose it.
+    pub expand_min_support: u32,
+    /// Fewest fragments with signal reads for a region to be searched for expansions.
+    pub expand_min_signal: u32,
+    /// Share of a read length that some supporting read must reach on each side of an
+    /// expanded allele's junction.
+    pub expand_min_side: f64,
+    /// Minimum fragment-span ALT-vs-REF log likelihood for a repeat candidate to pass.
+    /// Candidates below this threshold remain in output with a FILTER annotation.
+    pub expand_min_span_log_likelihood: f64,
     /// Fewest unique fragments for a call to pass.
     pub min_support: u32,
     /// Fewest unique fragments for a pair-only candidate to clear LowSupport.
@@ -182,6 +212,20 @@ impl Default for Config {
             asm_max_score: 4_000,
             asm_min_anchor: 20,
             asm_merge_gap: 30,
+            expand_repeats: false,
+            expand_max_period: 300,
+            expand_pad: 2_000,
+            expand_max_region: 10_000,
+            expand_min_repeat_identity: 0.75,
+            expand_max_repeats: 4,
+            expand_max_changes: 128,
+            expand_max_scored: 12,
+            expand_min_overhang: 12,
+            expand_gains: false,
+            expand_min_support: 3,
+            expand_min_signal: 3,
+            expand_min_side: 1.0 / 3.0,
+            expand_min_span_log_likelihood: 10.8,
             min_support: 2,
             min_pe_only_support: 3,
         }
