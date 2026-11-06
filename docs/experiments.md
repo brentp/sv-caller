@@ -882,3 +882,24 @@ than a new default. The small activation change is not being repeatedly tuned.
 
 All scoring/matching rules and informative-fragment definitions stay fixed.
 Concurrent runs do not establish controlled runtime comparisons.
+
+### Reference-normalized clip consensus
+
+A structural consensus experiment uses off-modal clips in a breakpoint cluster
+only after transforming their bases to the modal coordinate using the intervening
+reference tract. Trimming requires exact tract agreement; extending assumes the
+aligned read followed that tract. Each fragment votes once, and at least two
+distinct off-modal fragments are required; otherwise the old modal-only consensus
+remains. Tests cover all four coordinate/clip-side transforms, mismatching tract
+rejection, duplicated fragments and fallback. An initial prototype reversed the
+Right-side transformations; this was corrected before any panel evaluation.
+
+Not retained: chr19 >=50 bp remains exactly 580 primary / 518 resolved matches,
+204 extras and 0/988 null calls, with unchanged matched and extra-call outcomes.
+The small panel retains 211 resolved and reduces extras only from 17 to 16, with
+0/240 null calls. This is too little evidence to justify the added consensus
+complexity; the long-repeat example that motivated the experiment did not prove
+that modal-coordinate dispersion was its actual bottleneck. No chr20 tuning was
+performed. Frozen harness SHA256:
+`29dfee78f218fdc0e30e3bd9150703e61feb0e18fa97bfdc55a91b2b5c67b02b`;
+reports are `20261106/chr19/clips` and `clips-small`.
