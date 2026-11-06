@@ -551,3 +551,48 @@ Limits:
 - chr20 aggregates were seen once for an earlier threshold of 8 before the final run.
 - Pairs never supply a size: the best-fitting gain sat near 100-180 whatever the truth.
   Insertions over about 300 bp have almost no spanning signal.
+
+### Allele expansion at tandem repeats: not adopted
+
+At repeats found from the FASTA, every whole-copy change at every placement can be tested
+implicitly, because each has one novel junction. A read votes through its best pair of
+diagonals a whole number of copies apart, and voted alleles are rescored with WFA. The idea
+comes from methods such as [STRetch](https://github.com/Oshlack/STRetch), which is cited
+for inspiration only: its internals were not checked. Deletions only; adding gains gave 4
+matches for 36 extra calls among 47 emitted on chr19. The code is on `exp/repeat-expansion`.
+
+| chr19 / chr20 | Matched | Length known | Exact | Extra | Null |
+|---|---|---|---|---|---|
+| On 0a4625d, without hidden splits | 543 to 560 / 450 to 462 | 496 to 513 / 434 to 446 | 480 to 497 / 418 to 430 | 200 to 227 / 180 to 204 | 0 / 0 |
+| On 9720aef, with hidden splits | 574 to 582 / 471 to 476 | 519 to 527 / 444 to 449 | 502 to 510 / 430 to 435 | 218 to 239 / 192 to 211 | 0 / 0 |
+
+Hidden split reads already claim about half of its gains, so it is not worth two to four extra
+calls per match. Many of those extra calls are low-support deletions at events that are really
+insertions.
+
+Scoring was the first limit, not reads: of 345 missed repeat events, 286 have at least 3
+fragments preferring the true allele to the reference. A signed log-ratio had counted the
+reference haplotype's reads against heterozygous alleles. Null calls came from reference
+contigs that omitted the allele's far flank, and from XA and MAPQ 0 reads, which this path must
+not use. Remaining limits for those events: region not activated 80, another candidate overlaps
+71, gains larger than the repeat 61, repeat not detected 39.
+
+### Dosage in repeats: not adopted
+
+Depth and pair-span shift over FASTA-derived repeats were tested as a way to reach events with
+no junction. Of the 190 `no_aligner_signal` and `not_observed` events on chr19, 23 have a
+right-direction signal, 8 could reach the benchmark-like score, and none can meet the strict
+rule from dosage alone; 72 are under 100 bp, too small for depth to see in most repeats.
+
+Using the signal to seed assembly, against 0a4625d: chr19 543 to 547 matched, chr20 450 to 453,
+extra calls 200 to 202 and 180 to 182, nulls 0. Accepting alleles on pair spans alone gained 7 more
+on chr19 and none on chr20, which is treated as overfitting. The false-signal rate of 0.57% of
+null repeats is optimistic, because simulated coverage is uniform. It keeps every read, and two
+large cases reached the 3 GB limit. Not re-measured on 9720aef.
+
+### Running experiments concurrently
+
+Worktrees must not share a Cargo target directory. Fingerprints can collide, so a build reports
+success and hands back another worktree's binary: one experiment scored a run this way before
+noticing. Each worktree now uses its own. Results in this log were rebuilt and measured in the main
+checkout before being committed.
