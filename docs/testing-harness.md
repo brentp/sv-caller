@@ -56,6 +56,56 @@ SVLEN alone is insufficient. Reject REF mismatches, ambiguous sequence policies,
 unsupported breakends, or missing insertion payloads with a structured reason. Do
 not invent sequence and call it the known allele.
 
+### gnomAD-SV sites
+
+`--sites gnomad.v4.1.sv.sites.chr19.vcf.gz` (or the chr20 or full file) uses
+gnomAD-SV records as locations for generated alleles. The records are symbolic
+(`REF` is `N`, `ALT` is `<DEL>`, `<DUP>`, `<INS>`, `<INS:ME:ALU>`, ...), so the
+harness builds the sequence itself (`crates/sv-harness/src/gnomad.rs`). Only PASS
+records are used; genotypes and frequencies are ignored, and each site is
+simulated as `0/1`.
+
+| Record | Simulated allele |
+|---|---|
+| `<DEL>` | delete `[POS, END)` (0-based; `POS` is the anchor) |
+| `<DUP>` | tandem duplication: insert a copy of `[POS, END)` at `POS` |
+| `<INS:ME:*>` | insert `SVLEN` bases of a repeat copy found in the contig |
+| `<INS>` | insert `SVLEN` bases: a reference copy or random bases, by a seeded coin |
+
+`BND`, `CPX`, `INV` and `CNV` are reported as `unsupported_allele` skips; the
+load log counts records by type and outcome (usable, not-pass, unsupported,
+below the size floor). Non-PASS records are counted but not listed as skips.
+
+**Payload rules.** The payload depends only on the site's ID, the seed and the
+reference, so one site's sequence does not change when other sites are selected.
+RepeatMasker and family consensus sequences are not available, so a mobile-element
+payload is a window of the contig that looks like a high-copy interspersed repeat:
+its canonical 12-mers occur at least `max(30, 10 x mean)` times in the contig, it
+starts at a repeat edge, at least 60% of it is repeat-like, and it is not low
+complexity. It is inserted forward or reverse-complemented by a seeded coin. This
+is a real repeat copy of the requested length, but Alu, SVA and L1 are not told
+apart beyond length, and there is no poly-A tail. If 20,000 draws find no window,
+the site becomes a plain insertion and carries the annotation `mei_fallback`.
+Every site records its payload source in `CaseSource::KnownSite::insert`, and its
+`type/payload` stratum (`DEL`, `DUP`, `INS:ME:ALU/mei_copy`, `INS/ref_copy`,
+`INS/random`, ...) appears under "recall by sequence context".
+
+**Selection.** `--cases N` is stratified by type and size bin. For symbolic
+catalogs (`--allocation auto`) every stratum first gets two picks, then picks
+follow the catalog's populations (D'Hondt), so the panel is mostly deletions as
+gnomAD is, while rare types stay visible. `--allocation balanced` gives every
+stratum the same number. A larger `--cases` extends a smaller selection. Choose
+`--cases` at least twice the number of strata (about 25), or the first strata in
+order take all the picks. `--classes DUP,INS:ME:ALU` restricts types. Use
+`--sizes 50-50000` for a panel: larger events need contexts of hundreds of kb.
+
+**Scope.** The full catalog (about 1.7 GB, all chromosomes) loads in one pass
+filtered to the scope's contigs, so `--contigs chr19` selects from it directly.
+Running every chromosome needs a whole-genome index. `--export-batches` works as
+for other sites. Read names are opaque tags, so neither the site ID nor its type
+reaches the caller. Simulated payloads remain synthetic: a gnomAD site says
+where an SV occurs, not what the inserted sequence is.
+
 ### Generated Insertion Payloads
 
 Inline and generated insertions take an explicit sequence, a copy of a reference

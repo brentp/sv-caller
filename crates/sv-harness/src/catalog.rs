@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::case::{Allele, Case, CaseSource, SvKind, size_bin};
 use crate::error::{Result, SkipReason, invalid, io_err};
+use crate::gnomad::{Resolver, STRATUM_KEY, Symbolic, Tally, parse_symbolic};
 use crate::reference::{Reference, hex};
 
 /// One usable record.
@@ -23,6 +24,31 @@ pub struct Site {
     pub ref_claim: Vec<u8>,
     pub genotype: String,
     pub annotations: BTreeMap<String, String>,
+    /// For a symbolic record (`<DEL>`, `<DUP>`, `<INS:ME:ALU>`, ...): what to
+    /// generate. `allele` is then a placeholder until [`SiteCatalog::to_cases`]
+    /// builds the sequence against the reference.
+    pub symbolic: Option<Symbolic>,
+}
+
+impl Site {
+    /// The simulated kind: a duplication is an insertion of the reference span.
+    pub fn kind(&self) -> SvKind {
+        self.symbolic
+            .as_ref()
+            .map_or_else(|| self.allele.kind(), Symbolic::kind)
+    }
+
+    /// Absolute size in bases.
+    pub fn size(&self) -> u64 {
+        self.symbolic
+            .as_ref()
+            .map_or_else(|| self.allele.size(), |s| s.size)
+    }
+
+    /// The symbolic type, such as `DUP` or `INS:ME:ALU`; empty for explicit alleles.
+    pub fn class(&self) -> &str {
+        self.symbolic.as_ref().map_or("", |s| &s.class)
+    }
 }
 
 /// Which records to load.
@@ -35,6 +61,9 @@ pub struct CatalogFilter {
     pub min_size: u64,
     /// Accept records whose FILTER is not PASS.
     pub allow_filtered: bool,
+    /// Read symbolic `<DEL>`, `<DUP>` and `<INS>` records, as in gnomAD-SV, as
+    /// generated alleles. Off, they are reported as unsupported alleles.
+    pub symbolic: bool,
 }
 
 impl Default for CatalogFilter {
@@ -43,6 +72,7 @@ impl Default for CatalogFilter {
             contigs: None,
             min_size: 50,
             allow_filtered: false,
+            symbolic: false,
         }
     }
 }
@@ -53,6 +83,10 @@ pub struct SiteCatalog {
     pub name: String,
     pub sites: Vec<Site>,
     pub skips: Vec<(String, SkipReason)>,
+    /// With `symbolic`: how many records of each type were usable, unsupported,
+    /// below the size floor, or filtered. Filtered records are counted here and
+    /// not listed in `skips`, since a gnomAD chromosome has tens of thousands.
+    pub tally: Tally,
 }
 
 impl SiteCatalog {
@@ -89,7 +123,7 @@ impl SiteCatalog {
                 continue;
             }
             let mut f = line.splitn(11, '\t');
-            let (Some(contig), Some(pos), Some(_id), Some(reference), Some(alt)) =
+            let (Some(contig), Some(pos), Some(vcf_id), Some(reference), Some(alt)) =
                 (f.next(), f.next(), f.next(), f.next(), f.next())
             else {
                 return Err(invalid(
@@ -114,6 +148,22 @@ impl SiteCatalog {
                 .parse()
                 .map_err(|_| invalid("VCF POS", pos.to_owned()))?;
 
+            if filter.symbolic && alt.starts_with('<') {
+                catalog.add_symbolic(
+                    &mut seen,
+                    filter,
+                    Record {
+                        contig,
+                        pos,
+                        vcf_id,
+                        alt,
+                        filter: record_filter,
+                        info: info.unwrap_or("."),
+                        genotype,
+                    },
+                );
+                continue;
+            }
             let label = format!("{contig}:{pos}");
             if alt.contains(',') {
                 catalog.skips.push((label, SkipReason::Multiallelic));
@@ -171,17 +221,107 @@ impl SiteCatalog {
                 ref_claim,
                 genotype,
                 annotations: parse_annotations(info.unwrap_or(".")),
+                symbolic: None,
             });
         }
         Ok(catalog)
     }
 
+    /// Add one symbolic record. Only PASS records are used; the others are counted.
+    fn add_symbolic(
+        &mut self,
+        seen: &mut HashMap<String, u32>,
+        filter: &CatalogFilter,
+        r: Record<'_>,
+    ) {
+        let class = r.alt.trim_matches(['<', '>']);
+        let mut count = |what: &str| {
+            *self.tally.entry(format!("{what} {class}")).or_default() += 1;
+        };
+        if !filter.allow_filtered && !matches!(r.filter, "PASS" | ".") {
+            count("not-pass");
+            return;
+        }
+        let parsed = match parse_symbolic(r.contig, r.pos, r.alt, r.info) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(reason) => {
+                count("unsupported");
+                self.skips.push((format!("{}:{}", r.contig, r.pos), reason));
+                return;
+            }
+        };
+        let (allele, symbolic) = parsed;
+        if symbolic.size < filter.min_size {
+            count("below-size-floor");
+            return;
+        }
+        // The VCF ID is unique per record in gnomAD-SV; it keeps the stable ID
+        // distinct for two records of the same type and size at one position.
+        let mut h = Sha256::new();
+        h.update(r.vcf_id);
+        h.update([0]);
+        h.update(r.alt);
+        let digest = hex(&h.finalize());
+        let base = format!(
+            "{}-{}-{}-{}-{}",
+            r.contig,
+            r.pos,
+            symbolic.class.replace(':', "_"),
+            symbolic.size,
+            &digest[..6]
+        );
+        let n = seen.entry(base.clone()).or_default();
+        *n += 1;
+        let id = if *n == 1 { base } else { format!("{base}.{n}") };
+        count("usable");
+        let mut annotations = parse_annotations(r.info);
+        annotations.insert(STRATUM_KEY.to_owned(), symbolic.class.clone());
+        self.sites.push(Site {
+            id,
+            allele,
+            ref_claim: Vec::new(),
+            genotype: r.genotype,
+            annotations,
+            symbolic: Some(symbolic),
+        });
+    }
+
     /// Turn sites into cases, reporting those outside the scope or disagreeing
     /// with the reference. Sites are validated here so a REF mismatch is a skip
     /// before any simulation is done.
-    pub fn to_cases(&self, sites: &[&Site], reference: &Reference) -> Result<Resolved> {
+    ///
+    /// A symbolic site's sequence is generated here from `seed`, the site and the
+    /// reference alone. `to_cases` of the same sites with the same seed gives the
+    /// same cases, and one site's payload does not depend on the others.
+    pub fn to_cases(&self, sites: &[&Site], reference: &Reference, seed: u64) -> Result<Resolved> {
         let mut out = Resolved::default();
+        let mut resolver = Resolver::new(reference, seed);
         for site in sites {
+            if let Some(symbolic) = &site.symbolic {
+                match resolver.resolve(&site.id, &site.allele, symbolic)? {
+                    Ok(g) => {
+                        let mut annotations = site.annotations.clone();
+                        annotations.insert(STRATUM_KEY.to_owned(), g.stratum);
+                        if g.fallback {
+                            annotations.insert("mei_fallback".to_owned(), "true".to_owned());
+                        }
+                        out.cases.push(Case::new(
+                            site.id.clone(),
+                            g.allele,
+                            CaseSource::KnownSite {
+                                catalog: self.name.clone(),
+                                site_id: site.id.clone(),
+                                input_genotype: site.genotype.clone(),
+                                annotations,
+                                insert: g.insert,
+                            },
+                        ));
+                    }
+                    Err(reason) => out.skips.push((site.id.clone(), reason)),
+                }
+                continue;
+            }
             let a = &site.allele;
             let Some(len) = reference.contig_len(&a.contig) else {
                 out.skips.push((
@@ -210,11 +350,23 @@ impl SiteCatalog {
                     site_id: site.id.clone(),
                     input_genotype: site.genotype.clone(),
                     annotations: site.annotations.clone(),
+                    insert: None,
                 },
             ));
         }
         Ok(out)
     }
+}
+
+/// The fields of a VCF record that `add_symbolic` reads.
+struct Record<'a> {
+    contig: &'a str,
+    pos: u64,
+    vcf_id: &'a str,
+    alt: &'a str,
+    filter: &'a str,
+    info: &'a str,
+    genotype: String,
 }
 
 /// Cases resolved against a reference.
@@ -309,19 +461,37 @@ impl Regions {
     }
 }
 
-/// Type, size-bin lower bound, and size-bin label.
-type Stratum = (SvKind, u64, &'static str);
+/// Symbolic class (empty for explicit alleles), kind, size-bin lower bound and
+/// size-bin label. Explicit alleles order as (kind, size bin), as always.
+type Stratum = (SvKind, String, u64, &'static str);
+
+/// How a limited selection shares its picks among the strata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allocation {
+    /// Proportional for symbolic catalogs, balanced otherwise.
+    #[default]
+    Auto,
+    /// One pick per stratum in turn, so every type and size is equally represented.
+    Balanced,
+    /// Every stratum first gets `floor` picks, then further picks follow the strata's
+    /// populations by the D'Hondt rule. The panel then resembles the catalog (mostly
+    /// deletions, for gnomAD) while keeping every rare type visible.
+    Proportional { floor: usize },
+}
 
 /// How to choose sites deterministically.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
     pub kinds: Option<Vec<SvKind>>,
+    /// Keep only these symbolic classes, such as `DUP` or `INS:ME:ALU`.
+    pub classes: Option<Vec<String>>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     /// Keep the event inside these regions.
     pub regions: Option<Regions>,
     /// Take at most this many, balanced across type and size bins.
     pub limit: Option<usize>,
+    pub allocation: Allocation,
     pub seed: u64,
 }
 
@@ -333,9 +503,16 @@ impl Selection {
         let mut strata: BTreeMap<Stratum, Vec<(String, &'a Site)>> = BTreeMap::new();
         for site in &catalog.sites {
             let a = &site.allele;
-            if self.kinds.as_ref().is_some_and(|k| !k.contains(&a.kind()))
-                || self.min_size.is_some_and(|m| a.size() < m)
-                || self.max_size.is_some_and(|m| a.size() > m)
+            if self
+                .kinds
+                .as_ref()
+                .is_some_and(|k| !k.contains(&site.kind()))
+                || self
+                    .classes
+                    .as_ref()
+                    .is_some_and(|c| !c.iter().any(|c| c == site.class()))
+                || self.min_size.is_some_and(|m| site.size() < m)
+                || self.max_size.is_some_and(|m| site.size() > m)
             {
                 continue;
             }
@@ -350,10 +527,10 @@ impl Selection {
             h.update(self.seed.to_le_bytes());
             let order = hex(&h.finalize());
             // The bin's lower bound orders strata by size within a type.
-            let bin = size_bin(a.size());
-            let lower = bin_lower(a.size());
+            let bin = size_bin(site.size());
+            let lower = bin_lower(site.size());
             strata
-                .entry((a.kind(), lower, bin))
+                .entry((site.kind(), site.class().to_owned(), lower, bin))
                 .or_default()
                 .push((order, site));
         }
@@ -361,22 +538,57 @@ impl Selection {
             v.sort_by(|a, b| a.0.cmp(&b.0));
         }
 
+        let symbolic = catalog.sites.iter().any(|s| s.symbolic.is_some());
+        let allocation = match self.allocation {
+            Allocation::Auto if symbolic => Allocation::Proportional { floor: 2 },
+            Allocation::Auto => Allocation::Balanced,
+            other => other,
+        };
+        let weights: Vec<usize> = strata.values().map(Vec::len).collect();
         let mut lists: Vec<_> = strata.into_values().map(Vec::into_iter).collect();
         let mut sites = Vec::new();
         let limit = self.limit.unwrap_or(usize::MAX);
-        'rounds: loop {
+        let mut taken = vec![0usize; lists.len()];
+        let floor = match allocation {
+            Allocation::Proportional { floor } => floor,
+            _ => usize::MAX,
+        };
+        // Round-robin: all rounds when balanced, `floor` rounds when proportional.
+        'rounds: for _ in 0..floor {
             let mut any = false;
-            for list in &mut lists {
+            for (i, list) in lists.iter_mut().enumerate() {
                 if sites.len() >= limit {
                     break 'rounds;
                 }
                 if let Some((_, s)) = list.next() {
                     sites.push(s);
+                    taken[i] += 1;
                     any = true;
                 }
             }
             if !any {
                 break;
+            }
+        }
+        if matches!(allocation, Allocation::Proportional { .. }) {
+            // D'Hondt: the next pick goes to the stratum with the largest
+            // population per pick already taken. It is house-monotone, so a larger
+            // limit only extends the earlier selection.
+            while sites.len() < limit {
+                let next = (0..lists.len())
+                    .filter(|&i| taken[i] < weights[i])
+                    .max_by(|&a, &b| {
+                        let (qa, qb) = (
+                            weights[a] as u128 * (taken[b] as u128 + 1),
+                            weights[b] as u128 * (taken[a] as u128 + 1),
+                        );
+                        // Ties go to the earlier stratum.
+                        qa.cmp(&qb).then(b.cmp(&a))
+                    });
+                let Some(i) = next else { break };
+                let (_, s) = lists[i].next().expect("stratum has sites left");
+                sites.push(s);
+                taken[i] += 1;
             }
         }
         Selected { sites, outside }
@@ -493,7 +705,7 @@ mod tests {
             let p = write_fasta(dir.path(), "r.fa", &[("c", &seq), ("d", &seq)], 60);
             let r = Reference::open(p).unwrap();
             let sites: Vec<&Site> = c.sites.iter().collect();
-            let resolved = c.to_cases(&sites, &r).unwrap();
+            let resolved = c.to_cases(&sites, &r, 1).unwrap();
             assert_eq!(resolved.cases.len(), 3, "{:?}", resolved.skips);
             resolved
         };
@@ -511,7 +723,7 @@ mod tests {
         let seq = vec![b'C'; 1000];
         let r = Reference::open(write_fasta(dir.path(), "r.fa", &[("c", &seq)], 60)).unwrap();
         let sites: Vec<&Site> = c.sites.iter().collect();
-        let resolved = c.to_cases(&sites, &r).unwrap();
+        let resolved = c.to_cases(&sites, &r, 1).unwrap();
         let labels: Vec<_> = resolved.skips.iter().map(|(_, s)| s.label()).collect();
         assert!(labels.contains(&"ref_mismatch"), "{labels:?}");
         assert!(labels.contains(&"contig_out_of_scope"), "{labels:?}");
@@ -542,6 +754,234 @@ mod tests {
         assert_eq!(pick(10, 1), pick(30, 1)[..10]);
         let small = pick(10, 1).iter().filter(|i| i.contains("-60-")).count();
         assert_eq!(small, 5, "balanced across size bins");
+    }
+
+    fn gnomad_filter() -> CatalogFilter {
+        CatalogFilter {
+            symbolic: true,
+            ..CatalogFilter::default()
+        }
+    }
+
+    /// One gnomAD-style record: REF is `N`, the ALT is symbolic.
+    fn gnomad_line(id: &str, pos: u64, alt: &str, filter: &str, info: &str) -> String {
+        format!("c\t{pos}\t{id}\tN\t{alt}\t999\t{filter}\t{info}\n")
+    }
+
+    fn gnomad_vcf() -> String {
+        [
+            gnomad_line(
+                "d1",
+                5_000,
+                "<DEL>",
+                "PASS",
+                "END=5300;SVLEN=300;SVTYPE=DEL",
+            ),
+            gnomad_line(
+                "d2",
+                6_000,
+                "<DEL>",
+                "LOWQUAL_WHAM_SR_DEL",
+                "END=6300;SVLEN=300",
+            ),
+            gnomad_line("d3", 7_000, "<DEL>", "PASS", "END=7030;SVLEN=30;SVTYPE=DEL"),
+            gnomad_line(
+                "u1",
+                8_000,
+                "<DUP>",
+                "PASS",
+                "END=8200;SVLEN=200;SVTYPE=DUP",
+            ),
+            gnomad_line(
+                "i1",
+                9_000,
+                "<INS:ME:ALU>",
+                "PASS",
+                "END=9050;SVLEN=281;SVTYPE=INS",
+            ),
+            gnomad_line(
+                "i2",
+                10_000,
+                "<INS>",
+                "PASS",
+                "END=10002;SVLEN=90;SVTYPE=INS",
+            ),
+            gnomad_line("b1", 11_000, "<BND>", "PASS", "CHR2=d;END=5;SVTYPE=BND"),
+            gnomad_line(
+                "x1",
+                12_000,
+                "<CPX>",
+                "PASS",
+                "END=12900;SVLEN=900;SVTYPE=CPX",
+            ),
+            gnomad_line(
+                "v1",
+                13_000,
+                "<INV>",
+                "PASS",
+                "END=13500;SVLEN=500;SVTYPE=INV",
+            ),
+            gnomad_line(
+                "n1",
+                14_000,
+                "<CNV>",
+                "PASS",
+                "END=14500;SVLEN=500;SVTYPE=CNV",
+            ),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn symbolic_records_are_off_unless_asked_for() {
+        let c = SiteCatalog::parse(gnomad_vcf().as_bytes(), &CatalogFilter::default()).unwrap();
+        assert!(c.sites.is_empty());
+    }
+
+    #[test]
+    fn gnomad_records_become_sites_and_the_rest_are_counted() {
+        let c = SiteCatalog::parse(gnomad_vcf().as_bytes(), &gnomad_filter()).unwrap();
+        let classes: Vec<_> = c
+            .sites
+            .iter()
+            .map(|s| (s.class(), s.kind(), s.size()))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                ("DEL", SvKind::Del, 300),
+                ("DUP", SvKind::Ins, 200),
+                ("INS:ME:ALU", SvKind::Ins, 281),
+                ("INS", SvKind::Ins, 90),
+            ]
+        );
+        assert!(c.sites[0].id.contains("-DEL-300-") && c.sites[2].id.contains("-INS_ME_ALU-281-"));
+        // Unsupported PASS types are reported skips; non-PASS and tiny records
+        // are only counted.
+        let skips: Vec<_> = c.skips.iter().map(|(_, r)| r.label()).collect();
+        assert_eq!(skips, ["unsupported_allele"; 4]);
+        assert_eq!(c.tally["not-pass DEL"], 1);
+        assert_eq!(c.tally["below-size-floor DEL"], 1);
+        for t in ["BND", "CPX", "INV", "CNV"] {
+            assert_eq!(c.tally[&format!("unsupported {t}")], 1, "{t}");
+        }
+        assert_eq!(c.tally["usable INS:ME:ALU"], 1);
+    }
+
+    #[test]
+    fn gnomad_sites_become_cases_with_payload_sources() {
+        let c = SiteCatalog::parse(gnomad_vcf().as_bytes(), &gnomad_filter()).unwrap();
+        let seq = crate::sim::testing::random_seq(20_000, "gn");
+        let dir = tempfile::tempdir().unwrap();
+        let r = Reference::open(write_fasta(dir.path(), "r.fa", &[("c", &seq)], 60)).unwrap();
+        let sites: Vec<&Site> = c.sites.iter().collect();
+        let a = c.to_cases(&sites, &r, 7).unwrap();
+        assert_eq!(a.cases.len(), 4, "{:?}", a.skips);
+        let b = c.to_cases(&sites, &r, 7).unwrap();
+        assert_eq!(a.cases, b.cases, "same seed, same alleles");
+        assert_ne!(a.cases, c.to_cases(&sites, &r, 8).unwrap().cases);
+
+        let alleles: Vec<_> = a.cases.iter().map(|k| k.allele().unwrap()).collect();
+        assert_eq!((alleles[0].start, alleles[0].end), (5_000, 5_300));
+        // The duplication repeats [POS, END) at POS.
+        assert_eq!((alleles[1].start, alleles[1].end), (8_000, 8_000));
+        assert_eq!(alleles[1].alt, r.fetch("c", 8_000, 8_200).unwrap());
+        assert_eq!(alleles[2].alt.len(), 281);
+        assert_eq!(alleles[3].alt.len(), 90);
+        let strata: Vec<_> = a.cases.iter().map(Case::context_class).collect();
+        assert_eq!(strata[0], "DEL");
+        assert_eq!(strata[1], "DUP");
+        assert!(strata[2].starts_with("INS:ME:ALU/"), "{strata:?}");
+        assert!(strata[3].starts_with("INS/"), "{strata:?}");
+        let CaseSource::KnownSite { insert, .. } = &a.cases[1].source else {
+            panic!()
+        };
+        assert!(matches!(
+            insert,
+            Some(crate::case::InsertSource::TandemDuplication { .. })
+        ));
+        // A payload depends on its own site only, not on which others are present.
+        let alone = c.to_cases(&sites[2..3], &r, 7).unwrap();
+        assert_eq!(alone.cases[0], a.cases[2]);
+    }
+
+    #[test]
+    fn gnomad_case_ids_and_catalog_text_do_not_reach_read_names() {
+        let c = SiteCatalog::parse(gnomad_vcf().as_bytes(), &gnomad_filter()).unwrap();
+        let seq = crate::sim::testing::random_seq(30_000, "gn");
+        let dir = tempfile::tempdir().unwrap();
+        let r = Reference::open(write_fasta(dir.path(), "r.fa", &[("c", &seq)], 60)).unwrap();
+        let sites: Vec<&Site> = c.sites.iter().collect();
+        let profile = crate::sim::testing::small_profile();
+        for case in c.to_cases(&sites, &r, 7).unwrap().cases {
+            let sim = crate::sim::simulate(&case, &r, &profile, 7)
+                .unwrap()
+                .unwrap();
+            for o in sim.origins.iter().take(50) {
+                for needle in [case.id.as_str(), "DUP", "DEL", "INS", "ALU", "gnomAD"] {
+                    assert!(!o.qname.contains(needle), "{} has {needle}", o.qname);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proportional_selection_follows_the_catalog_but_keeps_rare_strata() {
+        let mut text = String::new();
+        // 120 deletions, 20 duplications, 6 Alu insertions, all of one size bin.
+        for i in 0..146u64 {
+            let (alt, info) = match i {
+                0..=119 => ("<DEL>", "END=%END%;SVLEN=120"),
+                120..=139 => ("<DUP>", "END=%END%;SVLEN=120"),
+                _ => ("<INS:ME:ALU>", "SVLEN=290"),
+            };
+            let pos = 3_000 * (i + 1);
+            let info = info.replace("%END%", &(pos + 120).to_string());
+            text += &gnomad_line(&format!("r{i}"), pos, alt, "PASS", &info);
+        }
+        let c = SiteCatalog::parse(text.as_bytes(), &gnomad_filter()).unwrap();
+        let pick = |limit, allocation| {
+            Selection {
+                limit: Some(limit),
+                allocation,
+                seed: 4,
+                ..Selection::default()
+            }
+            .apply(&c)
+            .sites
+            .iter()
+            .map(|s| s.id.clone())
+            .collect::<Vec<_>>()
+        };
+        let count = |ids: &[String], tag: &str| ids.iter().filter(|i| i.contains(tag)).count();
+        let auto = pick(40, Allocation::Auto);
+        assert_eq!(auto, pick(40, Allocation::Proportional { floor: 2 }));
+        let (del, dup, alu) = (
+            count(&auto, "-DEL-"),
+            count(&auto, "-DUP-"),
+            count(&auto, "-INS_ME_ALU-"),
+        );
+        assert_eq!(del + dup + alu, 40);
+        assert!(alu >= 2 && dup >= 2, "floor keeps rare strata: {alu} {dup}");
+        assert!(del > dup && dup > alu, "{del} {dup} {alu}");
+        // Balanced is flat; larger limits extend smaller ones.
+        let flat = pick(18, Allocation::Balanced);
+        assert_eq!(
+            [
+                count(&flat, "-DEL-"),
+                count(&flat, "-DUP-"),
+                count(&flat, "-INS_ME_ALU-")
+            ],
+            [6; 3]
+        );
+        assert_eq!(pick(25, Allocation::Auto), auto[..25]);
+        // Classes filter before allocation.
+        let only = Selection {
+            classes: Some(vec!["DUP".into()]),
+            ..Selection::default()
+        }
+        .apply(&c);
+        assert_eq!(only.sites.len(), 20);
     }
 
     #[test]

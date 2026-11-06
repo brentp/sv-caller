@@ -10,12 +10,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use sv_harness::external::{alignment_digest, name_tag_of};
 use sv_harness::{
-    ArtifactPolicy, BATCH_MANIFEST, BatchEntry, BwaMem3Aligner, BwaOptions, Call, CallKind, Caller,
-    CallerError, CallerInput, CallerOutput, CallerTrace, Case, CatalogFilter, FragmentModel,
-    GeneratorConfig, Harness, InsertMode, MateTags, NaiveCigarCaller, NullCaller, PanelReport,
-    Reference, Region, Regions, RunOptions, SavedCase, ScopeSpec, ScopedReference, Selection,
-    SimProfile, SiteCatalog, SvKind, TracedCandidate, TracedObservation, VcfCaller, assign_batches,
-    generate_cases, inline_case, parse_inline, write_manifest,
+    Allocation, ArtifactPolicy, BATCH_MANIFEST, BatchEntry, BwaMem3Aligner, BwaOptions, Call,
+    CallKind, Caller, CallerError, CallerInput, CallerOutput, CallerTrace, Case, CatalogFilter,
+    FragmentModel, GeneratorConfig, Harness, InsertMode, MateTags, NaiveCigarCaller, NullCaller,
+    PanelReport, Reference, Region, Regions, RunOptions, SavedCase, ScopeSpec, ScopedReference,
+    Selection, SimProfile, SiteCatalog, SvKind, TracedCandidate, TracedObservation, VcfCaller,
+    assign_batches, generate_cases, inline_case, parse_inline, write_manifest,
 };
 
 #[derive(Parser)]
@@ -84,6 +84,13 @@ enum ArtifactArg {
 enum InsertArg {
     Random,
     Copy,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AllocationArg {
+    Auto,
+    Balanced,
+    Proportional,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -157,9 +164,18 @@ struct RunArgs {
     /// How many cases to generate or select.
     #[arg(long)]
     cases: Option<usize>,
-    /// Only these types from `--sites`.
+    /// Only these types from `--sites`. A duplication counts as `INS`.
     #[arg(long, value_delimiter = ',')]
     kinds: Vec<String>,
+    /// Only these symbolic classes from a gnomAD-style `--sites` VCF, such as
+    /// `DEL,DUP,INS,INS:ME:ALU,INS:ME:SVA,INS:ME:LINE1`.
+    #[arg(long, value_delimiter = ',')]
+    classes: Vec<String>,
+    /// How `--cases` is shared among types and sizes. `auto` is proportional to the
+    /// catalog (every stratum keeping at least two) for symbolic catalogs and
+    /// balanced otherwise.
+    #[arg(long, value_enum, default_value = "auto")]
+    allocation: AllocationArg,
 
     #[arg(long, default_value_t = 30.0)]
     depth: f64,
@@ -375,6 +391,7 @@ fn parse_sizes(sizes: Option<&str>) -> BoxResult<Option<(u64, u64)>> {
 }
 
 /// What to run, before the scope is known.
+#[allow(clippy::large_enum_variant)]
 enum Request {
     Sites {
         catalog: SiteCatalog,
@@ -396,6 +413,7 @@ fn parse_request(args: &RunArgs, start: Instant) -> BoxResult<Request> {
         let filter = CatalogFilter {
             contigs,
             min_size: sizes.map_or(u64::from(args.min_sv_len), |s| s.0),
+            symbolic: true,
             ..CatalogFilter::default()
         };
         let catalog = SiteCatalog::load(path, &filter)?;
@@ -407,6 +425,9 @@ fn parse_request(args: &RunArgs, start: Instant) -> BoxResult<Request> {
                 catalog.skips.len()
             ),
         );
+        for (what, n) in &catalog.tally {
+            say(start, format!("    {what}: {n}"));
+        }
         let regions = args.regions.as_ref().map(Regions::load_bed).transpose()?;
         let selection = Selection {
             kinds: (!args.kinds.is_empty())
@@ -416,6 +437,12 @@ fn parse_request(args: &RunArgs, start: Instant) -> BoxResult<Request> {
             max_size: sizes.map(|s| s.1),
             regions,
             limit: args.cases,
+            classes: (!args.classes.is_empty()).then(|| args.classes.clone()),
+            allocation: match args.allocation {
+                AllocationArg::Auto => Allocation::Auto,
+                AllocationArg::Balanced => Allocation::Balanced,
+                AllocationArg::Proportional => Allocation::Proportional { floor: 2 },
+            },
             seed: args.seed,
         };
         return Ok(Request::Sites {
@@ -555,7 +582,7 @@ fn run_scope(
                     .filter(|s| args.scope.contigs != "each" || in_scope(&s.allele.contig))
                     .collect(),
             };
-            let resolved = catalog.to_cases(&sites, scope.reference())?;
+            let resolved = catalog.to_cases(&sites, scope.reference(), args.seed)?;
             skipped.extend(catalog.skips.iter().map(|(id, r)| (id.clone(), r.clone())));
             skipped.extend(selected.outside);
             skipped.extend(resolved.skips);

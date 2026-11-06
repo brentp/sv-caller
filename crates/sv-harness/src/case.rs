@@ -153,6 +153,36 @@ pub enum InsertSource {
         start: u64,
         end: u64,
     },
+    /// A genomic copy of a high-copy interspersed repeat, found by the rule in
+    /// [`crate::gnomad`], standing in for a mobile-element insertion. `family` is
+    /// the label the catalog gave; the copy is not verified to belong to it.
+    MobileElementCopy {
+        family: String,
+        contig: String,
+        start: u64,
+        end: u64,
+        /// The copy is inserted as its reverse complement.
+        reverse: bool,
+    },
+    /// The reference span that a tandem duplication repeats, inserted at its start.
+    TandemDuplication {
+        contig: String,
+        start: u64,
+        end: u64,
+    },
+}
+
+impl InsertSource {
+    /// A stable short label for stratifying results.
+    pub fn label(&self) -> &'static str {
+        match self {
+            InsertSource::Explicit => "explicit",
+            InsertSource::Random => "random",
+            InsertSource::ReferenceCopy { .. } => "ref_copy",
+            InsertSource::MobileElementCopy { .. } => "mei_copy",
+            InsertSource::TandemDuplication { .. } => "tandem_dup",
+        }
+    }
 }
 
 /// Where a case came from.
@@ -165,6 +195,9 @@ pub enum CaseSource {
         site_id: String,
         input_genotype: String,
         annotations: BTreeMap<String, String>,
+        /// How a symbolic record's inserted sequence was generated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        insert: Option<InsertSource>,
     },
     Inline {
         insert: Option<InsertSource>,
@@ -285,6 +318,10 @@ impl Case {
     /// The sequence-context stratum from catalog annotations, for reports.
     pub fn context_class(&self) -> &str {
         if let CaseSource::KnownSite { annotations, .. } = &self.source {
+            // Generated gnomAD alleles carry their own type/payload stratum.
+            if let Some(stratum) = annotations.get(crate::gnomad::STRATUM_KEY) {
+                return stratum;
+            }
             if annotations.contains_key("TRF") {
                 return "tandem";
             }

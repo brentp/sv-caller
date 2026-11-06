@@ -60,6 +60,7 @@ pub mod error;
 pub mod eval;
 pub mod external;
 pub mod generate;
+pub mod gnomad;
 pub mod harness;
 pub mod profile;
 pub mod reference;
@@ -80,7 +81,7 @@ pub use caller::{
 pub use case::{
     Allele, Case, CaseKind, CaseSource, InlineEvent, InsertSource, SvKind, parse_inline,
 };
-pub use catalog::{CatalogFilter, Regions, Selection, Site, SiteCatalog};
+pub use catalog::{Allocation, CatalogFilter, Regions, Selection, Site, SiteCatalog};
 pub use error::{Error, Result, SkipReason};
 pub use eval::{Evaluation, Funnel, MatchClass, MatchRules, Outcome, Signals};
 pub use external::{BATCH_MANIFEST, BatchEntry, VcfCaller, assign_batches, write_manifest};
