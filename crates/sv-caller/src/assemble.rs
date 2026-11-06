@@ -746,11 +746,7 @@ pub struct AlleleFit {
 }
 
 impl<'a> LocusFit<'a> {
-    pub fn new(
-        placed: &[(FragId, &'a [u8])],
-        window: &'a [u8],
-        library: &Library,
-    ) -> Self {
+    pub fn new(placed: &[(FragId, &'a [u8])], window: &'a [u8], library: &Library) -> Self {
         let fit = HaplotypeFit::new(placed, library, HAPLOTYPE_MISMATCH);
         let on_window = fit.on_window(window);
         let no_event = on_window.probabilities.clone();
@@ -821,6 +817,7 @@ impl<'a> LocusFit<'a> {
 /// on one: their best place is elsewhere. Reads that fit `nearby` reference, but not the
 /// window, come from beyond it. A path through them would leave the window and come back,
 /// explaining them with no change to the sample, so they take no part.
+#[allow(clippy::type_complexity)]
 fn locus_reads<'a>(
     held: &'a [(FragId, Cow<'a, [u8]>)],
     from_alternatives: usize,
@@ -886,6 +883,19 @@ pub fn locus_paths(
     config: &Config,
     library: &Library,
 ) -> (Vec<AnchoredPath>, Vec<AnchoredPath>) {
+    // Correct assembly copies only. Paired-read guidance and all allele/support
+    // scoring keep the original reads, including their errors and small variants.
+    let corrected = crate::correction::correct_assembly_reads(placed);
+    let lookup: HashMap<&[u8], &[u8]> = placed
+        .iter()
+        .zip(&corrected)
+        .map(|((_, original), copy)| (*original, copy.as_slice()))
+        .collect();
+    let copies: Vec<&[u8]> = input
+        .iter()
+        .map(|&r| lookup.get(r).copied().unwrap_or(r))
+        .collect();
+    let input = copies.as_slice();
     let params = path_params(config, library);
     let Some(tables) = Tables::new(input, &params) else {
         return Default::default();
@@ -932,6 +942,7 @@ pub struct ScoredPath {
 
 /// Alleles from the anchored search at a region, likeliest first. For analysis; assembly
 /// compares them together with its other alleles.
+#[allow(clippy::too_many_arguments)]
 pub fn scored_paths(
     region: &Region,
     evidence: &Evidence,
@@ -1121,7 +1132,12 @@ pub fn assembled_alleles(
             continue;
         };
         let sequence_storage = region.seqs(evidence);
-        let seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
+        let original = region.fragments(evidence);
+        let corrected = crate::correction::correct_assembly_reads(&original);
+        let mut seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
+        for (seq, copy) in seqs.iter_mut().zip(&corrected) {
+            *seq = copy;
+        }
         let lo = (region.start - config.asm_pad).max(0);
         let window = reference.fetch(
             &contig_name,
@@ -1760,7 +1776,10 @@ mod tests {
         assert_eq!(winner.len(), 1);
         assert_eq!(winner[0].alt, truth.alt);
         assert!(!winner[0].preferring.is_empty());
-        assert!(kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200), "{kept:?}");
+        assert!(
+            kept.iter().all(|a| a.alt.as_ref().unwrap().len() >= 200),
+            "{kept:?}"
+        );
         // With room for more sizes, the wrong one goes on too, ranked below.
         let kept = compare_keeping(&window, reads, found, 2);
         let lead_of = |alt: &Option<Vec<u8>>| kept.iter().find(|a| &a.alt == alt).unwrap().lead;

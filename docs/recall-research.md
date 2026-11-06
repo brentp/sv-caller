@@ -9,10 +9,12 @@ precision. See [experiments.md](experiments.md) for completed experiments.
 
 ## Current position
 
-With the read pool and the genotyper, chr19 / chr20 are at 676 / 569 matched, 655 / 544 known length, 128 / 119
-extra calls, 0 / 0 null calls, and scored precision 84.08% / 82.70%, against Manta's 291 / 247 matched and 83.38% /
-87.28%. Across both contigs, ours is 83.45% (1,245 matched, 247 extra) and Manta's 85.13% (538 matched, 94 extra). The
-goal is to keep raising recall and to reach Manta's precision.
+Clean panels, chr19 / chr20: recall 74.60% / 77.06%, precision 88.16% / 87.78%, against Manta's 29.45% / 30.80% and 83.38% /
+87.28%, with 4 / 2 Manta-only events. Stress panels of 120 events, with errors and background SNPs and indels: recall 54.17% /
+72.50%, precision 67.71% / 79.82%, against Manta's 29.17% / 30.00% and 81.40% / 90.00%, with 2 / 2 Manta-only events. Clean precision
+has reached Manta's. **The open gap is precision under stress**, which is closer to real reads.
+
+**Every null call under stress has been a large replacement with a small net change**, such as 2,956 bases replaced by 2,903.
 
 **Most extra calls are wrong alleles at real events, not calls in empty regions.** On the panel before
 the read pool, 137 of 206 chr19 extra calls sat at events with no match, so each counted as both a miss
@@ -33,11 +35,10 @@ because the copies at both edges are nearly identical.
 
 ## Avenues being tested
 
-- **Discovery from novel long k-mers:** activate loci and seed walks from k-mers absent from the local
-  reference. Only reads with a difference from the reference can have them, which may keep this cheap.
-- **Reference-anchored best paths:** greedy walks can leave the true path at any branch and end anywhere. GATK
-  HaplotypeCaller's approach, the k-best paths between reference anchors, gives whole haplotypes. Tandem copy
-  number is a cycle count in such a graph.
+- **Decomposing replacement alleles** into their minimal edits, and a no-SV haplotype that keeps background differences.
+- **Call-level filtering:** hard filters and a compact model over per-call features, as in Manta, dysgu and SurVIndel2.
+- **Large tandem duplications.** On gnomAD locations with background stress, we find 1 and 2 of 15 duplications at 5-50 kb,
+  where Manta finds 12 of 15 on both contigs, and almost all Manta-only events there are duplications. GIAB's panel holds few.
 
 ## Avenues not yet tested
 

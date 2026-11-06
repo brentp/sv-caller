@@ -242,6 +242,7 @@ impl From<HapMap> for OriginMap {
 /// Draw sites in reference coordinates on independent streams. Indels overlapping
 /// the target footprint are omitted in both event and null to avoid ambiguous
 /// composition of overlapping alleles; immediately adjacent indels are allowed.
+#[allow(clippy::too_many_arguments)]
 fn with_background_indels(
     reference: &[u8],
     snps: &[u8],
@@ -319,10 +320,11 @@ fn with_background_indels(
     }
     let boundary = |r: u64| -> u64 {
         for &(h, n, origin) in &pieces {
-            if let Some(o) = origin {
-                if r >= o && r <= o + n {
-                    return h + r - o;
-                }
+            if let Some(o) = origin
+                && r >= o
+                && r <= o + n
+            {
+                return h + r - o;
             }
         }
         seq.len() as u64

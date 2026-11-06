@@ -44,3 +44,5 @@ pub fn call_records<'a>(
     }
     call_evidence(extractor.finish(), contigs, reference, config, library)
 }
+
+mod correction;

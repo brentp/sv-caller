@@ -23,21 +23,27 @@ unresolved clip flanks, and sequence-supported junction confidence. The configur
 minimum remains 50 bp by default. A separate, explicitly configured 20–49 bp lane is
 now available; its results and stricter matching rules are in small-variants.md.
 
-| Measure | chr19 (development) | chr20 (held out) |
-|---|---|---|
-| Matched | 676 of 988 (68.4%) | 569 of 802 (70.9%) |
-| Matches with known length | 655 | 544 |
-| Exact matches | 639 | 521 |
-| Extra calls in events | 128 | 119 |
-| Extra calls in nulls | 0 | 0 |
-| Scored precision | 84.08% | 82.70% |
-| Manta matched | 291 | 247 |
-| Manta scored precision | 83.38% | 87.28% |
-| Manta matches retained | 286/291 (98.3%) | 246/247 (99.6%) |
-| Manta resolved matches retained with length | 259/260 (99.6%) | 222/224 (99.1%) |
+| Panel | Measure | chr19 (development) | chr20 (held out) |
+|---|---|---|---|
+| Clean, all events | Recall | 737 of 988 (74.60%) | 618 of 802 (77.06%) |
+| | Known length | 712 | 594 |
+| | Extra / null calls | 99 / 0 | 86 / 0 |
+| | Precision | 88.16% | 87.78% |
+| | Manta recall, precision | 29.45%, 83.38% | 30.80%, 87.28% |
+| | Manta-only events | 4 | 2 |
+| Stress, 120 events | Recall | 65 (54.17%) | 87 (72.50%) |
+| | Known length | 60 | 79 |
+| | Extra / null calls | 29 / 2 | 20 / 2 |
+| | Precision | 67.71% | 79.82% |
+| | Manta recall, precision | 29.17%, 81.40% | 30.00%, 90.00% |
+| | Manta-only events | 2 | 2 |
 
-Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 676 on chr19 and 267 to 569
-on chr20. Extra event calls fall from 257 to 128 and from 201 to 119. Similar results across
+The stress panel adds 0.005 base errors, 0.001 heterozygous SNPs and 0.0002 small indels, and is closer to real
+reads. On clean reads this caller matches Manta's precision at more than twice its recall. Under stress it keeps
+the recall lead and loses precision, which is the main open problem.
+
+Relative to Milestone 1 (13b4b58), clean primary matches rise from 321 to 737 on chr19 and 267 to 618
+on chr20. Extra event calls fall from 257 to 99 and from 201 to 86. Similar results across
 contigs are encouraging, but do not establish performance on other samples or real reads. Open
 problems and research directions are in [recall-research.md](recall-research.md).
 
@@ -1182,3 +1188,35 @@ This checkpoint leaves the default caller unchanged. The 74% recall / 87% precis
 target remains open. The background-indel simulator is retained as the validation
 foundation. Matched chr20 Manta stress40 comparison: 11/40 matches, one event extra,
 zero nulls, 91.67% precision; one Manta-only match versus the baseline caller.
+
+### Read correction for assembly
+
+`correction.rs` corrects isolated substitutions in copies of reads used only for assembly, where a 31-mer seen in
+one fragment has a one-base neighbour seen in at least three. Likelihoods, support, placement and allele scoring keep the
+original reads. Under errors and background variants, exact k-mer graphs otherwise lose paths.
+
+| | Recall | Known | Extra | Null | Precision | Manta-only |
+|---|---|---|---|---|---|---|
+| Stress chr19, before | 63 (52.50%) | 54 | 39 | 3 | 60.00% | 4 |
+| Stress chr19, after | 65 (54.17%) | 60 | 29 | 2 | 67.71% | 2 |
+| Stress chr20, before | 83 (69.17%) | 75 | 22 | 1 | 78.30% | 2 |
+| Stress chr20, after | 87 (72.50%) | 79 | 20 | 2 | 79.82% | 2 |
+| Clean chr19, before | 717 (72.57%) | 694 | 101 | 0 | 87.65% | 6 |
+| Clean chr19, after | 737 (74.60%) | 712 | 99 | 0 | 88.16% | 4 |
+| Clean chr20, before | 608 (75.81%) | 587 | 93 | 0 | 86.73% | 3 |
+| Clean chr20, after | 618 (77.06%) | 594 | 86 | 0 | 87.78% | 2 |
+
+Manta on stress: 35 (29.17%) and 36 (30.00%), precision 81.40% and 90.00%. Clean: 291 (29.45%) and 247 (30.80%), 83.38% and
+87.28%. Stress panels are small, about +/- 4 points on recall. Chr20's null calls rise by one, in the same null window.
+Reported clean results come from a build of the same patch before lint-only changes; stress results were rebuilt and rerun.
+
+### Not adopted this round
+
+- **Later anchored-paths version** (`is_background` replaces a size test, and a likeliest-size change): clean reached 735 / 617
+  matched at 87.29% / 87.27%, but stress fell to 62 / 80 matched at 54.39% / 70.80% with 6 / 7 null calls. A
+  mismatch-tolerant comparison helps on clean reads and hurts with real background variation. Judge on stress first.
+- **Discovery from novel long k-mers**: an 81-mer absent from the local reference, in at least 3 fragments, activates loci
+  and seeds walks. Against the genotyper baseline: 676 / 569 to 690 / 575 matched, 655 / 544 to 670 / 551 known length, 128 /
+  119 to 131 / 121 extra, precision flat. It holds 97% of null-case reads and implies about 800,000 loci genome-wide, so it can't
+  run at that scale as designed. It adds one null call under SNP stress. Of 296 misses at that point, 255 never had the true size
+  proposed.
