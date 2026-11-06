@@ -712,3 +712,30 @@ The main reports are under `.sv-harness/reports/assembly-ideas/chr19/` in
 `.sv-harness/reports/recovered-round2-small/chr19/precision` and `competitor`.
 Runs overlapped other work, so their wall times are not a controlled runtime
 comparison. No matching or informative-fragment definition changed.
+
+### Evaluate repeat expansions despite an overlapping candidate
+
+An opt-in repeat-discovery experiment removed the blanket rule that skips a
+repeat whenever a precise, supported candidate overlaps it. That candidate can
+have the wrong copy count, so the hypothesis was that independently scoring
+repeat alternatives might recover it. Existing junction, read and span filters
+were retained; default calling without repeat discovery was unchanged.
+
+Rejected on chr19. At span LLR 10.8, both old and experimental implementations
+produced 581 primary / 519 resolved matches, 204 event-window extras and no
+calls in 988 null windows. Each lost one previous primary/resolved match and
+gained one different match, with one case adding an extra and one removing one.
+At LLR 0, both produced 584 / 522, 204 extras and 0/988 nulls, with the same
+one-for-one match and extra-count substitutions. No held-out result is claimed
+and no production change is kept: the additional search did not improve either
+development profile and can change the selected representative. The 71
+potentially blocked repeat misses in an older audit were an opportunity estimate,
+not a prediction for the current caller.
+
+The experimental harness SHA256 was
+`cffbfe472f2829c110ccea669923e5d3d5e11aa2f090e909f415b78fe4a37dfb`.
+Reports are under `.sv-harness/reports/repeat-competition/chr19/{strict,recall}`;
+their respective reference reports are under
+`.sv-harness/reports/discovery-frontier/chr19/{strict,recall}`. The experimental
+runs used two threads and overlapped other workloads; the older reference used
+three threads, so their elapsed times are not a controlled runtime comparison.
