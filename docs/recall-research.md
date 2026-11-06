@@ -1,0 +1,69 @@
+# Recall and specificity research
+
+This is a record of hypotheses, not a claim that they improve the caller. The
+caller must discover signals without truth or case-specific coordinates. Tune
+using chr19 only, validate on chr20 aggregate results, and report length-resolved
+matches, extra calls, null windows and lost baseline matches. A simulated panel
+with isolated events and an incomplete reference index cannot establish real-genome
+precision. See [experiments.md](experiments.md) for completed experiments.
+
+## Evidence from the development panel
+
+Earlier chr19 analysis found 80% of misses in annotated tandem repeats, compared
+with 71% of all events. Repeat-rich events can align across the change with a few
+mismatches rather than an explicit split. Most wrong-sized extra calls also occur
+in repeat contexts, so lowering a discovery threshold alone can amplify ambiguous
+copy-count hypotheses. These figures describe the recorded prior baseline, not a
+new truth set. See the repeat and hidden-split sections of experiments.md.
+
+In the current chr19 large-event report, among 86 insertions of 1–5 kb, 33 have a
+primary match but 32 of those have unknown length; of 29 insertions at least 5 kb,
+seven primary matches all have unknown length. This is an allele-resolution gap,
+not evidence that those unknown-length calls have been resolved. Existing global
+XA/MAPQ 0 and rescue pools hold many candidate interior sequences, but recruitment
+must avoid duplicated fragment support, bound memory and handle ambiguous paths;
+see [long-allele-recruitment.md](long-allele-recruitment.md).
+
+## Methods worth investigating
+
+- [SvABA](https://genome.cshlp.org/content/28/4/581) combines local assembly
+  of anomalous reads with read-to-contig versus reference alignment, and keeps
+  ambiguous candidate alignments in an unfiltered output. It uses coverage and
+  repeat-aware checks when assessing candidate indels. Possible experiments here
+  include extra bounded signal-seeded graph walks and reporting independent
+  read-to-contig support; existing graph and read-balance tests must still apply.
+- [SurVIndel2](https://www.nature.com/articles/s41467-024-53087-7) investigates
+  hidden split reads in repeat-associated CNVs. This caller already implements a
+  related two-diagonal diagnostic; previous broadening added many wrong-sized
+  repeat alleles, so the question is how to localize and distinguish competing
+  copy counts, not merely how to emit more proposals.
+- [ExpansionHunter Denovo](https://pmc.ncbi.nlm.nih.gov/articles/PMC7187524/)
+  uses in-repeat reads and their anchored mates to locate repeat expansions. Its
+  evidence suggests a bounded mate/sequence recruitment experiment for long
+  repeats, but in-repeat counts need localization, locus ambiguity and coverage
+  modeling; they do not by themselves establish an exact SV allele.
+
+Potential safeguards include counting independent fragments instead of repeated
+k-mer occurrences, retaining alternative candidates as explicitly filtered
+hypotheses, requiring ALT-versus-reference evidence at junctions, and testing
+against background variants. None is assumed to work without a complete panel
+comparison and an evaluation of the calls it removes.
+
+## Background-indel stress test audit
+
+An older, unmerged delegate experiment reported many null-window calls with
+background small indels. Its throwaway simulator is **not a reliable origin-aware
+benchmark**: it inserts/deletes sequence and then pads or truncates while retaining
+the old identity/single-event coordinate mapping and footprints; event and null
+haplotype B can receive different background draws because the event interval is
+skipped; the two haplotypes receive independent edits rather than a single phased
+heterozygous set. Therefore its reported funnels, matched and resolved counts,
+and paired comparisons cannot be interpreted as caller performance. Its raw
+null-call rate is specific to that distorted synthetic model, not a real-world
+FPR. Do not use it to choose a filter or threshold.
+
+A usable background-indel model needs a coordinate-preserving piecewise mapping
+from each mutated haplotype back to the reference, a shared phased edit set for
+each event/null pair, explicit handling of edits overlapping the target allele,
+and tests of fragment origins on both sides of each insertion/deletion. Until
+then, the committed SNP-only background simulation is the supported stress model.

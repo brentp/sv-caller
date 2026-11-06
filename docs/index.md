@@ -20,6 +20,7 @@ caller release.**
 | [implementation-plan.md](implementation-plan.md) | Small end-to-end milestones, acceptance criteria, and benchmark-driven extensions |
 | [discovery-filtering.md](discovery-filtering.md) | Opt-in repeat discovery, span evidence, filter thresholds and replay |
 | [looped-contigs.md](looped-contigs.md) | Optional rejection of looped assembly walks and measured sensitivity–precision tradeoffs |
+| [recall-research.md](recall-research.md) | Repeat-associated recall gaps, literature and current hypotheses |
 | [long-allele-recruitment.md](long-allele-recruitment.md) | Long-insertion read-recruitment audit and bounded next experiment |
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
