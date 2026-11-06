@@ -758,3 +758,30 @@ respective frozen unconditional experiment and previous default. Full details,
 individual panel totals, limitations, hashes, and report paths are in
 [looped-contigs.md](looped-contigs.md). Concurrent runs do not establish a
 runtime comparison. No individual held-out outcomes guided the change.
+
+### Count each k-mer once per input read in assembly
+
+A de Bruijn k-mer's minimum count currently counts occurrences, so a repeat
+inside one read can contribute more than once. An experiment counted a k-mer at
+most once per read; the existing second-read support threshold and graph walking
+were unchanged. A focused test verifies that a single repetitive read no longer
+meets a two-read threshold. This is still per read, not per fragment, because
+the assembly input does not preserve fragment identity.
+
+Rejected as a general change. On the chr19 >=50 bp panel, 580 primary / 518
+resolved matches and 204 extras became 576 / 513 and 216 extras; 574/580 old
+primary and 512/518 resolved matches were retained, with two primary gains and
+six losses. Null calls stayed 0/988. This degraded scored precision from 73.98%
+to 72.73%. On the 20–49 bp panels chr19 improved from 211 to 212 resolved with
+17 extras, while held-out chr20 retained 208 resolved and decreased extras from
+29 to 28; nulls remained 0/480. The mixed results do not justify a size-specific
+switch selected to fit these panels, nor do they invalidate independent-fragment
+graph support as a separate future hypothesis.
+
+Frozen experimental harness SHA256:
+`afbcad60fd7826ba1b61605c2212dd8339ae5ecfa0ce4065b4af2ad575869088`.
+Reports are `.sv-harness/reports/assembly-ideas/chr19/unique-read` and
+`.sv-harness/reports/recovered-round2-small/{chr19,chr20}/unique-read`.
+Runs overlapped other workloads, so timing comparisons are not controlled. No
+large chr20 run was used after the chr19 regression, and matching rules and
+informative-fragment definitions remained fixed.
