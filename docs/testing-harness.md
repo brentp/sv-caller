@@ -107,7 +107,8 @@ whole-genome haplotypes; it is a controlled stress test, not a real sample model
 insertion bases are random. Sites and alleles use dedicated seeded streams.
 Event/null pairs share the same edits. Indels overlapping the target reference
 footprint or its breakpoint are omitted in both, avoiding ambiguous composition;
-adjacent indels are allowed. This does not test indels inside an SV payload.
+indels elsewhere in the flanks are allowed. Edits touching a target boundary
+are also omitted. This does not test indels inside an SV payload.
 
 A piecewise haplotype-to-reference origin map tracks reference segments and
 inserted bases. Target footprints shift with upstream edits; background junctions

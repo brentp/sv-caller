@@ -1141,3 +1141,26 @@ but chr20 precision remains 0.55 points lower and real-genome parity is unproven
 Next: diagnose development-contig proposal failures in repeats, and test compound
 alleles/background variation before claiming general precision parity. Novel-kmer
 proposal discovery remains a separate unadopted experiment.
+
+
+### Background-variation validation exposes a precision gap (2026-11-06)
+
+Committed e0c05cb adds a phased 1–5 bp background-indel stress model with correct
+piecewise origins and zero-rate compatibility; 100 harness tests pass. No caller
+change was adopted. The 240-event chr19 control versus error 0.005 + SNP 0.001
+stress changes matches 159→147 and precision 78.33%→76.17% (Manta 83.13%, six
+Manta-only events); null calls 0→1. Full stress wall 942 s: subsequent discovery
+panels use 40 cases, retaining full evaluations only for confirmation.
+
+On the same 40 chr19 IDs: control 24 matches/72.73% precision; error+SNP 21/70.00%;
+adding indels at 0.0002 gives 20/54.05%, with one null false call. Matched Manta
+indel stress: 10 matches/76.92%, no nulls, zero Manta-only events. Chr20 aggregate
+control→indel stress: 27→24 matches, 77.14%→61.54% precision, nulls 0→1.
+The original clean-background Manta precision parity does not establish robustness.
+
+A gap-tolerant placement prototype failed cached/full haplotype probability
+consistency and was removed. Priorities are a no-SV haplotype preserving small
+background variants, consistent gapped read placements, and avoiding combinatorial
+small-variant paths. See `docs/generalization-study.md` for methods, retained reports,
+limits and full results; `docs/manta-misses-generalization.md` records original
+Manta-only development failures (five candidate-stage deletions, one recruitment miss).
