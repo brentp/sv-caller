@@ -14,7 +14,7 @@ and the new 20–29, 30–39 and 40–49 bp bins, plus their matching nulls.
 ```bash
 export CXX=clang++-18 CC=clang-18
 export BWA_MEM3_BIN="$PWD/.sv-harness/tools/bin/bwa-mem3"
-cargo build --workspace
+scripts/build-isolated.sh
 
 PANEL=(--reference "$REF" --sites "$SITES" --regions "$BED"
        --contigs "$CONTIG" --sizes 20-49 --cases 240 --kinds DEL,INS
@@ -65,7 +65,7 @@ large-variant results. Use separate export directories for separate lanes.
 As in the large lane, these are isolated simulations with no background variants.
 Neither clean nulls nor high scored precision establish real-data specificity.
 
-## Measured Pilot Results
+## Earlier Pilot Results
 
 | Metric | Caller at 20 bp | Manta at 20 bp |
 |---|---:|---:|
@@ -78,10 +78,10 @@ Neither clean nulls nor high scored precision establish real-data specificity.
 | Excluded edge/outside calls | 5 | 0 |
 
 The caller has 211/240 matches on chr19 and 209/240 on chr20, with 16/25 extras.
-Manta has 159/240 and 164/240, with 4/9 extras. Thus the current implementation is
-more sensitive on these simulations while Manta is more specific.
+Manta has 159/240 and 164/240, with 4/9 extras. In that pilot, the caller was
+more sensitive on these simulations while Manta was more specific.
 
-Applying the current caller's default 50 bp minimum to these same small cases yields
+Applying that caller's default 50 bp minimum to these same small cases yields
 zero length-resolved matches. Its 69 nominal matches are all unknown-length,
 position-only insertions; that is not evidence it describes 20–49 bp alleles.
 At 20 bp, 419 cases have a resolved allele (87.29% of events), versus Manta's
@@ -93,3 +93,20 @@ input selection, seed and strict matching rules. Manta calls are bound to the ex
 reports are under `.sv-harness/reports/small-20-49-strict/`; aggregate measurements
 are in sensitivity-specificity-results.json. Individual held-out failures were
 not inspected or used to select a calling rule.
+
+## Current default after read-balance filtering
+
+The later read-balance caller was measured on the same panels in
+`.sv-harness/reports/recovered-round2-small/{chr19,chr20}/precision/`.
+It has 211 and 208 primary matches respectively; all 419 are length-resolved
+(412 exact, seven equivalent). It has 17 and 29 non-edge event-window extra
+calls and no calls in 480 reference-only windows. The combined scored precision
+is 419 / (419 + 46), or 90.11%. Manta's unchanged result is 323 resolved matches,
+13 extras, and zero calls in 480 null windows, for 96.13% scored precision.
+The table above describes an earlier binary, not this current default.
+
+Of the 29 missed chr19 events, 24 first fail at the aligner-signal stage.
+This points to missing or misaligned evidence as a development direction; the
+funnel identifies where the current diagnostic loses signal, not necessarily the
+underlying biological cause. No individual chr20 outcomes were used for tuning.
+The current result remains simulated and does not establish real-data precision.
