@@ -139,6 +139,7 @@ fn a_correct_call_matches_even_with_lost_alignments() {
             inserted_len: None,
             support: Some(9),
             repeat_span_log_likelihood: None,
+            alt_fit: None,
             filters: vec![],
         }),
     };
@@ -215,6 +216,7 @@ fn comparison_baseline(dir: &std::path::Path) -> sv_harness::PanelReport {
                 inserted_len: Some(80),
                 support: Some(9),
                 repeat_span_log_likelihood: None,
+                alt_fit: None,
                 filters: vec![],
             }),
         },

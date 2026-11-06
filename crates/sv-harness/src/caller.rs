@@ -68,6 +68,14 @@ impl CallKind {
     }
 }
 
+/// Uncalibrated evidence from the caller's fit test of its chosen complete allele.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallAltFit {
+    pub fragments: u32,
+    pub penalty: u32,
+    pub method: String,
+}
+
 /// One call. Coordinates are 0-based half-open, like an allele: reference
 /// `[start, end)` is replaced. An insertion has `start == end`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +95,9 @@ pub struct Call {
     /// Signed fragment-span evidence for a repeat allele, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_span_log_likelihood: Option<f64>,
+    /// Raw, method-dependent fit evidence; absent for untested/withheld alleles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_fit: Option<CallAltFit>,
     /// Empty means PASS. A filtered call is kept to attribute misses.
     pub filters: Vec<String>,
 }
@@ -332,9 +343,32 @@ impl Caller for NaiveCigarCaller {
                 inserted_len: (!first.is_del).then_some(u64::from(len)),
                 support: Some(support),
                 repeat_span_log_likelihood: None,
+                alt_fit: None,
                 filters,
             });
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod alt_fit_serialization_tests {
+    use super::*;
+
+    #[test]
+    fn old_calls_load_and_fit_roundtrips_when_present() {
+        let legacy = serde_json::json!({
+            "contig": "c", "start": 20, "end": 40, "kind": "DEL",
+            "inserted_len": null, "support": 3, "filters": []
+        });
+        let mut call: Call = serde_json::from_value(legacy).unwrap();
+        assert!(call.alt_fit.is_none());
+        call.alt_fit = Some(CallAltFit {
+            fragments: 3,
+            penalty: 2,
+            method: "ANCHORED".to_owned(),
+        });
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!(serde_json::from_value::<Call>(json).unwrap(), call);
     }
 }

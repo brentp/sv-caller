@@ -22,6 +22,7 @@ caller release.**
 | [looped-contigs.md](looped-contigs.md) | Optional rejection of looped assembly walks and measured sensitivity–precision tradeoffs |
 | [recall-research.md](recall-research.md) | Repeat-associated recall gaps, literature and current hypotheses |
 | [long-allele-recruitment.md](long-allele-recruitment.md) | Long-insertion read-recruitment audit and bounded next experiment |
+| [allele-fit-evidence.md](allele-fit-evidence.md) | Method-labeled advisory ALT fit evidence, interpretation and development audit |
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |

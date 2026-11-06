@@ -785,3 +785,58 @@ Reports are `.sv-harness/reports/assembly-ideas/chr19/unique-read` and
 Runs overlapped other workloads, so timing comparisons are not controlled. No
 large chr20 run was used after the chr19 regression, and matching rules and
 informative-fragment definitions remained fixed.
+
+### Distinct signal-seeding experiments and reproducibility audit
+
+Two different assembly algorithms were incorrectly treated as the same experiment
+in an earlier handoff. The first preserves ordinary graphs and adds a separate
+walk per k from signal k-mers absent from local reference (4,096-seed cap); the
+second replaces seed ranking within the original contig budget using per-fragment
+signal enrichment. A replay of the second does not reproduce the first algorithm.
+
+The first frozen executable, SHA256 prefix `fb7f6ff2`, reports 586 primary
+matches and 214 extras on chr19. The second, `5c1b14a6`, reports 566 and 252,
+reproduced twice. Their exposed caller parameters, simulation profile, scope and
+seed agree, while their executable hashes differ. Their matched sets contain
+25 first-only and five second-only cases. This proves that the reported results
+came from different executables; it does not prove a shared-target or stale-build
+failure. The two source patches are saved in `/tmp/assembly-recall-new.patch`
+and `/tmp/sv-enrichment-handoff.patch` during this research session. Rebuild each
+exact source separately before attributing a result or adopting a change.
+
+The second algorithm's chr20 aggregate was 479 primary matches and 224 extras;
+with loop rejection it was 476 and 185. It remains unadopted. A new isolated
+baseline and exact additional-walk implementation are being measured; their
+results must be logged separately from either historical executable.
+
+### Advisory allele-fit evidence
+
+The working tree adds the method-labeled raw `AltFit { fragments, penalty, method }`
+evidence to VCF and harness reports. A complete chr19 diagnostic run retains
+580 primary / 518 resolved matches, 204 extras and 0/988 null windows with calls,
+matching the default baseline. All complete-allele evidence in that run is
+ANCHORED. Resolved deletion support quartiles are 7/10/13 versus 4/6/9 for extras;
+resolved insertion support is 11/14/18 versus 5/7/13 for extras. Raw penalty
+medians overlap substantially, so no mismatch cutoff is justified. All 62
+unknown-length matched insertions and 40 extra insertions lack complete-allele
+fit evidence. Penalties can sum both mates while support counts fragments; the
+ratio is not a calibrated per-fragment error rate. This is instrumentation,
+not a performance improvement or an adopted filtering threshold.
+
+### Further research directions
+
+[GRIDSS2](https://pmc.ncbi.nlm.nih.gov/articles/PMC8274009/) tracks assembly
+support along the contig and requires fragment evidence to extend beyond
+breakpoint homology. That suggests a read-backed contig-path check here, provided
+it preserves mate identity and does not mistake local repeat placements for
+independent bridges. [SvABA](https://pmc.ncbi.nlm.nih.gov/articles/PMC5880247/)
+compares reads against both assembled contigs and reference and extends required
+overhang through simple repeats. This motivates retesting the existing WFA
+ALT-versus-REF scorer and developing repeat-aware junction evidence.
+[Manta's methods](https://github.com/Illumina/manta/blob/master/docs/methods/primary/methods.tex)
+combine independent fragment evidence in genotype likelihoods after candidate
+discovery and assembly. Pair-only hypotheses and depth-assisted localization
+remain possible experiments, but earlier tests here lost specificity or lacked
+strict breakpoint/allele accuracy; they should not be called successes without
+new measurements. Missing RepeatMasker annotation does not imply a nonrepetitive
+locus, and an insertion's zero reference span does not imply zero allele size.

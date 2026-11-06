@@ -26,6 +26,35 @@ pub enum Kind {
     Unresolved,
 }
 
+/// How the retained alternate-allele fit evidence was calculated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AltFitMethod {
+    /// Ungapped reads anchored at a called junction; penalty is mismatch count.
+    Anchored,
+    /// Gapped read-to-allele scores; penalty is each supporting score divided by four.
+    AlleleWfa,
+    /// Repeat-expansion scoring; penalty is WFA score divided by four per supporting read.
+    RepeatWfa,
+}
+
+impl AltFitMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anchored => "ANCHORED",
+            Self::AlleleWfa => "ALLELE_WFA",
+            Self::RepeatWfa => "REPEAT_WFA",
+        }
+    }
+}
+
+/// Raw evidence for one chosen complete allele, not a calibrated confidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AltFit {
+    pub fragments: u32,
+    pub penalty: u32,
+    pub method: AltFitMethod,
+}
+
 /// One candidate and its supporting fragments. Unresolved candidates stay here for
 /// inspection even though they produce no call.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,10 +72,12 @@ pub struct Candidate {
     pub fragments: BTreeSet<FragId>,
     pub sources: BTreeMap<Source, u32>,
     pub precise: bool,
-    /// Fragments preferring this allele to the reference. `None` if untested.
+    /// Fragments credited by the configured allele-fit test; `None` if untested.
     pub alt_support: Option<u32>,
-    /// Mismatches over the reads counted in `alt_support`.
+    /// Method-specific raw fit penalty over the reads credited by `alt_support`.
     pub alt_mismatches: u32,
+    /// Which fit test produced these values; absent for untested hypotheses.
+    pub alt_fit_method: Option<AltFitMethod>,
     /// Proposed by assembly rather than by a read's own alignment.
     pub assembled: bool,
     /// Fragment-span log likelihood ratio for a repeat-derived proposal, not a probability.
@@ -70,10 +101,24 @@ impl Candidate {
             precise: false,
             alt_support: None,
             alt_mismatches: 0,
+            alt_fit_method: None,
             assembled: false,
             repeat_span_log_likelihood: None,
             filters: Vec::new(),
         }
+    }
+
+    /// Only expose fit for the complete allele that was tested. A later span or
+    /// read-balance veto may have withheld an insertion's sequence and length.
+    fn alt_fit(&self) -> Option<AltFit> {
+        if self.kind == Kind::Ins && self.seq.is_none() {
+            return None;
+        }
+        Some(AltFit {
+            fragments: self.alt_support?,
+            penalty: self.alt_mismatches,
+            method: self.alt_fit_method?,
+        })
     }
 
     fn add(&mut self, frag: FragId, source: Source) {
@@ -98,6 +143,8 @@ pub struct SvCall {
     pub precise: bool,
     /// Fragment-span log likelihood ratio for a repeat-derived proposal, not a probability.
     pub repeat_span_log_likelihood: Option<f64>,
+    /// Advisory raw fit of the selected, still-complete allele.
+    pub alt_fit: Option<AltFit>,
     pub filters: Vec<&'static str>,
 }
 
@@ -233,6 +280,11 @@ pub fn call_evidence(
         if let Some(fit) = fit {
             c.alt_support = Some(fit.fragments.len() as u32);
             c.alt_mismatches = fit.mismatches;
+            c.alt_fit_method = Some(if config.score_alleles {
+                AltFitMethod::AlleleWfa
+            } else {
+                AltFitMethod::Anchored
+            });
             // An assembled allele has no evidence of its own but the reads that fit it.
             if c.assembled {
                 for &f in &fit.fragments {
@@ -348,6 +400,7 @@ pub fn call_evidence(
             sources: c.sources.clone(),
             precise: c.precise,
             repeat_span_log_likelihood: c.repeat_span_log_likelihood,
+            alt_fit: c.alt_fit(),
             filters: c.filters.clone(),
         });
     }
@@ -1493,6 +1546,28 @@ mod tests {
         check(Kind::Ins, 1000, 1020, None, Some(vec![b'A'; 119]), true);
         check(Kind::Ins, 1000, 1020, None, Some(vec![b'A'; 120]), false);
         check(Kind::Ins, 1000, 1000, None, None, false);
+    }
+
+    #[test]
+    fn advisory_fit_requires_method_and_a_still_complete_allele() {
+        let mut c = Candidate::new(Kind::Ins, 0, 10, 10);
+        c.seq = Some(b"ACGT".to_vec());
+        c.alt_support = Some(3);
+        c.alt_mismatches = 2;
+        assert_eq!(c.alt_fit(), None); // Unspecified scoring method is not interpretable.
+        c.alt_fit_method = Some(AltFitMethod::Anchored);
+        assert_eq!(
+            c.alt_fit(),
+            Some(AltFit {
+                fragments: 3,
+                penalty: 2,
+                method: AltFitMethod::Anchored
+            })
+        );
+        c.seq = None; // Simulates a downstream insertion-length veto.
+        assert_eq!(c.alt_fit(), None);
+        c.kind = Kind::Del; // A pure deletion's absent replacement sequence is valid.
+        assert_eq!(c.alt_fit().unwrap().fragments, 3);
     }
 
     #[test]

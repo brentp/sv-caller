@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::allele::{MISMATCH, ReadScorer};
 use crate::assemble::reverse_complement;
-use crate::calling::{Candidate, Kind};
+use crate::calling::{AltFitMethod, Candidate, Kind};
 use crate::config::{Config, Library};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Source};
@@ -595,6 +595,7 @@ pub fn expanded_alleles(
             c.assembled = true;
             c.alt_support = Some(s.fragments.len() as u32);
             c.alt_mismatches = s.mismatches;
+            c.alt_fit_method = Some(AltFitMethod::RepeatWfa);
             let span_score = span_log_likelihood_ratio(a, tid, evidence, config, library);
             annotate_repeat_span(&mut c, span_score, config);
             for &f in &s.fragments {

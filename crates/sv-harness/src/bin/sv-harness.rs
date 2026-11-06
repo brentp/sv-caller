@@ -868,6 +868,10 @@ impl Caller for ProductionCaller {
             ),
             ("min_sv_len".to_owned(), self.config.min_sv_len.to_string()),
             (
+                "score_alleles".to_owned(),
+                self.config.score_alleles.to_string(),
+            ),
+            (
                 "unexplained_score".to_owned(),
                 self.config.unexplained_score.to_string(),
             ),
@@ -962,6 +966,11 @@ fn to_output(set: &sv_caller::CallSet) -> CallerOutput {
             inserted_len: c.inserted.map(u64::from),
             support: Some(c.support),
             repeat_span_log_likelihood: c.repeat_span_log_likelihood,
+            alt_fit: c.alt_fit.map(|fit| sv_harness::caller::CallAltFit {
+                fragments: fit.fragments,
+                penalty: fit.penalty,
+                method: fit.method.as_str().to_owned(),
+            }),
             filters: c.filters.iter().map(|f| (*f).to_owned()).collect(),
         })
         .collect();
@@ -1025,9 +1034,13 @@ fn production_for_replay(
     } else {
         defaults.asm_reject_looped
     };
-    Ok(ProductionCaller::with_min_len(min)
+    let mut caller = ProductionCaller::with_min_len(min)
         .with_repeat_settings(threshold, enabled)
-        .with_looped_contig_setting(reject_looped))
+        .with_looped_contig_setting(reject_looped);
+    if let Some(value) = parameters.get("score_alleles") {
+        caller.config.score_alleles = value.parse().map_err(|_| "invalid saved score_alleles")?;
+    }
+    Ok(caller)
 }
 
 fn replay(args: &ReplayArgs) -> BoxResult<ExitCode> {
@@ -1104,6 +1117,27 @@ mod repeat_settings_tests {
             panic!("replay expected")
         };
         args
+    }
+
+    #[test]
+    fn replay_retains_the_recorded_allele_fit_method() {
+        let mut saved = saved_manifest();
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .score_alleles
+        );
+        saved
+            .caller_parameters
+            .insert("score_alleles".to_owned(), "true".to_owned());
+        let caller = production_for_replay(&replay_args(&[]), &saved).unwrap();
+        assert!(caller.config.score_alleles);
+        assert_eq!(caller.parameters()["score_alleles"], "true");
+        saved
+            .caller_parameters
+            .insert("score_alleles".to_owned(), "invalid".to_owned());
+        assert!(production_for_replay(&replay_args(&[]), &saved).is_err());
     }
 
     #[test]

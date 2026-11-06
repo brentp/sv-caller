@@ -13,6 +13,9 @@ const HEADER: &str = "\
 ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the variant on the reference\">
 ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Change in length\">
 ##INFO=<ID=RSPAN_LLR,Number=1,Type=Float,Description=\"Repeat fragment-span ALT versus REF log likelihood ratio; not a calibrated probability\">\n\
+##INFO=<ID=AFIT_N,Number=1,Type=Integer,Description=\"Unique fragments credited by the chosen allele fit; advisory and method-dependent\">
+##INFO=<ID=AFIT_PEN,Number=1,Type=Integer,Description=\"Raw allele-fit penalty sum; mismatch counts for ANCHORED, integer WFA score divided by four per supporting read for WFA methods\">
+##INFO=<ID=AFIT_METHOD,Number=1,Type=String,Description=\"Allele-fit method: ANCHORED, ALLELE_WFA, or REPEAT_WFA; penalties may include both reads of a fragment\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints are uncertain\">
 ##INFO=<ID=DV,Number=1,Type=Integer,Description=\"Unique supporting fragments\">
 ##INFO=<ID=SR,Number=1,Type=Integer,Description=\"Split-read observations\">
@@ -159,6 +162,15 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
         c.end.max(c.start).max(anchor0 + 1),
         c.support
     );
+    if let Some(fit) = c.alt_fit {
+        let _ = write!(
+            info,
+            ";AFIT_N={};AFIT_PEN={};AFIT_METHOD={}",
+            fit.fragments,
+            fit.penalty,
+            fit.method.as_str()
+        );
+    }
     if let Some(score) = c.repeat_span_log_likelihood {
         let _ = write!(info, ";RSPAN_LLR={score}");
     }
@@ -209,12 +221,19 @@ mod tests {
             sources: BTreeMap::new(),
             precise: true,
             repeat_span_log_likelihood: None,
+            alt_fit: None,
             filters: Vec::new(),
         };
+        call.alt_fit = Some(crate::calling::AltFit {
+            fragments: 3,
+            penalty: 2,
+            method: crate::calling::AltFitMethod::Anchored,
+        });
         let text = record(0, &call, &reference).unwrap();
         let fields: Vec<_> = text.split('\t').collect();
         assert_eq!((fields[1], fields[3], fields[4]), ("4", "TACGTAC", "TTT"));
         assert!(fields[7].contains("SVLEN=-4"));
+        assert!(fields[7].contains("AFIT_N=3;AFIT_PEN=2;AFIT_METHOD=ANCHORED"));
         assert!(fields[7].contains("END=10"));
         // Applying the VCF alleles produces exactly the caller's replacement haplotype.
         let result = format!("{}{}{}", "ACG", fields[4], "GT");
@@ -247,11 +266,14 @@ mod tests {
             ]),
             precise: true,
             repeat_span_log_likelihood: None,
+            alt_fit: None,
             filters: Vec::new(),
         };
         let text = record(0, &call, &reference).unwrap();
         let fields: Vec<_> = text.split('\t').collect();
         assert_eq!((fields[1], fields[3], fields[4]), ("4", "TAC", "TTTTTTT"));
+        assert!(!fields[7].contains("AFIT_"));
+        assert!(HEADER.contains("##INFO=<ID=AFIT_METHOD,"));
         assert!(fields[7].contains("SVLEN=4"));
         assert!(fields[7].contains("AS=4"));
         assert!(fields[7].contains("CL=5"));

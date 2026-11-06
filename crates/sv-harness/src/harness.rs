@@ -373,6 +373,7 @@ fn oracle_output(case: &Case) -> CallerOutput {
             inserted_len: (a.kind() == SvKind::Ins).then_some(a.alt.len() as u64),
             support: None,
             repeat_span_log_likelihood: None,
+            alt_fit: None,
             filters: Vec::new(),
         })
         .into_iter()
