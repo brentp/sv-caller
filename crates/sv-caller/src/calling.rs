@@ -544,13 +544,21 @@ fn merge_same_locus(
     groups
         .into_iter()
         .map(|mut g| {
+            let top = g.iter().filter_map(|c| c.alt_support).max().unwrap_or(0);
             let best = (0..g.len())
                 .max_by_key(|&i| {
                     // The allele that reads actually prefer, when one can be tested.
                     let c = &g[i];
                     let tested = c.alt_support.unwrap_or(0);
+                    // Reads crossing one junction fit any copy count of a repeat, so similar
+                    // support does not choose among them. Assembly errs by collapsing
+                    // copies, so the allele that keeps the most sequence is the likeliest.
+                    let close =
+                        f64::from(tested) >= config.allele_support_fraction * f64::from(top);
                     (
                         tested >= config.min_support,
+                        close,
+                        if close { net_change(c) } else { i64::MIN },
                         tested,
                         std::cmp::Reverse(c.alt_mismatches),
                         c.precise,
@@ -570,6 +578,15 @@ fn merge_same_locus(
             keep
         })
         .collect()
+}
+
+/// The size change a candidate proposes, positive for a gain, when its sequence is known.
+fn net_change(c: &Candidate) -> i64 {
+    match (c.kind, &c.seq) {
+        (Kind::Ins, None) => i64::MIN,
+        (_, Some(s)) => s.len() as i64 - (c.end - c.start),
+        (_, None) => -(c.end - c.start),
+    }
 }
 
 /// A one-sided pile is kept for inspection, but it is not a call.

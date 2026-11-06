@@ -38,6 +38,8 @@ pub struct Alignment {
     pub tlen: i64,
     /// `SA` tag text.
     pub sa: Option<String>,
+    /// BWA alternative placements (`XA`), not supplementary splits.
+    pub xa: Option<String>,
     /// Mate MAPQ from `MQ`. `None` is unknown, never low.
     pub mate_mapq: Option<u8>,
     /// Mate CIGAR from `MC`.
@@ -193,6 +195,7 @@ fn decode(r: &bam::Record) -> std::io::Result<Alignment> {
         mate_pos,
         tlen: i64::from(r.template_length()),
         sa: text(Tag::OTHER_ALIGNMENTS)?,
+        xa: text(Tag::new(b'X', b'A'))?,
         mate_mapq,
         mate_cigar: text(Tag::MATE_CIGAR)?,
         edit_distance,

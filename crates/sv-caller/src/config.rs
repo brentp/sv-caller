@@ -62,8 +62,18 @@ pub struct Config {
     /// Identity at the best period for a span to count as repetitive. Ordinary sequence
     /// scores about 0.3, while loose low-complexity repeats score about 0.6.
     pub min_repeat_identity: f64,
+    /// Alleles at one locus with at least this share of the best read support are treated
+    /// as equally supported, and the one keeping the most sequence is chosen.
+    pub allele_support_fraction: f64,
     /// Assemble reads that disagree with the reference, to find alleles directly.
     pub assemble: bool,
+    /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
+    pub asm_recruit_alternatives: bool,
+    /// Fragments that must agree on a two-part read placement to propose its allele. 0 is
+    /// off.
+    pub asm_hidden_split_frags: usize,
+    /// How many fewer mismatches two parts must have than the whole read in one piece.
+    pub asm_hidden_split_margin: usize,
     /// Smallest terminal clip that marks a read for assembly. Shorter than `min_clip`,
     /// because an aligner often clips only a few bases of a read crossing a repeat event.
     pub asm_min_clip: u32,
@@ -127,7 +137,11 @@ impl Default for Config {
             max_repeat_period: 200,
             max_repeat_span: 20_000,
             min_repeat_identity: 0.5,
+            allele_support_fraction: 0.8,
             assemble: true,
+            asm_recruit_alternatives: true,
+            asm_hidden_split_frags: 0,
+            asm_hidden_split_margin: 2,
             asm_min_clip: 5,
             asm_min_indel: 2,
             asm_min_mismatch: 3,

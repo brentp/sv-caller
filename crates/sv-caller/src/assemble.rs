@@ -7,6 +7,7 @@
 //! reference to read off the differences. A contig's allele is only a hypothesis until
 //! whole reads fit it, in the same test as every other candidate.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use wfa2lib_rs::aligner::{Affine2pAligner, AlignStatus, AlignmentScope};
@@ -30,21 +31,62 @@ pub struct Region {
     pub rescued: Vec<usize>,
     /// Indexes into `Evidence::context`.
     pub context: Vec<usize>,
+    /// Placements in `Evidence::alternatives.hits` overlapping this assembly window.
+    pub alternatives: Vec<usize>,
 }
 
 impl Region {
-    /// Every sequence to assemble here.
-    pub fn seqs<'a>(&self, evidence: &'a Evidence) -> Vec<&'a [u8]> {
-        let reads = self.reads.iter().map(|&i| evidence.reads[i].seq.as_slice());
+    /// How many of [`Self::seqs`], which come last, were recruited from alternatives.
+    pub fn seqs_from_alternatives(&self, evidence: &Evidence) -> usize {
+        self.seqs(evidence).len() - self.reads.len() - self.rescued.len() - self.context.len()
+    }
+
+    /// Every sequence to assemble here: local reads first, then recruited ones.
+    pub fn seqs<'a>(&self, evidence: &'a Evidence) -> Vec<Cow<'a, [u8]>> {
+        let reads = self
+            .reads
+            .iter()
+            .map(|&i| (evidence.reads[i].frag, evidence.reads[i].seq.as_slice()));
         let rescued = self
             .rescued
             .iter()
-            .map(|&i| evidence.rescued[i].seq.as_slice());
+            .map(|&i| (evidence.rescued[i].frag, evidence.rescued[i].seq.as_slice()));
         let context = self
             .context
             .iter()
-            .map(|&i| evidence.context[i].seq.as_slice());
-        reads.chain(rescued).chain(context).collect()
+            .map(|&i| (evidence.context[i].frag, evidence.context[i].seq.as_slice()));
+        let mut existing: HashMap<FragId, Vec<&[u8]>> = HashMap::new();
+        let mut seqs = Vec::new();
+        for (frag, seq) in reads.chain(rescued).chain(context) {
+            if !self.alternatives.is_empty() {
+                existing.entry(frag).or_default().push(seq);
+            }
+            seqs.push(Cow::Borrowed(seq));
+        }
+        let mut seen = HashSet::new();
+        for &i in &self.alternatives {
+            let hit = &evidence.alternatives.hits[i];
+            let read = &evidence.alternatives.reads[hit.read];
+            let seq = if hit.flip {
+                Cow::Owned(reverse_complement(&read.seq))
+            } else {
+                Cow::Borrowed(read.seq.as_slice())
+            };
+            let distinct_orientation = hit.flip && seq.as_ref() != read.seq;
+            if !seen.insert((hit.read, distinct_orientation)) {
+                continue;
+            }
+            // XA can point back to the same locus as an existing primary/rescued
+            // read. Repeated placements must not multiply its graph support.
+            if existing
+                .get(&read.frag)
+                .is_some_and(|ss| ss.iter().any(|s| *s == seq.as_ref()))
+            {
+                continue;
+            }
+            seqs.push(seq);
+        }
+        seqs
     }
 }
 
@@ -93,6 +135,7 @@ pub fn active_regions(evidence: &Evidence, config: &Config, library: &Library) -
                 reads: Vec::new(),
                 rescued: Vec::new(),
                 context: Vec::new(),
+                alternatives: Vec::new(),
             });
             frags.push(BTreeSet::new());
         }
@@ -131,6 +174,11 @@ pub fn active_regions(evidence: &Evidence, config: &Config, library: &Library) -
     // Ordinary reads are kept in coordinate order, around all signal.
     let context = &evidence.context;
     for g in &mut regions {
+        g.alternatives = evidence.alternatives.overlapping(
+            g.tid,
+            g.start - config.asm_context,
+            g.end + config.asm_context,
+        );
         let first =
             context.partition_point(|r| (r.tid, r.start) < (g.tid, g.start - config.asm_context));
         g.context = (first..context.len())
@@ -450,7 +498,8 @@ pub fn assembled_alleles(
         let Some(contig_name) = name_of(region.tid) else {
             continue;
         };
-        let seqs = region.seqs(evidence);
+        let sequence_storage = region.seqs(evidence);
+        let seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
         let lo = (region.start - config.asm_pad).max(0);
         let window = reference.fetch(
             &contig_name,
@@ -459,9 +508,21 @@ pub fn assembled_alleles(
         )?;
         let mut tried = HashSet::new();
         let mut tails: BTreeSet<(i64, Side, Vec<u8>)> = BTreeSet::new();
-        for &k in &config.asm_kmers {
+        // Ambiguous reads can complete a repeat, but they can also add copies from elsewhere
+        // that steer a walk off the path local reads spell. So assemble with and without
+        // them, and let reads and the allele choice decide between the results.
+        let local = seqs.len() - region.seqs_from_alternatives(evidence);
+        let mut inputs: Vec<&[&[u8]]> = vec![&seqs[..local]];
+        if local < seqs.len() {
+            inputs.push(&seqs);
+        }
+        for (&k, input) in config
+            .asm_kmers
+            .iter()
+            .flat_map(|k| inputs.iter().map(move |input| (k, input)))
+        {
             let contigs = assemble(
-                &seqs,
+                input,
                 k,
                 config.asm_min_kmer_count,
                 config.asm_max_contigs,
@@ -489,6 +550,16 @@ pub fn assembled_alleles(
                 tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
             }
         }
+        if config.asm_hidden_split_frags > 0 {
+            for (start, end, alt) in hidden_split_alleles(region, evidence, &window, lo, config) {
+                alleles.insert(AssembledAllele {
+                    tid: region.tid,
+                    start,
+                    end,
+                    alt: Some(alt),
+                });
+            }
+        }
         alleles_from_tails(
             region.tid,
             &contig_name,
@@ -500,6 +571,130 @@ pub fn assembled_alleles(
         )?;
     }
     Ok(alleles.into_iter().collect())
+}
+
+/// Alleles from reads that fit the reference better in two parts than in one.
+///
+/// In a repeat, a read crossing a copy-number change often aligns whole with a few
+/// mismatches, because the copies are alike. Its two parts then lie on two diagonals of
+/// the reference, a whole number of copies apart when the repeat is regular. Trying the
+/// diagonals seeded by the read's own k-mers tests each copy count the read could show,
+/// with no list of repeats and no enumeration of alleles.
+fn hidden_split_alleles(
+    region: &Region,
+    evidence: &Evidence,
+    window: &[u8],
+    lo: i64,
+    config: &Config,
+) -> Vec<(i64, i64, Vec<u8>)> {
+    const SEED: usize = 14;
+    if window.len() < SEED {
+        return Vec::new();
+    }
+    let mut seeds: HashMap<&[u8], Vec<i64>> = HashMap::new();
+    for (i, w) in window.windows(SEED).enumerate() {
+        seeds.entry(w).or_default().push(i as i64);
+    }
+    let min_change = i64::from(config.min_sv_len);
+    let overhang = config.fit_min_overhang as usize;
+    let mut votes: HashMap<(i64, i64), BTreeSet<FragId>> = HashMap::new();
+    for &i in &region.reads {
+        let r = &evidence.reads[i];
+        let len = r.seq.len();
+        if len < 2 * overhang + SEED {
+            continue;
+        }
+        let left = r.start - i64::from(r.lead_clip) - lo;
+        let right = r.end + i64::from(r.trail_clip) - len as i64 - lo;
+        let mut pairs: BTreeSet<(i64, i64)> = BTreeSet::new();
+        for (q, w) in r.seq.windows(SEED).enumerate() {
+            let Some(hits) = seeds.get(w) else { continue };
+            for &p in hits {
+                let d = p - q as i64;
+                pairs.insert((left, d));
+                pairs.insert((d, right));
+            }
+        }
+        let on = |d: i64, q: usize| -> bool {
+            usize::try_from(d + q as i64)
+                .ok()
+                .and_then(|p| window.get(p))
+                .is_some_and(|&b| b == r.seq[q])
+        };
+        let whole = (0..len).filter(|&q| !on(left, q)).count();
+        let whole = whole.min((0..len).filter(|&q| !on(right, q)).count());
+        let allowed = (len as f64 * config.fit_max_mismatch).floor() as usize;
+        let mut best: Option<(usize, i64, i64)> = None;
+        for &(da, db) in &pairs {
+            if (db - da).abs() < min_change {
+                continue;
+            }
+            // Mismatches with the first `q` bases on `da` and the rest on `db`.
+            let mut cost = (0..len).filter(|&q| !on(db, q)).count();
+            for q in 0..len - overhang {
+                if !on(da, q) {
+                    cost += 1;
+                }
+                if !on(db, q) {
+                    cost -= 1;
+                }
+                let split = q + 1;
+                if split < overhang {
+                    continue;
+                }
+                let at = da + split as i64;
+                let rank = (cost, at, db - da);
+                if best.is_none_or(|b| rank < b) {
+                    best = Some(rank);
+                }
+            }
+        }
+        let Some((cost, at, change)) = best else {
+            continue;
+        };
+        if cost > allowed || whole < cost + config.asm_hidden_split_margin {
+            continue;
+        }
+        // Left-normalize, so reads that split at different points in a repeat agree.
+        let (mut s, mut e) = if change > 0 {
+            (at, at + change)
+        } else {
+            (at, at)
+        };
+        let mut copy_from = at + change;
+        let usable = |p: i64| usize::try_from(p).ok().and_then(|p| window.get(p)).copied();
+        if change > 0 {
+            while s > 0 && usable(s - 1).is_some() && usable(s - 1) == usable(e - 1) {
+                s -= 1;
+                e -= 1;
+            }
+        } else {
+            while copy_from > 0
+                && usable(copy_from - 1).is_some()
+                && usable(copy_from - 1) == usable(s - 1)
+            {
+                copy_from -= 1;
+                s -= 1;
+            }
+            e = s;
+        }
+        let key = if change > 0 { (s, e) } else { (s, -change) };
+        votes.entry(key).or_default().insert(r.frag);
+    }
+    votes
+        .into_iter()
+        .filter(|(_, f)| f.len() >= config.asm_hidden_split_frags)
+        .filter_map(|((s, x), _)| {
+            if x > s {
+                return Some((lo + s, lo + x, Vec::new()));
+            }
+            // `x` is the copied length of an insertion at `s`.
+            let from = usize::try_from(s - x).ok()?;
+            let to = usize::try_from(s).ok()?;
+            let alt = window.get(from..to)?.to_vec();
+            Some((lo + s, lo + s, alt))
+        })
+        .collect()
 }
 
 /// A tail found elsewhere on the reference is the far side of a junction. The rest are

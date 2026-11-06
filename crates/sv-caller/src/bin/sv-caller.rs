@@ -89,7 +89,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "[{:>7.1}s] scanned {n} records, clustering",
         start.elapsed().as_secs_f64()
     );
-    let set = call_evidence(extractor.finish(), &contigs, &reference, &config, &library)?;
+    let evidence = extractor.finish();
+    eprintln!(
+        "[{:>7.1}s] indexed {} assembly reads at {} XA/MAPQ0 placements ({} malformed XA entries)",
+        start.elapsed().as_secs_f64(),
+        evidence.alternatives.reads.len(),
+        evidence.alternatives.hits.len(),
+        evidence.diagnostics.malformed_xa,
+    );
+    let set = call_evidence(evidence, &contigs, &reference, &config, &library)?;
     write_vcf(
         BufWriter::new(File::create(&out)?),
         &contigs,

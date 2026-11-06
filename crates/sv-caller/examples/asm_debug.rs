@@ -31,7 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             g.reads.len(),
             g.rescued.len()
         );
-        let seqs = g.seqs(&e);
+        let sequence_storage = g.seqs(&e);
+        let seqs: Vec<&[u8]> = sequence_storage.iter().map(|s| s.as_ref()).collect();
         let lo = (g.start - config.asm_pad).max(0);
         let w = reference.fetch(name, lo as u64, (g.end + config.asm_pad) as u64)?;
         for &k in &config.asm_kmers {

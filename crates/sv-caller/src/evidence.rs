@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::alternative::AlternativeIndex;
 use crate::assemble::reverse_complement;
 use crate::bam::{
     Alignment, CigarOp, Contigs, DUPLICATE, FIRST, MATE_REVERSE, MATE_UNMAPPED, PAIRED, QC_FAIL,
@@ -114,6 +115,7 @@ pub struct RetainedRead {
 /// An ordinary read near signal. It takes part in assembly but says nothing by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextRead {
+    pub frag: FragId,
     pub tid: i32,
     pub start: i64,
     pub end: i64,
@@ -140,6 +142,7 @@ pub struct Diagnostics {
     pub ineligible: u64,
     pub low_mapq: u64,
     pub malformed_sa: u64,
+    pub malformed_xa: u64,
     /// Pairs that looked discordant but whose mate MAPQ is unknown.
     pub unresolved_pairs: u64,
     /// Pairs whose orientation or contigs imply a topology not yet called.
@@ -159,6 +162,8 @@ pub struct Evidence {
     pub context: Vec<ContextRead>,
     /// Reads anchored only by their mates, for assembly.
     pub rescued: Vec<RescuedRead>,
+    /// XA and MAPQ-zero placements, indexed after the initial scan, for assembly only.
+    pub alternatives: AlternativeIndex,
     pub names: Vec<Vec<u8>>,
     pub diagnostics: Diagnostics,
 }
@@ -206,7 +211,8 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    pub fn finish(self) -> Evidence {
+    pub fn finish(mut self) -> Evidence {
+        self.evidence.alternatives.build();
         self.evidence
     }
 
@@ -225,6 +231,14 @@ impl<'a> Extractor<'a> {
         self.evidence.diagnostics.records += 1;
         if self.config.assemble {
             self.rescue(a);
+            if self.config.asm_recruit_alternatives
+                && !a.has(UNMAPPED | SECONDARY | SUPPLEMENTARY | QC_FAIL | DUPLICATE)
+                && (a.mapq == 0 || a.xa.is_some())
+            {
+                let frag = self.frag(&a.name);
+                self.evidence.diagnostics.malformed_xa +=
+                    self.evidence.alternatives.collect(a, frag, &self.tids);
+            }
         }
         // Supplementary records are described by the primary's `SA`, so a split is
         // emitted once no matter which records are present.
@@ -244,7 +258,7 @@ impl<'a> Extractor<'a> {
             })
             || (self.config.assemble && self.disagrees(a));
         if self.config.assemble {
-            self.keep_context(a, signal);
+            self.keep_context(a, signal, frag);
         }
         if signal {
             self.evidence.reads.push(RetainedRead {
@@ -291,7 +305,7 @@ impl<'a> Extractor<'a> {
 
     /// Keep ordinary reads within reach of signal, on either side. Those seen before the
     /// signal wait in a buffer bounded by the context distance.
-    fn keep_context(&mut self, a: &Alignment, signal: bool) {
+    fn keep_context(&mut self, a: &Alignment, signal: bool, frag: FragId) {
         let reach = self.config.asm_context;
         while self
             .waiting
@@ -306,6 +320,7 @@ impl<'a> Extractor<'a> {
             return;
         }
         let read = ContextRead {
+            frag,
             tid: a.tid,
             start: a.pos,
             end: a.ref_end(),

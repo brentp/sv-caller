@@ -5,6 +5,7 @@
 //! reference sequence ([`calling`]), and write a VCF ([`vcf`]).
 
 pub mod allele;
+pub mod alternative;
 pub mod assemble;
 pub mod bam;
 pub mod calling;

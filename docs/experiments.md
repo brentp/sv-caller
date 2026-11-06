@@ -26,22 +26,24 @@ now available; its results and stricter matching rules are in small-variants.md.
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
 | Matched | 543 of 988 (55.0%) | 450 of 802 (56.1%) |
-| Matches with known length | 484 | 422 |
-| Exact matches | 467 | 407 |
-| Benchmark-like (500 bp, 30% size) | 580 (58.7%) | 484 (60.3%) |
-| Extra calls in events | 190 | 174 |
+| Matches with known length | 496 | 434 |
+| Exact matches | 480 | 418 |
+| Benchmark-like (500 bp, 30% size) | 585 (59.2%) | 486 (60.6%) |
+| Extra calls in events | 200 | 180 |
 | Extra calls in nulls | 0 | 0 |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 271/291 (93.1%) | 233/247 (94.3%) |
-| Manta resolved matches retained with length | 249/260 (95.8%) | 216/224 (96.4%) |
+| Manta matches retained | 269/291 (92.4%) | 230/247 (93.1%) |
+| Manta resolved matches retained with length | 251/260 (96.5%) | 216/224 (96.4%) |
+
+This table includes the XA and MAPQ 0 recruitment described at the end of this log.
 
 Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 543 on chr19 and
-267 to 450 on chr20. Unknown-length matches fall from 167 to 59 and from 142 to 28.
-Extra event calls fall from 257 to 190 and from 201 to 174; null calls fall from 1/0
+267 to 450 on chr20. Unknown-length matches fall from 167 to 47 and from 142 to 16.
+Extra event calls fall from 257 to 200 and from 201 to 180; null calls fall from 1/0
 to 0/0. Similar recall across contigs is encouraging, but does not establish
 performance on other samples or real reads.
 
-In the latest specificity iteration, event extras fall 444 -> 364 across both
+In the specificity iteration before that recruitment, event extras fall 444 -> 364 across both
 contigs and scored precision rises 69.35% -> 73.18%. Primary matches fall 1,007 ->
 993: 13 net position-only matches and one imprecise known-size match are lost; exact
 and haplotype-equivalent matches are retained. Manta still has fewer extras (94)
@@ -404,3 +406,69 @@ validation counts, timing limits and the next proposed branch-selection experime
 checksums and aggregate metrics. No production sensitivity/specificity gain is
 claimed from this round, and failed development candidates did not drive holdout
 failure inspection.
+
+## XA And MAPQ 0 Recruitment, And Choosing Among Alleles
+
+Reads with alternative placements, and MAPQ 0 reads, now join local assembly at loci
+they overlap. See [alternative-recruitment.md](alternative-recruitment.md). Recruited
+reads never start a locus or count as breakpoint evidence.
+
+From the previous baseline, on chr19 and chr20:
+
+| Configuration | Matched | Length known | Exact | Extra | Out of window |
+|---|---|---|---|---|---|
+| Previous baseline | 543 / 450 | 484 / 422 | 467 / 407 | 190 / 174 | 225 / 79 |
+| Allele choice only | 540 / 441 | 487 / 421 | 470 / 407 | 183 / 171 | 210 / 68 |
+| Allele choice, recruitment, both graphs (selected) | 543 / 450 | 496 / 434 | 480 / 418 | 200 / 180 | 198 / 58 |
+
+Null calls stay at 0. Recruitment accounts for the gains in matches, while allele choice
+alone costs matches, so neither is justified without the other. Extra calls rise by 16
+across both contigs, while out-of-window calls fall by 48. The trade is improved
+sequence resolution for lower scored precision (chr19 74.08% to 73.08%, chr20 72.12% to
+71.43%); it is not an overall specificity gain.
+
+What was learned on chr19, in order:
+
+- Recruiting into one graph gained 9 exact events but displaced others: 539 matched, 489
+  length known, 201 extra. Gains and losses were the same class, the right position with
+  the wrong repeat copy count (146 bp called as 50, 461 corrected to 819).
+- Reads crossing one junction fit any copy count, so fit alone cannot choose. Assembly errs
+  by collapsing copies, so among alleles within 80% of the best support, the one keeping
+  the most sequence is now chosen (`allele_support_fraction`).
+- Assembling with and without recruited reads keeps both paths, since recruited copies
+  from elsewhere can also steer a walk off the local path. That restored 543 matches.
+- Rejected: joining insertion tails only when one overlap length fits. It removed the alleles
+  behind several exact calls, giving 543 matched and 492 length known against 496.
+
+Some length-unknown matches became known-length alleles of the wrong size, which is the
+largest loss remaining from this change. Example classes are insertions of 1,575 bp called
+as 707 and of 701 bp called as 276.
+
+### Where misses are
+
+Most misses are in tandem repeats, at 80% on chr19 and 89% on chr20, against 71% and 78% of
+events. Recall is about 49% inside repeats on both contigs, against 69% and 79% outside. It
+drops with motif size (78% and 70% below 7 bp; 36% and 39% at 20-59 bp) and span (32% and 16%
+above 2 kb). Manta shows the same pattern at lower recall.
+
+For the 346 missed repeat events on chr19 with an annotated span:
+
+| Signal | Missed events | Nulls |
+|---|---|---|
+| At least 2 unclipped reads with 3 or more differences near the event | 77% | 5.7% |
+| Depth across the span, z above 3 in the right direction | 30% | 5.0% (INS), 0.6% (DEL) |
+| Pair-span shift, z above 3 in the right direction | 22% | 0.0% (INS), 2.9% (DEL) |
+| At least 2 XA or MAPQ 0 reads near the event | 96% | 52% |
+
+Null rates use the same thresholds on the matching reference-only windows. Simulated coverage
+is uniform, so the depth result is optimistic.
+
+The `no_aligner_signal` label understates what exists: it counts reads with signal at
+diagnostic thresholds, while 71% of these events have such unclipped reads.
+
+### Hidden split reads: a prototype, off by default
+
+`asm_hidden_split_frags` proposes alleles from reads that fit the reference better on two
+diagonals than on one, following [SurVIndel2](https://pmc.ncbi.nlm.nih.gov/articles/PMC11612505/).
+It gives 573 matched, 527 length known and 509 exact on chr19, but 364 extra calls against 200,
+with nulls at 0. It is not adopted, and has no dedicated unit test or chr20 result yet.
