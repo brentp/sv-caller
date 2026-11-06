@@ -18,9 +18,38 @@ the read pool, 137 of 206 chr19 extra calls sat at events with no match, so each
 and a false call. Precision here is mainly a matter of allele accuracy. This also means the panel can't
 yet measure calls in truly empty sequence, since nulls have stayed at 0.
 
+**The reads usually contain the allele, so the limit is proposing it.** For 323 remaining chr19 misses,
+counting fragments with a k-mer found in the true haplotype and not in the reference within 2 kb: at k=141,
+88% have at least 3 such fragments, against 5% of matching null cases; k=101 87%, k=61 79%, k=31 66%. By
+outcome at k=141: `no_aligner_signal` 80%, `candidate_not_called` 81%, `imprecise` 100%, `filtered` 65%. Only
+37 misses are below 3 fragments at every k, mostly deletions in long near-perfect repeats, and these may need
+dosage or be undeterminable. This is an oracle count using truth, for analysis only, and having the k-mers does
+not show the allele can be assembled. It does mean `no_aligner_signal` describes the aligner, not the reads.
+
 **Depth can show what a junction hides.** An 831 bp tandem-repeat deletion at chr19:55093394 has an obvious
 halving of depth across its span, while its junction reads show only small `3I` and `1I` differences,
 because the copies at both edges are nearly identical.
+
+## Avenues being tested
+
+- **Discovery from novel long k-mers:** activate loci and seed walks from k-mers absent from the local
+  reference. Only reads with a difference from the reference can have them, which may keep this cheap.
+- **Reference-anchored best paths:** greedy walks can leave the true path at any branch and end anywhere. GATK
+  HaplotypeCaller's approach, the k-best paths between reference anchors, gives whole haplotypes. Tandem copy
+  number is a cycle count in such a graph.
+- **A diploid fragment-likelihood genotyper:** [Manta](https://github.com/Illumina/manta/blob/master/docs/methods/primary/methods.tex)
+  scores fragments as P(len|a) P(r1|a) P(r2|a) with a genotype quality filter; [Platypus](https://pubmed.ncbi.nlm.nih.gov/25017105/)
+  also compares haplotype pairs. We pick alleles with ordered rules instead.
+
+## Avenues not yet tested
+
+- **A whole-contig sample.** Simulating one sample with all events at once would test pool contamination and give
+  a precision estimate less flattered by isolated cases.
+- **Real reads.** Nothing has run on a real BAM. The read pool's index does not scale to a whole genome as written.
+- **Assembly support per base**, as in [GRIDSS2](https://pmc.ncbi.nlm.nih.gov/articles/PMC8274009/), requiring
+  fragments to extend beyond breakpoint homology.
+- **Merging `exp/repeat-expansion`:** with a locus check it gained 8 / 5 matches for 3 / 5 extra calls against an
+  older baseline, and has not been re-measured.
 
 **Tools.** [jigv](https://github.com/brentp/jigv) renders a case's reads for inspection.
 
