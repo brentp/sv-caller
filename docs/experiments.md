@@ -683,3 +683,32 @@ rejected, and a failing build does not report stale binaries. A real harness run
 continued after its executable pathname was replaced and recorded the hash of the
 running binary. The safeguard applies when used; arbitrary other build commands can
 still share a target, so all worktrees and agents must use an isolated target.
+
+### Require independent preference before accepting competing haplotypes
+
+A proposed read-balance change required a nearby competing ALT to be preferred
+over both the selected ALT and reference by at least `min_support` distinct
+unexplained fragments before it could explain other contradictory reads. The
+rationale was to prevent reference-like reads from certifying a spurious
+competitor; a real second allele with too few discriminating fragments could
+instead be penalized. A focused test verifies that two reads from one fragment do
+not qualify.
+
+Rejected as unhelpful on development panels. A freshly rebuilt default baseline
+and the candidate produced identical call lists for all chr19 >=50 bp cases:
+580 primary and 518 resolved matches, 204 event-window extras, and 0/988 null
+windows with calls. The 20–49 bp panel also kept all 211 resolved matches, 17
+extras and 0/240 nulls, with no changed extra-call counts or match status. Thus
+the added WFA comparisons and complexity have no demonstrated benefit here. The
+held-out contig was not run. These are clean simulations, not evidence that
+competing alleles cannot matter on real genomes.
+
+The frozen baseline harness SHA256 was
+`9be5748c58c4a290e100c7613fbc21edc5df347133cca3f29d6dc36e52140d16`;
+the experimental harness was
+`9e8a9e04020f6426cb4bbf5f0472424d4b5408f7c99531466996d42c5d514bbd`.
+The main reports are under `.sv-harness/reports/assembly-ideas/chr19/` in
+`2026-fresh-baseline` and `competitor`; small reports use
+`.sv-harness/reports/recovered-round2-small/chr19/precision` and `competitor`.
+Runs overlapped other work, so their wall times are not a controlled runtime
+comparison. No matching or informative-fragment definition changed.
