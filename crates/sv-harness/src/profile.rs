@@ -44,6 +44,9 @@ pub struct SimProfile {
     /// The matching event and null share the same phased SNPs.
     #[serde(default)]
     pub background_snp_rate: f64,
+    /// Per-reference-base rate of phased heterozygous 1–5 bp indels.
+    #[serde(default)]
+    pub background_indel_rate: f64,
     /// Bases of reference on each side of the event.
     pub flank: u32,
     /// Largest context to simulate. Larger cases are skipped, never truncated.
@@ -62,6 +65,7 @@ impl Default for SimProfile {
             },
             base_error: 1.0 / 500.0,
             background_snp_rate: 0.0,
+            background_indel_rate: 0.0,
             flank: 5_000,
             max_context: 2_000_000,
             mate_tags: MateTags::Filled,
@@ -89,6 +93,12 @@ impl SimProfile {
         }
         if !(0.0..1.0).contains(&self.base_error) {
             return bad(format!("base_error {}", self.base_error));
+        }
+        if !(0.0..1.0).contains(&self.background_indel_rate) {
+            return bad(format!(
+                "background_indel_rate {}",
+                self.background_indel_rate
+            ));
         }
         if !(0.0..1.0).contains(&self.background_snp_rate) {
             return bad(format!("background_snp_rate {}", self.background_snp_rate));
@@ -129,7 +139,7 @@ impl SimProfile {
     /// One-line description for reports.
     pub fn summary(&self) -> String {
         format!(
-            "{}x 2x{} insert {}+/-{} err {:.4} Q{} background-SNP-rate {:.4} mate-tags {:?}",
+            "{}x 2x{} insert {}+/-{} err {:.4} Q{} background-SNP-rate {:.4} background-indel-rate {:.4} mate-tags {:?}",
             self.depth,
             self.read_len,
             self.fragment.median,
@@ -137,6 +147,7 @@ impl SimProfile {
             self.base_error,
             self.base_quality(),
             self.background_snp_rate,
+            self.background_indel_rate,
             self.mate_tags
         )
     }
@@ -199,6 +210,8 @@ mod tests {
         assert!(p(|p| p.base_error = 1.0).is_err());
         assert!(p(|p| p.background_snp_rate = 1.0).is_err());
         assert!(p(|p| p.background_snp_rate = f64::NAN).is_err());
+        assert!(p(|p| p.background_indel_rate = 1.0).is_err());
+        assert!(p(|p| p.background_indel_rate = f64::NAN).is_err());
         assert!(p(|p| p.fragment.median = 100).is_err());
         assert!(p(|p| p.flank = 100).is_err());
         assert!(p(|p| p.fragment.sigma = 0.0).is_err());

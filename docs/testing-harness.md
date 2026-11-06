@@ -22,7 +22,7 @@ result here is necessary but not sufficient.
 | Alignment timing | On request; no BAM cache in the normal loop |
 | Target depth | 30x, relative to the diploid reference baseline |
 | Base errors | Uniform substitutions at 1/500 per base, Q27 qualities |
-| Background variation | Optional independent heterozygous SNPs; no small indels |
+| Background variation | Optional independent heterozygous SNPs and 1–5 bp indels |
 | Index scope | One contig, a contig list, each contig in turn, or the whole genome |
 | Direct alignment generation | Removed; small hand-written record fixtures remain |
 
@@ -97,8 +97,24 @@ draws, SV origin labels, and informative-fragment rules are unchanged. The setti
 is saved in reports and replay manifests; older profiles deserialize to zero. An
 external caller must use BAMs exported from the same profile and alignment run.
 
-This per-case model lacks linkage, ancestry, indels, complex variation and shared
+This per-case model lacks linkage, ancestry, complex variation and shared
 whole-genome haplotypes; it is a controlled stress test, not a real sample model.
+
+### Optional background indels
+
+`--background-indel-rate` adds independently phased heterozygous 1–5 bp indels
+(default zero). Lengths are uniform, with equal insertion/deletion probability;
+insertion bases are random. Sites and alleles use dedicated seeded streams.
+Event/null pairs share the same edits. Indels overlapping the target reference
+footprint or its breakpoint are omitted in both, avoiding ambiguous composition;
+adjacent indels are allowed. This does not test indels inside an SV payload.
+
+A piecewise haplotype-to-reference origin map tracks reference segments and
+inserted bases. Target footprints shift with upstream edits; background junctions
+never count as target-SV junction support. At zero rate the original simulation
+path remains unchanged. At nonzero rate haplotype length and sampled fragment
+positions can change. This is a controlled stress model, not an empirical indel
+spectrum or sequencing-indel model.
 
 ### Base Errors
 

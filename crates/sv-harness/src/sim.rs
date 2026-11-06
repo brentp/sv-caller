@@ -192,6 +192,161 @@ impl HapMap {
     }
 }
 
+/// Piecewise origins for a haplotype with background indels. Inserted bases have
+/// no reference coordinate. The event map is separate so background junctions
+/// never count as informative support for the target SV.
+#[derive(Clone)]
+struct OriginMap {
+    event: HapMap,
+    pieces: Vec<(u64, u64, Option<u64>)>,
+}
+impl OriginMap {
+    fn map(&self, a: u64, b: u64) -> (Vec<RefSegment>, u32) {
+        if self.pieces.is_empty() {
+            return self.event.map(a, b);
+        }
+        let mut segments = Vec::new();
+        let mut inserted = 0;
+        let first = self.pieces.partition_point(|&(h, n, _)| h + n <= a);
+        for &(h, len, reference) in &self.pieces[first..] {
+            if h >= b {
+                break;
+            }
+            let lo = a.max(h);
+            let hi = b.min(h + len);
+            if lo >= hi {
+                continue;
+            }
+            if let Some(r) = reference {
+                segments.push(RefSegment {
+                    start: r + lo - h,
+                    end: r + hi - h,
+                });
+            } else {
+                inserted += (hi - lo) as u32;
+            }
+        }
+        (segments, inserted)
+    }
+}
+impl From<HapMap> for OriginMap {
+    fn from(event: HapMap) -> Self {
+        Self {
+            event,
+            pieces: Vec::new(),
+        }
+    }
+}
+
+/// Generate shared, randomly phased short indels outside the target footprint.
+/// Draw sites in reference coordinates on independent streams. Indels overlapping
+/// the target footprint are omitted in both event and null to avoid ambiguous
+/// composition of overlapping alleles; immediately adjacent indels are allowed.
+fn with_background_indels(
+    reference: &[u8],
+    snps: &[u8],
+    ctx: u64,
+    core: (u64, u64),
+    key: &str,
+    seed: u64,
+    rate: f64,
+    hap_b: bool,
+    event: Option<&Allele>,
+) -> (Vec<u8>, OriginMap, (u64, u64)) {
+    let mut sites = Stream::new(key, seed, "background-indel-sites-v1");
+    let mut alleles = Stream::new(key, seed, "background-indel-alleles-v1");
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut next = 0;
+    for p in 0..reference.len() {
+        let hit = sites.unit() < rate;
+        let n = 1 + alleles.below(5) as usize;
+        let insertion = alleles.coin();
+        let phase = alleles.coin();
+        let payload: Vec<u8> = (0..n).map(|_| alleles.base()).collect();
+        let end = if insertion {
+            p
+        } else {
+            (p + n).min(reference.len())
+        };
+        let absolute = ctx + p as u64;
+        if !hit || p < next || phase != hap_b || reference[p] == b'N' {
+            continue;
+        }
+        // Include the breakpoint itself in the protected footprint.
+        if absolute <= core.1 && ctx + end as u64 >= core.0 {
+            continue;
+        }
+        edits.push((p, end, if insertion { payload } else { Vec::new() }));
+        next = end.max(p + 1);
+    }
+    if let Some(a) = event {
+        edits.push((
+            (a.start - ctx) as usize,
+            (a.end - ctx) as usize,
+            a.alt.clone(),
+        ));
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut seq = Vec::new();
+    let mut pieces = Vec::new();
+    let mut cursor = 0;
+    let mut target = (0, 0);
+    for (l, r, alt) in edits {
+        if l > cursor {
+            pieces.push((
+                seq.len() as u64,
+                (l - cursor) as u64,
+                Some(ctx + cursor as u64),
+            ));
+            seq.extend_from_slice(&snps[cursor..l]);
+        }
+        if ctx + l as u64 == core.0 && event.is_some() {
+            target = (seq.len() as u64, seq.len() as u64 + alt.len() as u64);
+        }
+        if !alt.is_empty() {
+            pieces.push((seq.len() as u64, alt.len() as u64, None));
+            seq.extend_from_slice(&alt);
+        }
+        cursor = r;
+    }
+    if cursor < snps.len() {
+        pieces.push((
+            seq.len() as u64,
+            (snps.len() - cursor) as u64,
+            Some(ctx + cursor as u64),
+        ));
+        seq.extend_from_slice(&snps[cursor..]);
+    }
+    let boundary = |r: u64| -> u64 {
+        for &(h, n, origin) in &pieces {
+            if let Some(o) = origin {
+                if r >= o && r <= o + n {
+                    return h + r - o;
+                }
+            }
+        }
+        seq.len() as u64
+    };
+    if event.is_none() {
+        target = (boundary(core.0), boundary(core.1));
+    }
+    let event_map = if event.is_some() {
+        HapMap {
+            ctx_start: ctx,
+            left: target.0,
+            alt_len: target.1 - target.0,
+            resume: core.1,
+        }
+    } else {
+        HapMap::identity(ctx, seq.len() as u64)
+    };
+    let map = OriginMap {
+        event: event_map,
+        pieces,
+    };
+    (seq, map, target)
+}
+
 /// Which haplotype interval crosses the event: `[l, r)` on the event haplotype;
 /// on the reference haplotype, `[start, end)` in context coordinates.
 fn crosses(a: u64, b: u64, l: u64, r: u64) -> bool {
@@ -272,6 +427,51 @@ pub fn simulate(
         alt_hap: (map_b.left, map_b.left + map_b.alt_len),
     });
 
+    let (bg_a, bg_b);
+    let (seq_a, seq_b, map_a, map_b, footprint) = if profile.background_indel_rate > 0.0 {
+        let (a, ma, fa) = with_background_indels(
+            &ref_seq,
+            &hap_a,
+            ctx_start,
+            (core_start, core_end),
+            &case.key,
+            seed,
+            profile.background_indel_rate,
+            false,
+            None,
+        );
+        let (b, mb, fb) = with_background_indels(
+            &ref_seq,
+            &hap_b_ref,
+            ctx_start,
+            (core_start, core_end),
+            &case.key,
+            seed,
+            profile.background_indel_rate,
+            true,
+            case.allele(),
+        );
+        bg_a = a;
+        bg_b = b;
+        (
+            &bg_a[..],
+            &bg_b[..],
+            ma,
+            mb,
+            case.allele().map(|_| HapFootprint {
+                ref_hap: fa,
+                alt_hap: fb,
+            }),
+        )
+    } else {
+        (
+            &hap_a[..],
+            seq_b,
+            OriginMap::from(map_a),
+            OriginMap::from(map_b),
+            footprint,
+        )
+    };
     let mut sampler = Sampler {
         profile,
         key: &case.key,
@@ -280,7 +480,7 @@ pub fn simulate(
         discarded_n: 0,
         requested: 0,
     };
-    let mut drawn = sampler.sample(Hap::A, &hap_a, map_a);
+    let mut drawn = sampler.sample(Hap::A, seq_a, map_a);
     drawn.extend(sampler.sample(Hap::B, seq_b, map_b));
 
     // Shuffle so read order and names say nothing about the haplotype.
@@ -384,7 +584,7 @@ struct Sampler<'a> {
 impl Sampler<'_> {
     /// Sample at equal per-base intensity, so a nominal 30x gives about 15x from
     /// each haplotype in unchanged flanks, whatever their lengths.
-    fn sample(&mut self, hap: Hap, seq: &[u8], map: HapMap) -> Vec<Drawn> {
+    fn sample(&mut self, hap: Hap, seq: &[u8], map: OriginMap) -> Vec<Drawn> {
         let p = self.profile;
         let read_len = u64::from(p.read_len);
         let len = seq.len() as u64;
@@ -431,7 +631,7 @@ impl Sampler<'_> {
                 ReadOrigin {
                     segments,
                     inserted_bases,
-                    junction_overhang: map.overhang(a, b),
+                    junction_overhang: map.event.overhang(a, b),
                     reverse,
                 }
             };
@@ -567,6 +767,113 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::case::Allele;
+
+    #[test]
+    fn background_indel_map_preserves_origins_and_event_coordinates() {
+        let reference = vec![b'A'; 200];
+        let allele = Allele::insertion("c", 1100, vec![b'C'; 50]);
+        let (null, nm, nf) = with_background_indels(
+            &reference,
+            &reference,
+            1000,
+            (1100, 1100),
+            "key",
+            7,
+            0.15,
+            true,
+            None,
+        );
+        let (event, em, ef) = with_background_indels(
+            &reference,
+            &reference,
+            1000,
+            (1100, 1100),
+            "key",
+            7,
+            0.15,
+            true,
+            Some(&allele),
+        );
+        let (again, _, _) = with_background_indels(
+            &reference,
+            &reference,
+            1000,
+            (1100, 1100),
+            "key",
+            7,
+            0.15,
+            true,
+            None,
+        );
+        assert_eq!(null, again);
+        assert_eq!(event.len(), null.len() + 50);
+        assert_eq!(ef, (nf.0, nf.0 + 50));
+        assert_eq!(&event[..ef.0 as usize], &null[..nf.0 as usize]);
+        assert_eq!(&event[ef.1 as usize..], &null[nf.0 as usize..]);
+        for (seq, map) in [(&null, &nm), (&event, &em)] {
+            for a in 0..seq.len() - 10 {
+                let (segments, inserted) = map.map(a as u64, (a + 10) as u64);
+                assert_eq!(
+                    segments.iter().map(|s| s.end - s.start).sum::<u64>() + u64::from(inserted),
+                    10
+                );
+                assert!(segments.windows(2).all(|w| w[0].end <= w[1].start));
+            }
+        }
+        assert_eq!(em.map(ef.0, ef.1), (Vec::new(), 50));
+        assert_eq!(em.event.overhang(ef.0, ef.1), 50);
+        assert_eq!(nm.event.overhang(0, null.len() as u64), 0);
+    }
+
+    #[test]
+    fn background_indels_compose_with_a_deletion_and_shift_both_footprints() {
+        let reference = vec![b'A'; 400];
+        let allele = Allele::deletion("c", 1150, 80);
+        let (null, nm, nf) = with_background_indels(
+            &reference,
+            &reference,
+            1000,
+            (1150, 1230),
+            "del",
+            9,
+            0.1,
+            true,
+            None,
+        );
+        let (event, em, ef) = with_background_indels(
+            &reference,
+            &reference,
+            1000,
+            (1150, 1230),
+            "del",
+            9,
+            0.1,
+            true,
+            Some(&allele),
+        );
+        assert_eq!(nf.1 - nf.0, 80);
+        assert_eq!(ef, (nf.0, nf.0));
+        assert_eq!(event.len() + 80, null.len());
+        assert_eq!(&event[..ef.0 as usize], &null[..nf.0 as usize]);
+        assert_eq!(&event[ef.0 as usize..], &null[nf.1 as usize..]);
+        let (origins, inserted) = em.map(ef.0 - 1, ef.0 + 1);
+        assert_eq!(inserted, 0);
+        assert_eq!(
+            origins,
+            vec![
+                RefSegment {
+                    start: 1149,
+                    end: 1150
+                },
+                RefSegment {
+                    start: 1230,
+                    end: 1231
+                }
+            ]
+        );
+        assert_eq!(em.event.overhang(ef.0 - 1, ef.0 + 1), 1);
+        assert_eq!(nm.event.overhang(nf.0 - 1, nf.1 + 1), 0);
+    }
 
     #[test]
     fn hapmap_hand_checked_deletion() {

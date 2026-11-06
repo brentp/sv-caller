@@ -175,6 +175,9 @@ struct RunArgs {
     /// Probability per reference base of a phased heterozygous background SNP.
     #[arg(long, default_value_t = 0.0)]
     background_snp_rate: f64,
+    /// Per-reference-base rate of phased heterozygous 1–5 bp background indels.
+    #[arg(long, default_value_t = 0.0)]
+    background_indel_rate: f64,
     #[arg(long, default_value_t = 5000)]
     flank: u32,
     #[arg(long, value_enum, default_value = "filled")]
@@ -462,6 +465,7 @@ fn run_cases(args: &RunArgs) -> BoxResult<ExitCode> {
         },
         base_error: args.base_error,
         background_snp_rate: args.background_snp_rate,
+        background_indel_rate: args.background_indel_rate,
         flank: args.flank,
         mate_tags: match args.mate_tags {
             MateTagArg::Absent => MateTags::Absent,
