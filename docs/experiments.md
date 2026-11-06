@@ -661,3 +661,25 @@ read-balance change measured 250.35 -> 254.99 child CPU seconds (+1.9%), versus
 illustrate machine-load variation and are not a precise runtime regression estimate.
 Long-allele recruitment research and the unfinished global-pool resource issues are
 recorded separately in [long-allele-recruitment.md](long-allele-recruitment.md).
+
+### Checkout-isolated builds and executable provenance
+
+The historical shared-target failure remains possible when a worktree inherits a
+shared CARGO_TARGET_DIR. The earlier build2.sh workaround used each worktree's own
+.exp-target and copied the binary only after a successful build. The current main
+checkout runs used its own target directory and frozen binary copies; the older
+reports do not independently record binary hashes, so that conclusion relies on the
+recorded build/run procedure.
+
+Use scripts/build-isolated.sh for a checkout-local debug build. It overrides any
+inherited target, rejects symlinks along Cargo's build paths, fails on a build error,
+and prints SHA256 values for both binaries. The harness now adds the running
+executable SHA256 to caller parameters in reports and saved cases. On Linux this
+hashes /proc/self/exe, even if another build replaces the pathname while the run is
+active. A hash identifies a binary; compare it to the build output and source state.
+
+Verified that an inherited incorrect target is overridden, a symlinked target is
+rejected, and a failing build does not report stale binaries. A real harness run
+continued after its executable pathname was replaced and recorded the hash of the
+running binary. The safeguard applies when used; arbitrary other build commands can
+still share a target, so all worktrees and agents must use an isolated target.

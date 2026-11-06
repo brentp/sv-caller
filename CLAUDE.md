@@ -47,6 +47,13 @@ variation, and a contig-limited index removes most mapping difficulty.
 
 ## Building
 
+Each checkout must use its own Cargo target directory. Sharing one between
+worktrees can silently return a binary built from a different checkout. Use
+`scripts/build-isolated.sh` for a debug build; it overrides inherited
+`CARGO_TARGET_DIR`, rejects a symlinked target, stops on build failure, and prints
+binary SHA256 values. Worktrees must also resolve the local `wfa2lib-rs` path.
+Never pipe a build through a command that hides failure before running a benchmark.
+
 This machine has no `g++`:
 
 ```text
