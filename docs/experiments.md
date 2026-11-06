@@ -25,21 +25,23 @@ now available; its results and stricter matching rules are in small-variants.md.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 543 of 988 (55.0%) | 450 of 802 (56.1%) |
-| Matches with known length | 496 | 434 |
-| Exact matches | 480 | 418 |
-| Benchmark-like (500 bp, 30% size) | 585 (59.2%) | 486 (60.6%) |
-| Extra calls in events | 200 | 180 |
+| Matched | 567 of 988 (57.4%) | 461 of 802 (57.5%) |
+| Matches with known length | 520 | 446 |
+| Exact matches | 503 | 431 |
+| Benchmark-like (500 bp, 30% size) | 614 (62.1%) | 498 (62.1%) |
+| Extra calls in events | 225 | 202 |
 | Extra calls in nulls | 0 | 0 |
 | Manta matched | 291 | 247 |
-| Manta matches retained | 269/291 (92.4%) | 230/247 (93.1%) |
-| Manta resolved matches retained with length | 251/260 (96.5%) | 216/224 (96.4%) |
+| Manta matches retained | 272/291 (93.5%) | 230/247 (93.1%) |
+| Manta resolved matches retained with length | 254/260 (97.7%) | 216/224 (96.4%) |
 
-This table includes the XA and MAPQ 0 recruitment described at the end of this log.
+This table includes the XA and MAPQ 0 recruitment and hidden split reads described at the
+end of this log. Scored precision is 71.59% on chr19 and 69.53% on chr20, against Manta's
+83.38% and 87.28%.
 
-Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 543 on chr19 and
-267 to 450 on chr20. Unknown-length matches fall from 167 to 47 and from 142 to 16.
-Extra event calls fall from 257 to 200 and from 201 to 180; null calls fall from 1/0
+Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 567 on chr19 and
+267 to 461 on chr20. Unknown-length matches fall from 167 to 47 and from 142 to 15.
+Extra event calls fall from 257 to 225 on chr19 and rise slightly from 201 to 202 on chr20; null calls fall from 1/0
 to 0/0. Similar recall across contigs is encouraging, but does not establish
 performance on other samples or real reads.
 
@@ -466,9 +468,43 @@ is uniform, so the depth result is optimistic.
 The `no_aligner_signal` label understates what exists: it counts reads with signal at
 diagnostic thresholds, while 71% of these events have such unclipped reads.
 
-### Hidden split reads: a prototype, off by default
+### Hidden split reads
 
-`asm_hidden_split_frags` proposes alleles from reads that fit the reference better on two
-diagonals than on one, following [SurVIndel2](https://pmc.ncbi.nlm.nih.gov/articles/PMC11612505/).
-It gives 573 matched, 527 length known and 509 exact on chr19, but 364 extra calls against 200,
-with nulls at 0. It is not adopted, and has no dedicated unit test or chr20 result yet.
+A read crossing a copy-number change in a repeat often aligns whole with a few mismatches,
+because the copies are alike. Following [SurVIndel2](https://pmc.ncbi.nlm.nih.gov/articles/PMC11612505/),
+`hidden_split_alleles` asks whether such a read fits better on two reference diagonals than
+on one, trying the diagonals its own k-mers seed. This tests each copy count a read could
+show, with no repeat list and no enumeration of alleles. The allele still has to pass the
+read fit test.
+
+| Configuration (chr19) | Matched | Extra | Verdict |
+|---|---|---|---|
+| Any 2 fragments agreeing | 573 | 364 | Rejected |
+| Also compete against every single diagonal | 573 | 364 | No effect: the aligner already uses the best one |
+| Parts of at least 14 bp | 574 | 359 | No effect |
+| Reads placed from both flanks only | 559 | 219 | Considered |
+| Both flanks, or the only proposal at the locus with split positions 14 bp apart | 567 | 225 | Selected |
+
+Of the extra calls added by the first version, 173 of 179 were in tandem repeats and 126
+within 50 bp of the event. Reads inside inserted copies land partly on a similar nearby
+copy, scatter over several jump sizes, and all keep the flank the aligner chose.
+
+Against the previous baseline, on chr19 and chr20:
+
+| Measure | chr19 | chr20 |
+|---|---|---|
+| Matched | 543 to 567 | 450 to 461 |
+| Length known | 496 to 520 | 434 to 446 |
+| Exact | 480 to 503 | 418 to 431 |
+| Extra | 200 to 225 | 180 to 202 |
+| Null | 0 to 0 | 0 to 0 |
+| Scored precision | 73.08% to 71.59% | 71.43% to 69.53% |
+| Gained / lost | 25 / 1 | 12 / 1 |
+
+On chr19, 21 of the 25 gains are deletions, and 20 are in tandem repeats. The loss is a 256 bp
+deletion where a 194 bp hidden-split allele with more fitting reads won the merge. The
+remaining new extra calls are mostly the right locus with the wrong size.
+
+This is a recall gain paid for in precision, and chr20's trade is worse than chr19's. Simulated
+cases hold one event each, so real regions will have more competing proposals and the only-proposal
+rule will fire less often, which should cost recall rather than precision.

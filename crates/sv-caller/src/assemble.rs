@@ -580,6 +580,13 @@ pub fn assembled_alleles(
 /// the reference, a whole number of copies apart when the repeat is regular. Trying the
 /// diagonals seeded by the read's own k-mers tests each copy count the read could show,
 /// with no list of repeats and no enumeration of alleles.
+///
+/// A read inside bases the reference lacks also splits this way: the part in those bases
+/// lands on a similar copy nearby, while the rest stays on the flank the aligner chose.
+/// Such reads scatter over several jump sizes, and all keep one flank. So an allele needs
+/// the reads of a real junction: placed from both flanks, or, because an aligner can
+/// favor one flank throughout, the only proposal here, from clearly different split
+/// positions.
 fn hidden_split_alleles(
     region: &Region,
     evidence: &Evidence,
@@ -588,6 +595,13 @@ fn hidden_split_alleles(
     config: &Config,
 ) -> Vec<(i64, i64, Vec<u8>)> {
     const SEED: usize = 14;
+    #[derive(Default)]
+    struct Vote {
+        frags: BTreeSet<FragId>,
+        from_left: bool,
+        from_right: bool,
+        splits: BTreeSet<usize>,
+    }
     if window.len() < SEED {
         return Vec::new();
     }
@@ -597,7 +611,7 @@ fn hidden_split_alleles(
     }
     let min_change = i64::from(config.min_sv_len);
     let overhang = config.fit_min_overhang as usize;
-    let mut votes: HashMap<(i64, i64), BTreeSet<FragId>> = HashMap::new();
+    let mut votes: HashMap<(i64, i64), Vote> = HashMap::new();
     for &i in &region.reads {
         let r = &evidence.reads[i];
         let len = r.seq.len();
@@ -624,7 +638,7 @@ fn hidden_split_alleles(
         let whole = (0..len).filter(|&q| !on(left, q)).count();
         let whole = whole.min((0..len).filter(|&q| !on(right, q)).count());
         let allowed = (len as f64 * config.fit_max_mismatch).floor() as usize;
-        let mut best: Option<(usize, i64, i64)> = None;
+        let mut best: Option<(usize, i64, i64, i64, usize)> = None;
         for &(da, db) in &pairs {
             if (db - da).abs() < min_change {
                 continue;
@@ -643,13 +657,13 @@ fn hidden_split_alleles(
                     continue;
                 }
                 let at = da + split as i64;
-                let rank = (cost, at, db - da);
+                let rank = (cost, at, db - da, da, split);
                 if best.is_none_or(|b| rank < b) {
                     best = Some(rank);
                 }
             }
         }
-        let Some((cost, at, change)) = best else {
+        let Some((cost, at, change, first, split)) = best else {
             continue;
         };
         if cost > allowed || whole < cost + config.asm_hidden_split_margin {
@@ -679,11 +693,24 @@ fn hidden_split_alleles(
             e = s;
         }
         let key = if change > 0 { (s, e) } else { (s, -change) };
-        votes.entry(key).or_default().insert(r.frag);
+        let vote = votes.entry(key).or_default();
+        vote.frags.insert(r.frag);
+        if first == left {
+            vote.from_left = true;
+        } else {
+            vote.from_right = true;
+        }
+        vote.splits.insert(split);
     }
+    let sole = votes.len() == 1;
+    let independent = |v: &Vote| match (v.splits.first(), v.splits.last()) {
+        (Some(a), Some(b)) => b - a >= SEED,
+        _ => false,
+    };
     votes
         .into_iter()
-        .filter(|(_, f)| f.len() >= config.asm_hidden_split_frags)
+        .filter(|(_, v)| v.frags.len() >= config.asm_hidden_split_frags)
+        .filter(|(_, v)| (v.from_left && v.from_right) || (sole && independent(v)))
         .filter_map(|((s, x), _)| {
             if x > s {
                 return Some((lo + s, lo + x, Vec::new()));
@@ -795,6 +822,109 @@ pub fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::RetainedRead;
+
+    /// A read of `window` lacking `[del, del + 100)`, with `split` bases before the gap.
+    /// The aligner placed it whole on the flank that `from_left` names.
+    fn split_read(
+        window: &[u8],
+        del: usize,
+        split: usize,
+        from_left: bool,
+        frag: u32,
+    ) -> RetainedRead {
+        let first = del - split;
+        let mut seq = window[first..del].to_vec();
+        seq.extend_from_slice(&window[del + 100..del + 100 + (100 - split)]);
+        let start = if from_left { first } else { first + 100 } as i64;
+        RetainedRead {
+            tid: 0,
+            start,
+            end: start + 100,
+            lead_clip: 0,
+            trail_clip: 0,
+            seq,
+            frag,
+        }
+    }
+
+    fn proposals(window: &[u8], reads: Vec<RetainedRead>) -> Vec<(i64, i64)> {
+        let region = Region {
+            tid: 0,
+            start: 0,
+            end: window.len() as i64,
+            reads: (0..reads.len()).collect(),
+            rescued: Vec::new(),
+            context: Vec::new(),
+            alternatives: Vec::new(),
+        };
+        let evidence = Evidence {
+            reads,
+            ..Default::default()
+        };
+        let config = Config {
+            asm_hidden_split_frags: 2,
+            ..Config::default()
+        };
+        let mut out: Vec<_> = hidden_split_alleles(&region, &evidence, window, 0, &config)
+            .into_iter()
+            .map(|(s, e, _)| (s, e))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// A deletion of `[800, 900)` whose first bases are unlike the bases after it, so
+    /// that left-normalizing leaves it in place.
+    fn window_with_fixed_deletion() -> Vec<u8> {
+        let mut w = random(2_000, 11);
+        w[799] = b'A';
+        w[899] = b'C';
+        w
+    }
+
+    #[test]
+    fn hidden_split_reads_from_both_flanks_propose_an_allele() {
+        let w = window_with_fixed_deletion();
+        let reads = vec![
+            split_read(&w, 800, 60, true, 1),
+            split_read(&w, 800, 40, false, 2),
+        ];
+        assert_eq!(proposals(&w, reads), [(800, 900)]);
+    }
+
+    #[test]
+    fn hidden_split_reads_from_one_flank_need_independent_splits() {
+        let w = window_with_fixed_deletion();
+        let spread = vec![
+            split_read(&w, 800, 70, true, 1),
+            split_read(&w, 800, 40, true, 2),
+        ];
+        assert_eq!(proposals(&w, spread), [(800, 900)]);
+        let same_place = vec![
+            split_read(&w, 800, 40, true, 1),
+            split_read(&w, 800, 45, true, 2),
+        ];
+        assert!(proposals(&w, same_place).is_empty());
+    }
+
+    #[test]
+    fn a_one_sided_hidden_split_competing_with_another_proposal_is_dropped() {
+        let w = window_with_fixed_deletion();
+        let other = split_read(&w, 1_300, 50, true, 3);
+        let one_sided = vec![
+            split_read(&w, 800, 70, true, 1),
+            split_read(&w, 800, 40, true, 2),
+            other.clone(),
+        ];
+        assert!(proposals(&w, one_sided).is_empty());
+        let two_sided = vec![
+            split_read(&w, 800, 70, true, 1),
+            split_read(&w, 800, 40, false, 2),
+            other,
+        ];
+        assert_eq!(proposals(&w, two_sided), [(800, 900)]);
+    }
 
     fn random(n: usize, mut x: u64) -> Vec<u8> {
         (0..n)

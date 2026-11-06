@@ -69,8 +69,8 @@ pub struct Config {
     pub assemble: bool,
     /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
     pub asm_recruit_alternatives: bool,
-    /// Fragments that must agree on a two-part read placement to propose its allele. 0 is
-    /// off.
+    /// Fragments that must agree on a two-part read placement to propose its allele. Those
+    /// reads must also look like a real junction; see `hidden_split_alleles`. 0 is off.
     pub asm_hidden_split_frags: usize,
     /// How many fewer mismatches two parts must have than the whole read in one piece.
     pub asm_hidden_split_margin: usize,
@@ -140,7 +140,7 @@ impl Default for Config {
             allele_support_fraction: 0.8,
             assemble: true,
             asm_recruit_alternatives: true,
-            asm_hidden_split_frags: 0,
+            asm_hidden_split_frags: 2,
             asm_hidden_split_margin: 2,
             asm_min_clip: 5,
             asm_min_indel: 2,
