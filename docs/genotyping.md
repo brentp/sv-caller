@@ -1,5 +1,11 @@
 # Support, Filtering, Genotyping, And Validation
 
+## Diploid Model
+
+[`genotype.rs`](../crates/sv-caller/src/genotype.rs) now chooses among a locus's alleles and writes `GT`, `GQ`,
+`QUAL` and `ALLELE_GQ` for those it scores. These values are not calibrated. Alleles that were never scored,
+including insertions of unknown sequence, keep `GT=./.`. See [experiments.md](experiments.md).
+
 ## Initial Discovery Output
 
 The first caller in [caller-design.md](caller-design.md) reports fragment support,

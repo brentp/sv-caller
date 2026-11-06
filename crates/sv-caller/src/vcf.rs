@@ -31,7 +31,11 @@ const HEADER: &str = "\
 ##FILTER=<ID=UnexplainedReads,Description=\"Nearby reads fit neither this allele, reference, nor supported local alternate hypotheses\">\n\
 ##FILTER=<ID=LowRepeatSpanEvidence,Description=\"Repeat candidate lacks the selected fragment-span evidence threshold\">\n\
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
-##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype, not yet inferred\">
+##FILTER=<ID=GenotypeRef,Description=\"The likeliest diploid genotype at this locus is homozygous reference\">
+##FILTER=<ID=LowGQ,Description=\"Too little confidence that this locus differs from the reference\">
+##INFO=<ID=ALLELE_GQ,Number=1,Type=Float,Description=\"Phred probability that no haplotype carries this allele\">
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype; a missing allele means another alternate allele, reported on its own line\">
+##FORMAT=<ID=GQ,Number=1,Type=Float,Description=\"Phred probability that the likeliest diploid genotype at this locus is wrong\">
 ##ALT=<ID=DEL,Description=\"Deletion\">
 ##ALT=<ID=INS,Description=\"Insertion\">
 ";
@@ -194,8 +198,23 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     for (key, n) in counts {
         let _ = write!(info, ";{key}={n}");
     }
+    if let Some(g) = &c.genotype {
+        let _ = write!(info, ";ALLELE_GQ={:.1}", g.allele_gq);
+    }
+    let (qual, sample) = match &c.genotype {
+        Some(g) => {
+            let gt = match (g.copies, g.compound) {
+                (2, _) => "1/1",
+                (1, true) => "./1",
+                (1, false) => "0/1",
+                _ => "0/0",
+            };
+            (format!("{:.1}", g.qual), format!("GT:GQ\t{gt}:{:.1}", g.gq))
+        }
+        None => (".".to_owned(), "GT\t./.".to_owned()),
+    };
     Ok(format!(
-        "{}\t{}\tsv{i}\t{ref_allele}\t{alt}\t.\t{filter}\t{info}\tGT\t./.\n",
+        "{}\t{}\tsv{i}\t{ref_allele}\t{alt}\t{qual}\t{filter}\t{info}\t{sample}\n",
         c.contig,
         anchor0 + 1
     ))
@@ -222,6 +241,7 @@ mod tests {
             precise: true,
             repeat_span_log_likelihood: None,
             alt_fit: None,
+            genotype: None,
             filters: Vec::new(),
         };
         call.alt_fit = Some(crate::calling::AltFit {
@@ -249,6 +269,50 @@ mod tests {
     }
 
     #[test]
+    fn a_genotyped_call_reports_its_genotype_and_qualities() {
+        let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
+        let mut call = SvCall {
+            contig: "c".to_owned(),
+            start: 4,
+            end: 10,
+            kind: Kind::Del,
+            seq: None,
+            inserted: None,
+            support: 3,
+            sources: BTreeMap::new(),
+            precise: true,
+            repeat_span_log_likelihood: None,
+            alt_fit: None,
+            genotype: None,
+            filters: Vec::new(),
+        };
+        let fields = |c: &SvCall| {
+            let text = record(0, c, &reference).unwrap();
+            let f: Vec<String> = text.trim_end().split('\t').map(str::to_owned).collect();
+            (f[5].clone(), f[7].clone(), f[8].clone(), f[9].clone())
+        };
+        let (qual, _, format, sample) = fields(&call);
+        assert_eq!(
+            (qual.as_str(), format.as_str(), sample.as_str()),
+            (".", "GT", "./.")
+        );
+        for (copies, compound, gt) in [(1, false, "0/1"), (2, false, "1/1"), (1, true, "./1")] {
+            call.genotype = Some(crate::calling::CallGenotype {
+                copies,
+                compound,
+                qual: 123.44,
+                gq: 45.66,
+                allele_gq: 40.0,
+            });
+            let (qual, info, format, sample) = fields(&call);
+            assert_eq!(qual, "123.4");
+            assert!(info.contains("ALLELE_GQ=40.0"), "{info}");
+            assert_eq!(format, "GT:GQ");
+            assert_eq!(sample, format!("{gt}:45.7"));
+        }
+    }
+
+    #[test]
     fn resolved_insertion_replacing_reference_writes_both_alleles_and_net_size() {
         let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
         let call = SvCall {
@@ -267,6 +331,7 @@ mod tests {
             precise: true,
             repeat_span_log_likelihood: None,
             alt_fit: None,
+            genotype: None,
             filters: Vec::new(),
         };
         let text = record(0, &call, &reference).unwrap();

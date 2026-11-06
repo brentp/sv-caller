@@ -9,9 +9,10 @@ precision. See [experiments.md](experiments.md) for completed experiments.
 
 ## Current position
 
-With the read pool, chr19 / chr20 are at 660 / 551 matched, 641 / 525 known length, 197 / 174 extra
-calls, 0 / 0 null calls, and scored precision 77.01% / 76.00%, against Manta's 291 / 247 matched and
-83.38% / 87.28%. The goal is to keep raising recall and to reach Manta's precision.
+With the read pool and the genotyper, chr19 / chr20 are at 676 / 569 matched, 655 / 544 known length, 128 / 119
+extra calls, 0 / 0 null calls, and scored precision 84.08% / 82.70%, against Manta's 291 / 247 matched and 83.38% /
+87.28%. Across both contigs, ours is 83.45% (1,245 matched, 247 extra) and Manta's 85.13% (538 matched, 94 extra). The
+goal is to keep raising recall and to reach Manta's precision.
 
 **Most extra calls are wrong alleles at real events, not calls in empty regions.** On the panel before
 the read pool, 137 of 206 chr19 extra calls sat at events with no match, so each counted as both a miss
@@ -37,12 +38,15 @@ because the copies at both edges are nearly identical.
 - **Reference-anchored best paths:** greedy walks can leave the true path at any branch and end anywhere. GATK
   HaplotypeCaller's approach, the k-best paths between reference anchors, gives whole haplotypes. Tandem copy
   number is a cycle count in such a graph.
-- **A diploid fragment-likelihood genotyper:** [Manta](https://github.com/Illumina/manta/blob/master/docs/methods/primary/methods.tex)
-  scores fragments as P(len|a) P(r1|a) P(r2|a) with a genotype quality filter; [Platypus](https://pubmed.ncbi.nlm.nih.gov/25017105/)
-  also compares haplotype pairs. We pick alleles with ordered rules instead.
 
 ## Avenues not yet tested
 
+- **Broader proposals, now that the genotyper rejects wrong ones.** Of 91 chr19 cases left imprecise or wrong-type,
+  67 never had the true size proposed. Before the genotyper, wider proposals cost precision; re-test them.
+- **An existence test independent of the reads that built an allele.** Removing `NoAltSupport` gains 22 known lengths
+  on chr19 but adds 89 extra calls and 5 null calls. The model selects among alleles well and decides whether an
+  allele exists poorly, possibly because assembled alleles are scored by the reads that built them.
+- **Long insertions.** Extra calls at insertions of 1 kb or more barely changed, 55 to 53.
 - **A whole-contig sample.** Simulating one sample with all events at once would test pool contamination and give
   a precision estimate less flattered by isolated cases.
 - **Real reads.** Nothing has run on a real BAM. The read pool's index does not scale to a whole genome as written.

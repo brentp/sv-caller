@@ -13,6 +13,7 @@ use crate::config::{Config, Library};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
 use crate::fit::read_fit;
+use crate::genotype::{LocusGenotype, RescuedIndex, genotype_locus};
 use crate::reference::RefSource;
 use crate::repeat::best_period_identity;
 use crate::spans::{best_change, log_likelihood, repeat_extent};
@@ -55,6 +56,21 @@ pub struct AltFit {
     pub method: AltFitMethod,
 }
 
+/// What the diploid model concluded about a chosen allele.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CallGenotype {
+    /// Copies of this allele in the likeliest pair.
+    pub copies: u8,
+    /// The likeliest pair's other haplotype is a different alternate allele.
+    pub compound: bool,
+    /// `-10 log10 P(reference homozygote | reads)`.
+    pub qual: f64,
+    /// `-10 log10 P(the likeliest pair is wrong | reads)`.
+    pub gq: f64,
+    /// `-10 log10 P(no haplotype carries this allele | reads)`.
+    pub allele_gq: f64,
+}
+
 /// One candidate and its supporting fragments. Unresolved candidates stay here for
 /// inspection even though they produce no call.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +100,8 @@ pub struct Candidate {
     pub repeat_span_log_likelihood: Option<f64>,
     /// Ordinary-length fragments crossing the allele's weakest base, when measured.
     pub bridging: u32,
+    /// The diploid model's verdict, when it ran.
+    pub genotype: Option<CallGenotype>,
     pub filters: Vec<&'static str>,
 }
 
@@ -107,6 +125,7 @@ impl Candidate {
             assembled: false,
             repeat_span_log_likelihood: None,
             bridging: 0,
+            genotype: None,
             filters: Vec::new(),
         }
     }
@@ -148,6 +167,8 @@ pub struct SvCall {
     pub repeat_span_log_likelihood: Option<f64>,
     /// Advisory raw fit of the selected, still-complete allele.
     pub alt_fit: Option<AltFit>,
+    /// The diploid model's verdict, when it ran.
+    pub genotype: Option<CallGenotype>,
     pub filters: Vec<&'static str>,
 }
 
@@ -365,14 +386,35 @@ pub fn call_evidence(
             library,
         )
     };
-    let mut candidates = merge_same_locus_scored(
-        candidates,
-        &same_repeat,
-        &spans_at,
-        &mut read_test,
-        config,
-        library,
-    )?;
+    let mut candidates = if config.genotype {
+        let rescued = RescuedIndex::new(&evidence);
+        let mut genotyper = |alleles: &[&Candidate]| {
+            let Some(contig) = alleles.first().and_then(|c| name_of(c.tid)) else {
+                return Ok(None);
+            };
+            genotype_locus(
+                alleles, contig, &evidence, &rescued, reference, config, library,
+            )
+        };
+        merge_by_genotype(
+            candidates,
+            &same_repeat,
+            &spans_at,
+            &mut read_test,
+            &mut genotyper,
+            config,
+            library,
+        )?
+    } else {
+        merge_same_locus_scored(
+            candidates,
+            &same_repeat,
+            &spans_at,
+            &mut read_test,
+            config,
+            library,
+        )?
+    };
     for &i in &rest {
         if !used.contains(&i) {
             candidates.push(unresolved(&clusters[i]));
@@ -405,6 +447,7 @@ pub fn call_evidence(
             precise: c.precise,
             repeat_span_log_likelihood: c.repeat_span_log_likelihood,
             alt_fit: c.alt_fit(),
+            genotype: c.genotype,
             filters: c.filters.clone(),
         });
     }
@@ -755,6 +798,179 @@ fn merge_same_locus_scored(
         .collect();
     merged.append(&mut prefiltered);
     Ok(merged)
+}
+
+type Genotyper<'a> = dyn FnMut(&[&Candidate]) -> Result<Option<LocusGenotype>> + 'a;
+
+/// Whether a candidate proposes a complete allele the diploid model can test.
+fn has_allele(c: &Candidate) -> bool {
+    c.precise && (c.kind == Kind::Del || c.seq.is_some())
+}
+
+/// Decide each locus with the diploid model, across types: a deletion and an insertion at one
+/// place are competing explanations of the same reads. A locus keeps the alternate alleles of
+/// its likeliest pair of haplotypes. The rest give up their fragments to what was kept.
+///
+/// Candidates with no allele to test take the usual merge, then yield to a called allele at
+/// their locus. Alone they stand, as nothing can be said about a sequence that is unknown.
+#[allow(clippy::too_many_arguments)]
+fn merge_by_genotype(
+    candidates: Vec<Candidate>,
+    same_repeat: &dyn Fn(i32, i64, i64) -> bool,
+    spans_at: &dyn Fn(i32, i64, i64) -> Vec<i64>,
+    read_test: &mut ReadBalanceTest<'_>,
+    genotyper: &mut Genotyper<'_>,
+    config: &Config,
+    library: &Library,
+) -> Result<Vec<Candidate>> {
+    let (candidates, mut prefiltered): (Vec<_>, Vec<_>) =
+        candidates.into_iter().partition(|c| c.filters.is_empty());
+    let (mut testable, others): (Vec<_>, Vec<_>) = candidates.into_iter().partition(has_allele);
+    let others =
+        merge_same_locus_scored(others, same_repeat, spans_at, read_test, config, library)?;
+
+    let window = (config.locus_window * library.median) as i64;
+    testable.sort_by_key(|c| (c.tid, c.start, c.end, c.kind));
+    let mut groups: Vec<Vec<Candidate>> = Vec::new();
+    for c in testable {
+        let same = groups.last().is_some_and(|g| {
+            let seed = &g[0];
+            seed.tid == c.tid
+                && (c.start - seed.start <= window || same_repeat(seed.tid, seed.start, c.start))
+        });
+        if same {
+            groups.last_mut().expect("checked above").push(c);
+        } else {
+            groups.push(vec![c]);
+        }
+    }
+
+    let mut merged: Vec<Candidate> = Vec::new();
+    // The called alleles' positions, for the candidates with nothing to test.
+    let mut called: Vec<usize> = Vec::new();
+    for mut group in groups {
+        rank_at_locus(&mut group, config);
+        let view: Vec<&Candidate> = group.iter().collect();
+        let verdict = genotyper(&view)?;
+        // A balance test sees the other proposals at this locus.
+        let balances: Vec<Option<AlleleBalance>> = match &verdict {
+            Some(v) if config.genotype_read_balance => {
+                let mut out = vec![None; group.len()];
+                for i in [v.pair.0, v.pair.1].into_iter().flatten() {
+                    let c = &group[i];
+                    if c.alt_support.is_some_and(|n| n >= config.min_support)
+                        && c.fragments.len() >= config.min_support as usize
+                        && net_change(c).abs() >= i64::from(config.min_sv_len)
+                    {
+                        out[i] = read_test(c, &view)?;
+                    }
+                }
+                out
+            }
+            _ => vec![None; group.len()],
+        };
+        let start = merged.len();
+        let competing = group.len() > 1;
+        // Winners first, then the losers' fragments go to them.
+        let winners: Vec<usize> = match &verdict {
+            Some(v) => {
+                let mut w: Vec<usize> = [v.pair.0, v.pair.1].into_iter().flatten().collect();
+                w.dedup();
+                w
+            }
+            None => Vec::new(),
+        };
+        let keep: Vec<usize> = if winners.is_empty() {
+            vec![0]
+        } else {
+            winners.clone()
+        };
+        let mut losers = Vec::new();
+        for (i, mut c) in group.into_iter().enumerate() {
+            if !keep.contains(&i) {
+                losers.push(c);
+                continue;
+            }
+            if let Some(v) = &verdict {
+                let copies = [v.pair.0, v.pair.1]
+                    .iter()
+                    .filter(|&&x| x == Some(i))
+                    .count() as u8;
+                c.genotype = Some(CallGenotype {
+                    copies,
+                    compound: v.pair.0.is_some() && v.pair.0 != v.pair.1,
+                    qual: v.qual,
+                    gq: v.gq,
+                    allele_gq: v.allele_gq[i],
+                });
+                if winners.is_empty() {
+                    c.filters.push("GenotypeRef");
+                } else if v.qual < config.genotype_min_gq {
+                    c.filters.push("LowGQ");
+                }
+                if config.genotype_span_veto && competing {
+                    reject_contradicted_length(&mut c, spans_at, config, library);
+                }
+                if (c.kind == Kind::Del || c.seq.is_some())
+                    && let Some(balance) = &balances[i]
+                {
+                    apply_read_balance(&mut c, balance, config);
+                }
+            }
+            merged.push(c);
+        }
+        for other in losers {
+            let target = (start..merged.len())
+                .find(|&m| merged[m].kind == other.kind)
+                .unwrap_or(start);
+            let keep = &mut merged[target];
+            keep.fragments.extend(other.fragments);
+            for (source, n) in other.sources {
+                *keep.sources.entry(source).or_default() += n;
+            }
+        }
+        if !winners.is_empty() {
+            called.extend(start..merged.len());
+        }
+    }
+
+    for other in others {
+        let absorbed = called.iter().copied().find(|&m| {
+            let w = &merged[m];
+            if w.tid != other.tid || !w.filters.is_empty() {
+                return false;
+            }
+            if other.kind == Kind::Del {
+                let overlap = w.end.min(other.end) - w.start.max(other.start);
+                return w.kind == Kind::Del
+                    && overlap * 2 > (w.end - w.start).max(other.end - other.start);
+            }
+            let (a, b) = (w.start.min(other.start), w.start.max(other.start));
+            b - a <= window || same_repeat(w.tid, a, b)
+        });
+        match absorbed {
+            Some(m) => {
+                let keep = &mut merged[m];
+                keep.fragments.extend(other.fragments);
+                for (source, n) in other.sources {
+                    *keep.sources.entry(source).or_default() += n;
+                }
+            }
+            None => merged.push(other),
+        }
+    }
+    merged.append(&mut prefiltered);
+    Ok(merged)
+}
+
+/// Order a locus's candidates from most to least preferred by [`best_at_locus`], so the
+/// allele limit and the model's ties keep the old preference.
+fn rank_at_locus(group: &mut Vec<Candidate>, config: &Config) {
+    let mut rest = std::mem::take(group);
+    while !rest.is_empty() {
+        let best = best_at_locus(&rest, config);
+        group.push(rest.remove(best));
+    }
 }
 
 /// Keep the original merge interface for policy fixtures, without reference scoring.
@@ -1450,6 +1666,127 @@ mod tests {
             &lib(),
         );
         assert_eq!(distinct.len(), 2);
+    }
+
+    /// A precise allele with one fragment of its own.
+    fn proposal(kind: Kind, start: i64, end: i64, seq: Option<usize>, frag: u32) -> Candidate {
+        let mut c = Candidate::new(kind, 0, start, end);
+        c.precise = true;
+        c.seq = seq.map(|n| vec![b'A'; n]);
+        c.inserted = seq.map(|n| n as u32);
+        c.alt_support = Some(5);
+        c.add(frag, Source::Assembly);
+        c
+    }
+
+    fn verdict(pair: (Option<usize>, Option<usize>), qual: f64, n: usize) -> LocusGenotype {
+        LocusGenotype {
+            pair,
+            qual,
+            gq: 30.0,
+            allele_gq: vec![30.0; n],
+        }
+    }
+
+    /// Run the merge with a fixed verdict, recording which alleles were offered.
+    fn by_genotype(
+        candidates: Vec<Candidate>,
+        verdict: LocusGenotype,
+    ) -> (Vec<Candidate>, Vec<usize>) {
+        let mut offered = Vec::new();
+        let merged = merge_by_genotype(
+            candidates,
+            &|_, _, _| false,
+            &|_, _, _| Vec::new(),
+            &mut |_, _| Ok(None),
+            &mut |alleles| {
+                offered.push(alleles.len());
+                Ok(Some(verdict.clone()))
+            },
+            &Config::default(),
+            &lib(),
+        )
+        .unwrap();
+        (merged, offered)
+    }
+
+    #[test]
+    fn one_locus_spans_types_and_keeps_only_the_likeliest_pair() {
+        let (merged, offered) = by_genotype(
+            vec![
+                proposal(Kind::Del, 1000, 1100, None, 1),
+                proposal(Kind::Ins, 1010, 1010, Some(100), 2),
+                proposal(Kind::Ins, 1020, 1020, Some(60), 3),
+            ],
+            verdict((None, Some(0)), 100.0, 3),
+        );
+        assert_eq!(offered, vec![3], "a deletion and insertions compete");
+        assert_eq!(merged.len(), 1);
+        let genotype = merged[0].genotype.unwrap();
+        assert_eq!((genotype.copies, genotype.compound), (1, false));
+        assert_eq!(
+            merged[0].fragments.len(),
+            3,
+            "the rest give up their fragments"
+        );
+        assert!(merged[0].filters.is_empty());
+    }
+
+    #[test]
+    fn two_different_alleles_can_both_be_kept() {
+        let (merged, _) = by_genotype(
+            vec![
+                proposal(Kind::Ins, 1000, 1000, Some(100), 1),
+                proposal(Kind::Ins, 1000, 1000, Some(60), 2),
+            ],
+            verdict((Some(0), Some(1)), 100.0, 2),
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().all(|c| c.genotype.unwrap().compound));
+    }
+
+    #[test]
+    fn a_reference_verdict_or_low_confidence_filters_the_call() {
+        let one = || vec![proposal(Kind::Del, 1000, 1100, None, 1)];
+        let (reference, _) = by_genotype(one(), verdict((None, None), 0.0, 1));
+        assert_eq!(reference[0].filters, ["GenotypeRef"]);
+        let (low, _) = by_genotype(one(), verdict((None, Some(0)), 19.0, 1));
+        assert_eq!(low[0].filters, ["LowGQ"]);
+        let (enough, _) = by_genotype(one(), verdict((None, Some(0)), 20.0, 1));
+        assert!(enough[0].filters.is_empty());
+    }
+
+    #[test]
+    fn distant_alleles_are_separate_loci() {
+        let (merged, offered) = by_genotype(
+            vec![
+                proposal(Kind::Del, 1000, 1100, None, 1),
+                proposal(Kind::Del, 9000, 9100, None, 2),
+            ],
+            verdict((None, Some(0)), 100.0, 1),
+        );
+        assert_eq!(offered, vec![1, 1]);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn an_insertion_of_unknown_sequence_yields_only_to_a_called_allele() {
+        let unknown = || {
+            let mut c = Candidate::new(Kind::Ins, 0, 1005, 1005);
+            c.precise = true;
+            c.add(7, Source::Clip);
+            c.add(8, Source::Clip);
+            c
+        };
+        let del = || proposal(Kind::Del, 1000, 1100, None, 1);
+        let (called, _) = by_genotype(vec![del(), unknown()], verdict((None, Some(0)), 100.0, 1));
+        assert_eq!(called.len(), 1);
+        assert_eq!(called[0].fragments.len(), 3);
+        let (rejected, _) = by_genotype(vec![del(), unknown()], verdict((None, None), 0.0, 1));
+        assert_eq!(rejected.len(), 2, "it stands when nothing was called");
+        let (alone, offered) = by_genotype(vec![unknown()], verdict((None, None), 0.0, 0));
+        assert!(offered.is_empty(), "there is nothing to test");
+        assert_eq!(alone.len(), 1);
     }
 
     #[test]

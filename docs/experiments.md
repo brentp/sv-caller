@@ -25,19 +25,19 @@ now available; its results and stricter matching rules are in small-variants.md.
 
 | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|
-| Matched | 660 of 988 (66.8%) | 551 of 802 (68.7%) |
-| Matches with known length | 641 | 525 |
-| Exact matches | 626 | 500 |
-| Extra calls in events | 197 | 174 |
+| Matched | 676 of 988 (68.4%) | 569 of 802 (70.9%) |
+| Matches with known length | 655 | 544 |
+| Exact matches | 639 | 521 |
+| Extra calls in events | 128 | 119 |
 | Extra calls in nulls | 0 | 0 |
-| Scored precision | 77.01% | 76.00% |
+| Scored precision | 84.08% | 82.70% |
 | Manta matched | 291 | 247 |
 | Manta scored precision | 83.38% | 87.28% |
-| Manta matches retained | 281/291 (96.6%) | 242/247 (98.0%) |
-| Manta resolved matches retained with length | 256/260 (98.5%) | 218/224 (97.3%) |
+| Manta matches retained | 286/291 (98.3%) | 246/247 (99.6%) |
+| Manta resolved matches retained with length | 259/260 (99.6%) | 222/224 (99.1%) |
 
-Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 660 on chr19 and 267 to 551
-on chr20. Extra event calls fall from 257 to 197 and from 201 to 174. Similar results across
+Relative to Milestone 1 (13b4b58), primary matches rise from 321 to 676 on chr19 and 267 to 569
+on chr20. Extra event calls fall from 257 to 128 and from 201 to 119. Similar results across
 contigs are encouraging, but do not establish performance on other samples or real reads. Open
 problems and research directions are in [recall-research.md](recall-research.md).
 
@@ -979,3 +979,76 @@ though it was not a controlled measurement. The 20-49 bp lane has not been re-me
 Sizes have a hard limit on this library. For chr19 insertions of at least 300 bp, none of the 86 events
 with a longest exact repeat of 150 bp or more got an exact size; a read cannot cross such a repeat, and for
 350 bp or more neither can an ordinary fragment.
+
+### One diploid likelihood over a locus's alleles
+
+Most extra calls were wrong alleles at real events, chosen by an ordered tuple and then checked by separate
+rules. `genotype.rs` follows Manta's published scoring, extended to several alternate alleles: each read is
+aligned to each whole haplotype, with no anchoring (Myers's bit-vector search, which gives every placement, where
+WFA's free-ended score gives one number), a fragment takes the placements best explaining its bases and implied
+length, and every unordered pair of haplotypes is a genotype. A locus keeps the alternate alleles of its likeliest
+pair. It spans types, so a deletion competes with an insertion at one place. Manta's values were fixed before any
+run: heterozygosity 1e-5, chimera 1e-3, mapping error 1e-6 / 1e-4, MinGQ 20. Ours, also fixed in advance: base error
+0.01, and a relative prior of 0.1 on two different alternate alleles.
+
+| chr19 / chr20 | Matched | Length known | Exact | Extra | Null | Scored precision |
+|---|---|---|---|---|---|---|
+| Before | 660 / 551 | 641 / 525 | 626 / 500 | 197 / 174 | 0 / 0 | 77.01% / 76.00% |
+| With genotyper | 676 / 569 | 655 / 544 | 639 / 521 | 128 / 119 | 0 / 0 | 84.08% / 82.70% |
+
+Gained 20 / 19, lost 4 / 1. All 4 chr19 losses and no chr20 loss had a known length. All 4 are in tandem repeats:
+in each, another proposal explains the true allele's reads, and in one (a 197 bp deletion) the winner then fails
+`NoAltSupport`, so nothing is reported. Extras fall 35% / 32%, so chr20 narrowly misses the
+one-third target. On chr19, wrong-type extras fall 58 -> 11, extras at events that also matched fall 63 -> 11,
+and deletion calls among extras fall 64 -> 11. Too-short same-type alleles barely change (63 -> 61), nor do extras
+at insertions of 1 kb or more (55 -> 53). Chr19 precision now passes Manta's 83.38%; chr20 stays below its 87.28%.
+
+**What it can't do.** Of 91 chr19 cases left imprecise or wrong-type, 67 never had the true size proposed (within
+10%, of the right type, within 1 kb), 14 had it proposed and it lost, and 10 had it win but still fail to match. A selector cannot choose an allele nobody proposed,
+so most remaining extras are a proposal problem.
+
+**Copy counts.** Reads crossing one junction don't separate copy counts, as expected. Only fragments or reads
+reaching past the whole repeat do, so this stops at a tract near a fragment length. Maximizing over placements also
+leaves a bias: a too-long repeat allele lets a read slide to the ideal length, gaining about 1 nat per fragment over
+the true allele. A Gaussian kernel in place of Manta's tail probability, meant to halve this, changed nothing useful
+(675 / 654, 129 extras; rejected).
+
+**Which rules it replaces**, each removal measured on chr19 (chr20 where shown). Removals marked * ran before the
+interior-fragment change below, which by itself added 2 extras and no matches.
+
+| Removed | Matched | Length known | Extra | Null | Verdict |
+|---|---|---|---|---|---|
+| Nothing | 676 / 569 | 655 / 544 | 128 / 119 | 0 / 0 | |
+| Tuple's bridging and longest terms, now only tie-breaks | 675 | 654 | 131 | 0 | Nearly redundant |
+| Read balance | 674* / 567 | 655* / 544 | 130* / 121 | 0 / 0 | Nearly redundant |
+| Span veto | 670* | 660* | 132* | 0 | A trade: +5 length known, -6 matched |
+| Read balance and span veto | 668* / 559 | 660* / 552 | 136* / 129 | 0 / 0 | The same trade |
+| `NoAltSupport` | 685 | 677 | 217 | 5 | **Not redundant** |
+| `NoAltSupport`, using the model's count at a two-edit margin | 675 | 667 | 202 | 5 | **Not redundant** |
+
+So the model chooses between alleles well and decides whether one exists poorly: it passes alleles the anchored fit
+rejects, including in null windows. Assembled alleles are built from the reads that then score them, so those reads
+aren't independent evidence, which may be why. Removing the minimum does gain 22 known lengths, so anchored fit is
+also rejecting real alleles; a test independent of the reads that built the allele might recover them.
+
+Also tested on chr19, and not adopted: withholding an insertion's size or filtering a deletion at allele GQ below 20
+(677 / 652, 127 extras); scoring without rescued reads (671 / 649, 127 extras), so they stay in; and letting only alleles
+with anchored support compete (676 / 656, 139 extras), which recovers that 197 bp deletion but shows that alleles which
+can't be reported usefully mask wrong ones. MinGQ itself rarely fires: 12 calls on chr19.
+
+**Changed after seeing results.** A fragment inside the interval an allele removes now counts wholly for the other
+haplotype. Each one otherwise gives any allele keeping that interior a free ln 2. It's a correction for all deletions,
+not a threshold, but it recovered none of the lost cases and added 2 extras. It is kept as the correct model and has no
+measured benefit here.
+
+**Departures from Manta.** MinGQ applies to `-10 log10 P(reference homozygote)`, because several alleles can share one
+site; pair evidence is used at every size rather than ramped out below 500 bp; pairs are unordered, as retained reads
+don't hold strand; and a read's likelihood uses edit distance, not base qualities.
+
+**Limits.** The simulation flatters this. With one event per case, the two-allele limit is never tested against real
+compound alleles, and with no background variation a read's edits nearly all come from the allele. GQ is not
+calibrated: it reached 42 for a lost tandem-repeat deletion. Rescued reads are bounded here to one locus's copies; in a
+real genome, mates from other copies of a repeat family could fit an allele by homology. Cost is local to a locus and
+bounded (7 alleles, 3,000 fragments, 64 placements per read per haplotype), with no global index, so it can scale, but
+this has not been run on a whole genome. On 247 chr19 cases, run twice each under load, caller user CPU rose from
+171 / 154 s to 186 / 209 s, about +22%, with peak memory unchanged. That is not a controlled measurement.

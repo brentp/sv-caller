@@ -85,6 +85,16 @@ pub struct Config {
     /// Minimum fraction of all examined fragments fitting no available haplotype.
     /// This exploratory threshold is not a calibrated genotype likelihood.
     pub unexplained_fraction: f64,
+    /// Choose among the alleles at a locus with one diploid likelihood. See `crate::genotype`.
+    pub genotype: bool,
+    /// Lowest `-10 log10 P(reference homozygote)` for a genotyped allele to pass: Manta's MinGQ.
+    pub genotype_min_gq: f64,
+    /// Most alleles scored at one locus, the best-supported first. Pairs grow as its square.
+    pub genotype_max_alleles: usize,
+    /// Also apply the read-balance test to genotyped alleles.
+    pub genotype_read_balance: bool,
+    /// Also apply the fragment-span veto to genotyped alleles.
+    pub genotype_span_veto: bool,
     /// Assemble reads that disagree with the reference, to find alleles directly.
     pub assemble: bool,
     /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
@@ -216,6 +226,11 @@ impl Default for Config {
             span_reach: 1000,
             unexplained_score: 32,
             unexplained_fraction: 0.1,
+            genotype: true,
+            genotype_min_gq: 20.0,
+            genotype_max_alleles: 7,
+            genotype_read_balance: true,
+            genotype_span_veto: true,
             assemble: true,
             asm_recruit_alternatives: true,
             asm_multi_context: true,
