@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import resource
 import subprocess
+import sys
 import time
 
 
@@ -27,6 +28,9 @@ def main():
     repeat_switches = p.add_mutually_exclusive_group()
     repeat_switches.add_argument('--repeat-expansion', action='store_true', help='enable experimental repeat-copy discovery')
     repeat_switches.add_argument('--no-repeat-expansion', action='store_true')
+    multi_context_switches = p.add_mutually_exclusive_group()
+    multi_context_switches.add_argument('--multi-context', action='store_true', help='enable multi-context assembly (the default)')
+    multi_context_switches.add_argument('--fixed-k-only', action='store_true', help='use only the original independent fixed-k assembly passes')
     loop_switches = p.add_mutually_exclusive_group()
     loop_switches.add_argument('--reject-looped-contigs', action='store_true')
     loop_switches.add_argument('--allow-looped-contigs', action='store_true')
@@ -68,6 +72,10 @@ def main():
             command += ['--reject-looped-contigs']
         if args.allow_looped_contigs:
             command += ['--allow-looped-contigs']
+        if args.fixed_k_only:
+            command += ['--fixed-k-only']
+        else:
+            command += ['--multi-context']
         before = time.monotonic()
         result = subprocess.run(command, capture_output=True, text=True)
         elapsed = time.monotonic() - before
@@ -94,8 +102,11 @@ def main():
               'no_repeat_expansion': args.no_repeat_expansion,
               'reject_looped_contigs': args.reject_looped_contigs,
               'allow_looped_contigs': args.allow_looped_contigs,
+              'multi_context': not args.fixed_k_only,
               'wall_seconds': time.monotonic() - start,
               'child_cpu_seconds': usage1.ru_utime + usage1.ru_stime - usage0.ru_utime - usage0.ru_stime,
+              'peak_child_maxrss': usage1.ru_maxrss,
+              'peak_child_maxrss_unit': 'bytes' if sys.platform == 'darwin' else 'KiB',
               'case_count': len(cases), 'passing_calls': sum(c['passing'] for c in cases),
               'cases': cases}
     (args.out / 'benchmark.json').write_text(json.dumps(report, indent=2) + '\n')

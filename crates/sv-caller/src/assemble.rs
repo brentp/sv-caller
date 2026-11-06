@@ -246,6 +246,142 @@ pub fn assemble(
     contigs
 }
 
+/// Walk with the longest context that reads support at each step, rather than one k-mer
+/// size. Short k-mers survive thin coverage but cannot tell near-identical copies apart;
+/// long ones can, wherever a read reaches that far. Given `ks`, a step uses the longest
+/// size with any supported extension, so a walk only falls back on a short context
+/// where no read holds a longer one. It stops when the longest context repeats.
+pub fn assemble_longest_context(
+    reads: &[&[u8]],
+    ks: &[usize],
+    min_count: u32,
+    max_contigs: usize,
+    max_len: usize,
+) -> Vec<Contig> {
+    let mut ks: Vec<usize> = ks
+        .iter()
+        .copied()
+        .filter(|&k| k > 0 && k <= max_len)
+        .collect();
+    ks.sort_unstable_by(|a, b| b.cmp(a));
+    ks.dedup();
+    let (Some(&longest), Some(&shortest)) = (ks.first(), ks.last()) else {
+        return Vec::new();
+    };
+    // The ordinary fixed-k pass remains available if this extra graph would be
+    // too large. Bound all count maps before allocating any of them, including
+    // repeated observations; distinct keys cannot exceed this total.
+    const MAX_KMER_OBSERVATIONS: usize = 2_000_000;
+    let mut observations = 0usize;
+    for &k in &ks {
+        for read in reads.iter().filter(|read| read.len() >= k) {
+            let Some(total) = observations.checked_add(read.len() - k + 1) else {
+                return Vec::new();
+            };
+            if total > MAX_KMER_OBSERVATIONS {
+                return Vec::new();
+            }
+            observations = total;
+        }
+    }
+    let counts: Vec<HashMap<&[u8], u32>> = ks
+        .iter()
+        .map(|&k| {
+            let mut c: HashMap<&[u8], u32> = HashMap::new();
+            for r in reads.iter().filter(|r| r.len() >= k) {
+                for w in r.windows(k) {
+                    if !w.contains(&b'N') {
+                        *c.entry(w).or_default() += 1;
+                    }
+                }
+            }
+            c.retain(|_, n| *n >= min_count);
+            c
+        })
+        .collect();
+    let lowest = counts.last().expect("ks is not empty");
+    let mut seeds: Vec<(&[u8], u32)> = lowest.iter().map(|(w, n)| (*w, *n)).collect();
+    seeds.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+
+    let walk = |mut seq: Vec<u8>| -> Contig {
+        let mut looped = false;
+        for rightward in [true, false] {
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            while seq.len() < max_len {
+                let Some(b) = next_base(&seq, &ks, &counts, rightward) else {
+                    break;
+                };
+                if rightward {
+                    seq.push(b);
+                } else {
+                    seq.insert(0, b);
+                }
+                // A context shorter than the longest can recur without a loop.
+                if seq.len() >= longest {
+                    let key = if rightward {
+                        seq[seq.len() - longest..].to_vec()
+                    } else {
+                        seq[..longest].to_vec()
+                    };
+                    if !seen.insert(key) {
+                        looped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        Contig { seq, looped }
+    };
+    let mut used: HashSet<Vec<u8>> = HashSet::new();
+    let mut contigs = Vec::new();
+    for (seed, _) in seeds {
+        if contigs.len() >= max_contigs {
+            break;
+        }
+        if used.contains(seed) {
+            continue;
+        }
+        let contig = walk(seed.to_vec());
+        used.extend(contig.seq.windows(shortest).map(<[u8]>::to_vec));
+        contigs.push(contig);
+    }
+    contigs
+}
+
+/// The best-supported next base under the longest context with any support.
+fn next_base(
+    seq: &[u8],
+    ks: &[usize],
+    counts: &[HashMap<&[u8], u32>],
+    rightward: bool,
+) -> Option<u8> {
+    for (&k, table) in ks.iter().zip(counts) {
+        if seq.len() + 1 < k {
+            continue;
+        }
+        let mut trial = vec![0; k];
+        let mut best: Option<(u32, u8)> = None;
+        for b in *b"ACGT" {
+            if rightward {
+                trial[..k - 1].copy_from_slice(&seq[seq.len() - (k - 1)..]);
+                trial[k - 1] = b;
+            } else {
+                trial[1..].copy_from_slice(&seq[..k - 1]);
+                trial[0] = b;
+            }
+            if let Some(&n) = table.get(trial.as_slice())
+                && best.is_none_or(|(m, _)| n > m)
+            {
+                best = Some((n, b));
+            }
+        }
+        if let Some((_, b)) = best {
+            return Some(b);
+        }
+    }
+    None
+}
+
 fn extend(
     seed: &[u8],
     counts: &HashMap<&[u8], u32>,
@@ -565,6 +701,39 @@ pub fn assembled_alleles(
                     });
                 }
                 tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
+            }
+        }
+        // A read may support a long context through a repeat and a short context
+        // beyond it where coverage thins. Keep each walk on this region's retained
+        // reads, in the same local/ambiguous tiers used by fixed-k assembly.
+        if config.asm_multi_context {
+            for input in &inputs {
+                for contig in assemble_longest_context(
+                    input,
+                    &config.asm_kmers,
+                    config.asm_min_kmer_count,
+                    config.asm_max_contigs,
+                    config.asm_max_contig,
+                ) {
+                    let Some(found) = eligible_contig_differences(
+                        &mut aligner,
+                        &contig,
+                        &window,
+                        config,
+                        &mut tried,
+                    ) else {
+                        continue;
+                    };
+                    for v in found.variants {
+                        alleles.insert(AssembledAllele {
+                            tid: region.tid,
+                            start: lo + v.start,
+                            end: lo + v.end,
+                            alt: Some(v.alt),
+                        });
+                    }
+                    tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
+                }
             }
         }
         if config.asm_hidden_split_frags > 0 {
@@ -1114,6 +1283,38 @@ mod tests {
         let long = assemble(&reads, 111, 2, 1, 5000);
         assert!(!long[0].looped);
         assert!(covers(&long[0].seq, &truth, 5));
+    }
+
+    #[test]
+    fn longest_supported_context_resolves_repeats_and_falls_back_to_short_reads() {
+        let unit = random(20, 2);
+        let mut truth = random(100, 3);
+        for _ in 0..3 {
+            truth.extend_from_slice(&unit);
+        }
+        truth.extend(random(100, 4));
+        let reads = tiled(&truth, 100, 5);
+        let short = assemble(&reads, 15, 2, 1, 5000);
+        assert!(short[0].looped);
+        let mixed = assemble_longest_context(&reads, &[0, 61, 31, 15, 31], 2, 1, 5000);
+        assert!(!mixed[0].looped);
+        assert!(covers(&mixed[0].seq, &truth, 5));
+        assert!(mixed[0].seq.len() <= 5000);
+        assert!(assemble_longest_context(&reads, &[61, 31], 2, 1, 30).is_empty());
+
+        // Reads shorter than the longest k still assemble a nonrepetitive path
+        // by falling back to the shorter supported contexts.
+        let plain = random(300, 55);
+        let short_reads = tiled(&plain, 50, 5);
+        let fallback = assemble_longest_context(&short_reads, &[61, 31, 15], 2, 1, 5000);
+        assert!(fallback.iter().any(|c| covers(&c.seq, &plain, 5)));
+    }
+
+    #[test]
+    fn multi_context_graph_budget_fails_closed_before_allocating_maps() {
+        let oversized = vec![b'A'; 2_000_032];
+        assert!(assemble_longest_context(&[&oversized], &[31], 2, 3, 3_000).is_empty());
+        assert!(!assemble_longest_context(&[b"ACGTACGT", b"ACGTACGT"], &[3], 2, 3, 100).is_empty());
     }
 
     #[test]

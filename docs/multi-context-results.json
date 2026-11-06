@@ -1,0 +1,702 @@
+{
+  "panels": [
+    {
+      "report": ".sv-harness/reports/20261106/chr19/baseline/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "7dfffd45dbe49b6690515568d4426732e3d4de066b8ddc99262667c388008c25",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4630467571644,
+          "std": 49.57906831278511,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_reject_looped": "false",
+        "executable_sha256": "2ce1b8ad066b113c932fad480b1414b8d400682e5af95945a06c61920eb0e8f3",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 988,
+        "primary_matches": 580,
+        "resolved_matches": 518,
+        "event_extras": 204,
+        "edge_outside_calls": 196,
+        "nulls": 988,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 501,
+        "length_unknown": 62,
+        "tolerance": 11,
+        "equivalent": 6
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr19/final-multik/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "fbc822816e60b616bfccb0f538d584843e516238cccc1b302f546b6151bfbd94",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4630467571644,
+          "std": 49.57906831278511,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "true",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 988,
+        "primary_matches": 622,
+        "resolved_matches": 564,
+        "event_extras": 206,
+        "edge_outside_calls": 197,
+        "nulls": 988,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 552,
+        "equivalent": 6,
+        "length_unknown": 58,
+        "tolerance": 6
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr20/final-multik/human_g1k_v38_decoy_phix.chr20.7bb0a7e55211.report.json",
+      "sha256": "9d3a85edf5400696f71388e3eff3214e371caa520fcb7a619c9ee467cafcc25d",
+      "scope": "human_g1k_v38_decoy_phix.chr20.7bb0a7e55211",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr20.7bb0a7e55211 soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.22285583941607,
+          "std": 49.50538953057675,
+          "low": 109,
+          "high": 592
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "true",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 802,
+        "primary_matches": 529,
+        "resolved_matches": 497,
+        "event_extras": 185,
+        "edge_outside_calls": 59,
+        "nulls": 802,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 473,
+        "length_unknown": 32,
+        "equivalent": 5,
+        "tolerance": 19
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr19/multik-loops/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "c1cf8960236f4618f8fd5d82400f2d8f675bf5716476a1f7cac584044c2c2272",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4630467571644,
+          "std": 49.57906831278511,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_reject_looped": "true",
+        "executable_sha256": "b4a638fa8d82cbb654b554d1febfd79029644b8e5a04a5f77da80dff308011da",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 988,
+        "primary_matches": 612,
+        "resolved_matches": 548,
+        "event_extras": 180,
+        "edge_outside_calls": 197,
+        "nulls": 988,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 536,
+        "length_unknown": 64,
+        "tolerance": 7,
+        "equivalent": 5
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr20/multik-loops/human_g1k_v38_decoy_phix.chr20.7bb0a7e55211.report.json",
+      "sha256": "e505665d2ed6c4c0aebb6a7b66fe6b428b49611588112986026bb575ee1e647d",
+      "scope": "human_g1k_v38_decoy_phix.chr20.7bb0a7e55211",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr20.7bb0a7e55211 soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.22285583941607,
+          "std": 49.50538953057675,
+          "low": 109,
+          "high": 592
+        }
+      },
+      "caller_parameters": {
+        "asm_reject_looped": "true",
+        "executable_sha256": "b4a638fa8d82cbb654b554d1febfd79029644b8e5a04a5f77da80dff308011da",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 802,
+        "primary_matches": 520,
+        "resolved_matches": 487,
+        "event_extras": 154,
+        "edge_outside_calls": 63,
+        "nulls": 802,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 468,
+        "length_unknown": 33,
+        "equivalent": 5,
+        "tolerance": 14
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr19/final-multik-small/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "3ee577bcb7b06806af335d046d8ff55388e174a6f06e1148394e38bee728d959",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 2,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 20
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4630467571644,
+          "std": 49.57906831278511,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "true",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "20",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 240,
+        "primary_matches": 217,
+        "resolved_matches": 217,
+        "event_extras": 19,
+        "edge_outside_calls": 1,
+        "nulls": 240,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 214,
+        "equivalent": 3
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr20/final-multik-small/human_g1k_v38_decoy_phix.chr20.7bb0a7e55211.report.json",
+      "sha256": "20dfd01e52475596e4136a3772041875a8ebce549bfcde367a0551cf0fbb031c",
+      "scope": "human_g1k_v38_decoy_phix.chr20.7bb0a7e55211",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 2,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 20
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr20.7bb0a7e55211 soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.22285583941607,
+          "std": 49.50538953057675,
+          "low": 109,
+          "high": 592
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "true",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "20",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 240,
+        "event_extras": 30,
+        "edge_outside_calls": 4,
+        "nulls": 240,
+        "null_extras": 0,
+        "primary_matches": 213,
+        "resolved_matches": 213
+      },
+      "match_classes": {
+        "exact": 209,
+        "equivalent": 4
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr19/multik-small-snp/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "59e5c1145497d988308031aeeb62d298b52cd24e9da8562f1f106e86e498e724",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.001,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 2,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 20
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4513140887548,
+          "std": 49.57930186057835,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_reject_looped": "false",
+        "executable_sha256": "b4a638fa8d82cbb654b554d1febfd79029644b8e5a04a5f77da80dff308011da",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "20",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 240,
+        "primary_matches": 211,
+        "resolved_matches": 211,
+        "event_extras": 28,
+        "edge_outside_calls": 1,
+        "nulls": 240,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 205,
+        "equivalent": 3,
+        "tolerance": 3
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr19/final-fixed-small/human_g1k_v38_decoy_phix.chr19.1898700184ed.report.json",
+      "sha256": "7f00c25acdc1090cf798aa1b40942dc14a148f5e1518a67c935194321cf8577f",
+      "scope": "human_g1k_v38_decoy_phix.chr19.1898700184ed",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 2,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 20
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr19.1898700184ed soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.4630467571644,
+          "std": 49.57906831278511,
+          "low": 113,
+          "high": 589
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "false",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "20",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 240,
+        "primary_matches": 211,
+        "resolved_matches": 211,
+        "event_extras": 17,
+        "edge_outside_calls": 1,
+        "nulls": 240,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 208,
+        "equivalent": 3
+      }
+    },
+    {
+      "report": ".sv-harness/reports/20261106/chr20/final-fixed/human_g1k_v38_decoy_phix.chr20.7bb0a7e55211.report.json",
+      "sha256": "48f69becf052013e3395dac57da325440d946d64b01427b2d9d8fd805641126a",
+      "scope": "human_g1k_v38_decoy_phix.chr20.7bb0a7e55211",
+      "seed": 7,
+      "profile": {
+        "depth": 30.0,
+        "read_len": 150,
+        "fragment": {
+          "median": 350,
+          "sigma": 50.0
+        },
+        "base_error": 0.002,
+        "background_snp_rate": 0.0,
+        "flank": 5000,
+        "max_context": 2000000,
+        "mate_tags": "filled"
+      },
+      "match_rules": {
+        "breakpoint_tolerance": 10,
+        "size_fraction": 0.1,
+        "min_fragments": 2,
+        "min_overhang": 12,
+        "near_window": 1000,
+        "edge_exclusion": 1000,
+        "origin_slack": 25,
+        "signal_min_indel": 50
+      },
+      "aligner": {
+        "name": "bwa-mem3-rs",
+        "version": "0.15.0",
+        "options": "scope=human_g1k_v38_decoy_phix.chr20.7bb0a7e55211 soft_clip_supplementary=false",
+        "insert_model": {
+          "mean": 352.22285583941607,
+          "std": 49.50538953057675,
+          "low": 109,
+          "high": 592
+        }
+      },
+      "caller_parameters": {
+        "asm_multi_context": "false",
+        "asm_reject_looped": "false",
+        "executable_sha256": "f32b5204daba93250e3abff7c8f93b0381f8c3decd9c31c4142867ce42a8dceb",
+        "expand_min_span_log_likelihood": "10.8",
+        "expand_repeats": "false",
+        "min_sv_len": "50",
+        "score_alleles": "false",
+        "unexplained_fraction": "0.1",
+        "unexplained_score": "32"
+      },
+      "metrics": {
+        "events": 802,
+        "primary_matches": 481,
+        "resolved_matches": 444,
+        "event_extras": 181,
+        "edge_outside_calls": 58,
+        "nulls": 802,
+        "null_extras": 0
+      },
+      "match_classes": {
+        "exact": 430,
+        "length_unknown": 37,
+        "equivalent": 5,
+        "tolerance": 9
+      }
+    }
+  ],
+  "runtime_sample": [
+    {
+      "caller": "/tmp/sv-20261106-multik-final-caller",
+      "caller_sha256": "b06a694015272f5796033f1050cae589ba561b6d634f9d89d0dd3d4c58aae9f9",
+      "reference": "/home/brentp/src/sv-caller/.sv-harness/scopes/human_g1k_v38_decoy_phix.chr19.1898700184ed.fa",
+      "manifest_sha256": "426456555c11b817a09a8949143348094ba03b171434fab931f83f280a2e6d19",
+      "jobs": 2,
+      "insert_median": 352.4630467571644,
+      "insert_sigma": 49.57906831278511,
+      "read_length": 150,
+      "min_sv_len": null,
+      "repeat_span_min_llr": null,
+      "repeat_expansion": false,
+      "no_repeat_expansion": false,
+      "reject_looped_contigs": false,
+      "allow_looped_contigs": false,
+      "multi_context": false,
+      "wall_seconds": 11.560747533978429,
+      "child_cpu_seconds": 22.565245,
+      "peak_child_maxrss": 151944,
+      "peak_child_maxrss_unit": "KiB",
+      "case_count": 190,
+      "passing_calls": 95,
+      "report": ".sv-harness/benchmarks/20261106/fixed/benchmark.json",
+      "sha256": "6d33979ff91db93e6f473e855c91713509f77594761e74a4c8b9a8d54809f378"
+    },
+    {
+      "caller": "/tmp/sv-20261106-multik-final-caller",
+      "caller_sha256": "b06a694015272f5796033f1050cae589ba561b6d634f9d89d0dd3d4c58aae9f9",
+      "reference": "/home/brentp/src/sv-caller/.sv-harness/scopes/human_g1k_v38_decoy_phix.chr19.1898700184ed.fa",
+      "manifest_sha256": "426456555c11b817a09a8949143348094ba03b171434fab931f83f280a2e6d19",
+      "jobs": 2,
+      "insert_median": 352.4630467571644,
+      "insert_sigma": 49.57906831278511,
+      "read_length": 150,
+      "min_sv_len": null,
+      "repeat_span_min_llr": null,
+      "repeat_expansion": false,
+      "no_repeat_expansion": false,
+      "reject_looped_contigs": false,
+      "allow_looped_contigs": false,
+      "multi_context": true,
+      "wall_seconds": 16.645924810960423,
+      "child_cpu_seconds": 32.760535,
+      "peak_child_maxrss": 236208,
+      "peak_child_maxrss_unit": "KiB",
+      "case_count": 190,
+      "passing_calls": 99,
+      "report": ".sv-harness/benchmarks/20261106/multi/benchmark.json",
+      "sha256": "d4bb7b552cb9f6a48064f68332c406494e743876a5bf5b6150879114c3a5c8ca"
+    }
+  ],
+  "caveat": "Scored precision is conditional on these simulated panels; null-window FPR does not estimate whole-genome specificity."
+}

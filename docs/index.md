@@ -19,6 +19,7 @@ caller release.**
 | [caller-design.md](caller-design.md) | Authoritative scope, shared evidence model, bounded state, pass budget, and extension boundaries |
 | [implementation-plan.md](implementation-plan.md) | Small end-to-end milestones, acceptance criteria, and benchmark-driven extensions |
 | [discovery-filtering.md](discovery-filtering.md) | Opt-in repeat discovery, span evidence, filter thresholds and replay |
+| [multi-context-assembly.md](multi-context-assembly.md) | Longest-supported-context assembly, accuracy, resource limits and reproducibility |
 | [looped-contigs.md](looped-contigs.md) | Optional rejection of looped assembly walks and measured sensitivity–precision tradeoffs |
 | [recall-research.md](recall-research.md) | Repeat-associated recall gaps, literature and current hypotheses |
 | [long-allele-recruitment.md](long-allele-recruitment.md) | Long-insertion read-recruitment audit and bounded next experiment |

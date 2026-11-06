@@ -89,6 +89,9 @@ pub struct Config {
     pub assemble: bool,
     /// Also assemble with ambiguous reads placed in a locus by `XA` or by MAPQ 0.
     pub asm_recruit_alternatives: bool,
+    /// Add a second assembly pass that chooses the longest supported k-mer context
+    /// at each extension, falling back to shorter contexts where coverage thins.
+    pub asm_multi_context: bool,
     /// Fragments that must agree on a two-part read placement to propose its allele. Those
     /// reads must also look like a real junction; see `hidden_split_alleles`. 0 is off.
     pub asm_hidden_split_frags: usize,
@@ -198,6 +201,7 @@ impl Default for Config {
             unexplained_fraction: 0.1,
             assemble: true,
             asm_recruit_alternatives: true,
+            asm_multi_context: true,
             asm_hidden_split_frags: 2,
             asm_hidden_split_margin: 2,
             asm_min_clip: 5,

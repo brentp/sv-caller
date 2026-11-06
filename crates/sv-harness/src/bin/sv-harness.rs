@@ -121,6 +121,12 @@ struct RunArgs {
     /// Use the default behavior, allowing looped assembly contigs.
     #[arg(long, conflicts_with = "reject_looped_contigs")]
     allow_looped_contigs: bool,
+    /// Use multi-context assembly (the default).
+    #[arg(long, conflicts_with = "fixed_k_only")]
+    multi_context: bool,
+    /// Use only the original independent fixed-k assembly passes.
+    #[arg(long, conflicts_with = "multi_context")]
+    fixed_k_only: bool,
 
     /// Absolute breakpoint tolerance for evaluation; use 2 for the 20-49bp lane.
     #[arg(long, default_value_t = 10)]
@@ -251,6 +257,12 @@ struct ReplayArgs {
     /// Allow looped contigs, overriding saved caller settings.
     #[arg(long, conflicts_with = "reject_looped_contigs")]
     allow_looped_contigs: bool,
+    /// Use multi-context assembly, overriding the saved profile.
+    #[arg(long, conflicts_with = "fixed_k_only")]
+    multi_context: bool,
+    /// Use only fixed-k assembly, overriding the saved profile.
+    #[arg(long, conflicts_with = "multi_context")]
+    fixed_k_only: bool,
 }
 
 fn finite_f64(text: &str) -> Result<f64, String> {
@@ -632,7 +644,8 @@ fn run_scope(
                 )
                 .with_looped_contig_setting(
                     args.reject_looped_contigs && !args.allow_looped_contigs,
-                ),
+                )
+                .with_multi_context_setting(args.multi_context || !args.fixed_k_only),
             &options,
         )?,
         CallerName::Null => harness.run_panel(&cases, &NullCaller, &options)?,
@@ -807,6 +820,11 @@ impl ProductionCaller {
         self
     }
 
+    fn with_multi_context_setting(mut self, enabled: bool) -> Self {
+        self.config.asm_multi_context = enabled;
+        self
+    }
+
     fn with_repeat_settings(mut self, threshold: f64, enabled: bool) -> Self {
         self.config.expand_min_span_log_likelihood = threshold;
         self.config.expand_repeats = enabled;
@@ -882,6 +900,10 @@ impl Caller for ProductionCaller {
             (
                 "asm_reject_looped".to_owned(),
                 self.config.asm_reject_looped.to_string(),
+            ),
+            (
+                "asm_multi_context".to_owned(),
+                self.config.asm_multi_context.to_string(),
             ),
             (
                 "expand_repeats".to_owned(),
@@ -1034,9 +1056,22 @@ fn production_for_replay(
     } else {
         defaults.asm_reject_looped
     };
+    let multi_context = if args.multi_context {
+        true
+    } else if args.fixed_k_only {
+        false
+    } else if let Some(value) = parameters.get("asm_multi_context") {
+        value
+            .parse::<bool>()
+            .map_err(|_| "invalid saved asm_multi_context")?
+    } else {
+        // Artifacts predating the multi-context pass replay the original fixed-k path.
+        false
+    };
     let mut caller = ProductionCaller::with_min_len(min)
         .with_repeat_settings(threshold, enabled)
-        .with_looped_contig_setting(reject_looped);
+        .with_looped_contig_setting(reject_looped)
+        .with_multi_context_setting(multi_context);
     if let Some(value) = parameters.get("score_alleles") {
         caller.config.score_alleles = value.parse().map_err(|_| "invalid saved score_alleles")?;
     }
@@ -1117,6 +1152,95 @@ mod repeat_settings_tests {
             panic!("replay expected")
         };
         args
+    }
+
+    #[test]
+    fn multi_context_profile_is_recorded_and_replayable_with_legacy_fixed_k_fallback() {
+        for (flags, expected) in [
+            (vec![], true),
+            (vec!["--multi-context"], true),
+            (vec!["--fixed-k-only"], false),
+        ] {
+            let mut command = vec!["sv-harness", "run", "--reference", "unused.fa"];
+            command.extend_from_slice(&flags);
+            let Command::Run(args) = Cli::try_parse_from(command).unwrap().command else {
+                panic!("run expected")
+            };
+            let caller = ProductionCaller::with_min_len(args.min_sv_len)
+                .with_multi_context_setting(args.multi_context || !args.fixed_k_only);
+            assert_eq!(caller.config.asm_multi_context, expected);
+            assert_eq!(
+                caller.parameters()["asm_multi_context"],
+                expected.to_string()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sv-harness",
+                "run",
+                "--reference",
+                "unused.fa",
+                "--multi-context",
+                "--fixed-k-only"
+            ])
+            .is_err()
+        );
+
+        // Missing metadata identifies a legacy artifact made before this pass existed.
+        let mut saved = saved_manifest();
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .asm_multi_context
+        );
+
+        saved
+            .caller_parameters
+            .insert("asm_multi_context".to_owned(), "true".to_owned());
+        assert!(
+            production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .asm_multi_context
+        );
+        assert!(
+            !production_for_replay(&replay_args(&["--fixed-k-only"]), &saved)
+                .unwrap()
+                .config
+                .asm_multi_context
+        );
+
+        saved
+            .caller_parameters
+            .insert("asm_multi_context".to_owned(), "false".to_owned());
+        assert!(
+            !production_for_replay(&replay_args(&[]), &saved)
+                .unwrap()
+                .config
+                .asm_multi_context
+        );
+        assert!(
+            production_for_replay(&replay_args(&["--multi-context"]), &saved)
+                .unwrap()
+                .config
+                .asm_multi_context
+        );
+
+        saved
+            .caller_parameters
+            .insert("asm_multi_context".to_owned(), "bad".to_owned());
+        assert!(production_for_replay(&replay_args(&[]), &saved).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "sv-harness",
+                "replay",
+                "unused-case",
+                "--multi-context",
+                "--fixed-k-only"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -59,6 +59,12 @@ enum Command {
         /// Use the default behavior, allowing looped assembly contigs.
         #[arg(long, conflicts_with = "reject_looped_contigs")]
         allow_looped_contigs: bool,
+        /// Use multi-context assembly (the default).
+        #[arg(long, conflicts_with = "fixed_k_only")]
+        multi_context: bool,
+        /// Use only the original independent fixed-k assembly passes.
+        #[arg(long, conflicts_with = "multi_context")]
+        fixed_k_only: bool,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
@@ -91,12 +97,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         no_repeat_expansion,
         reject_looped_contigs,
         allow_looped_contigs,
+        multi_context: _,
+        fixed_k_only,
     } = Cli::parse().command;
     let start = Instant::now();
     let config = Config {
         min_sv_len,
         expand_repeats: repeat_expansion && !no_repeat_expansion,
         asm_reject_looped: reject_looped_contigs && !allow_looped_contigs,
+        asm_multi_context: !fixed_k_only,
         expand_min_span_log_likelihood: repeat_span_min_llr,
         ..Config::default()
     };
@@ -192,6 +201,27 @@ mod tests {
         assert!(
             parse_repeat_flags(&["--reject-looped-contigs", "--allow-looped-contigs"]).is_err()
         );
+    }
+
+    #[test]
+    fn multi_context_is_default_and_fixed_k_switch_conflicts_with_opt_in() {
+        assert!(Config::default().asm_multi_context);
+        let Command::Call {
+            multi_context,
+            fixed_k_only,
+            ..
+        } = parse_repeat_flags(&[]).unwrap().command;
+        assert!(!multi_context && !fixed_k_only);
+        let Command::Call {
+            multi_context,
+            fixed_k_only,
+            ..
+        } = parse_repeat_flags(&["--multi-context"]).unwrap().command;
+        assert!(multi_context && !fixed_k_only);
+        let Command::Call { fixed_k_only, .. } =
+            parse_repeat_flags(&["--fixed-k-only"]).unwrap().command;
+        assert!(fixed_k_only);
+        assert!(parse_repeat_flags(&["--multi-context", "--fixed-k-only"]).is_err());
     }
 
     #[test]

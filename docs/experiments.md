@@ -903,3 +903,52 @@ that modal-coordinate dispersion was its actual bottleneck. No chr20 tuning was
 performed. Frozen harness SHA256:
 `29dfee78f218fdc0e30e3bd9150703e61feb0e18fa97bfdc55a91b2b5c67b02b`;
 reports are `20261106/chr19/clips` and `clips-small`.
+
+### Longest-supported-context assembly: validated default
+
+The structural additional walk varies context length at each extension while
+preserving the independent fixed-k candidates. It gains on both large-event
+panels: previous 1,061 primary / 962 resolved matches, 385 extras become 1,151 /
+1,061 and 391 extras, with zero calls in 1,790 nulls. Exact matches rise 931 ->
+1,025, unknown lengths fall 99 -> 90. Scored precision improves 73.37% -> 74.64%,
+still below Manta's 85.13%. The optional existing loop-rejection setting gives
+1,132 primary / 1,035 resolved, 334 extras and 77.22% precision. Small panels gain
+11 resolved matches without old losses, with three added extras (430/480, 49
+extras, zero nulls). Most development gains are repeat-associated insertions.
+
+Adopt with an explicit fixed-k fallback and record replay settings. The bounded
+final implementation's full chr19 and chr20 call lists exactly reproduce the
+initial experiment. It skips only the new graph when total per-k input windows
+exceed 2,000,000; invalid/duplicate k sizes and contig length are tested. Legacy
+saved cases without the new setting retain fixed-k assembly. A 190-window
+sequential timing sample, with the same binary in each mode and verified BAMs,
+measures +45.2% caller CPU and peak child RSS 151,944 -> 236,208 KiB. This is an
+accuracy/runtime tradeoff, not a speed improvement. Full settings, hashes,
+metrics and limits are in [multi-context-assembly.md](multi-context-assembly.md)
+and its checksummed results JSON. Workspace tests, clippy and no-default-feature
+harness tests pass. Precision matching Manta remains an open objective.
+
+### Additional specificity checks after assembly improvements
+
+An anchored-junction-plus-reference-preference experiment keeps the existing
+ungapped junction placement and mismatch test but also requires the same read to
+prefer its local ALT window over REF by the existing WFA margin. It changes no
+chr19 large-event scored outcomes (580 / 518, 204 extras, zero nulls) and no
+small-event outcomes (211 resolved, 17 extras, zero nulls). It is not retained.
+The tested hash is
+`42e9b7e59a7802f10b18df7e0374a6b51868e70ecc5cf355b6d4f6c7dee81d7b`;
+reports are `20261106/chr19/anchored-pref` and `anchored-pref-small`.
+
+A separate check filters complete selected alleles when ordinary bracketing
+fragment spans strongly favor REF over the proposed net size, regardless of
+competing size candidates. It preserves allele sizes and existing insertion
+withholding logic. At the pre-existing confidence margin, it changes no chr19
+multi-context primary/resolved matches, extras or null outcomes (622 / 564,
+206 extras, 0/988 nulls). It is not retained, and the threshold is not repeatedly
+tuned. Tests verify strong contradictory versus consistent evidence, insufficient
+or nonfinite evidence, and that only the left primary of an ordinary FR fragment
+emits a span. The first synthetic fixtures were not statistically strong enough
+for the specified confidence margin; test sample size was increased instead of
+weakening that margin. The experimental hash is
+`3f1e9d0f16f068437304de5b237f8bacd029129a0490e15880c17b7615625a1c`;
+report: `20261106/chr19/multik-span-filter`. No held-out tuning was performed.
