@@ -40,4 +40,5 @@ truvari bench -b "$out/truth.no-star.vcf.gz" -c "$out/calls.pass.vcf.gz" \
     -o "$out/bench" -f "$reference" --includebed "$out/confident.bed" \
     --pick ac --passonly -r 2000 -C 5000 --dup-to-ins -B -1 \
     --sizemin 50 --sizefilt 30
-truvari refine "$out/bench" --reference "$reference" --threads "$threads"
+# SKIP_REFINE=1 scores the raw bench lane only; refine can stall in multiprocessing.
+[[ ${SKIP_REFINE:-0} == 1 ]] || truvari refine "$out/bench" --reference "$reference" --threads "$threads"

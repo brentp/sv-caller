@@ -1,0 +1,109 @@
+//! VCF output.
+
+use std::io::Write;
+
+use crate::call::{Call, Kind};
+use crate::fasta::Fasta;
+
+pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> std::io::Result<()> {
+    writeln!(out, "##fileformat=VCFv4.2")?;
+    writeln!(out, "##source=svx")?;
+    for (name, len) in contigs {
+        writeln!(out, "##contig=<ID={name},length={len}>")?;
+    }
+    for line in [
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of structural variant\">",
+        "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Net change in length\">",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Last reference base\">",
+        "##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints from pairs only\">",
+        "##INFO=<ID=SUPPORT,Number=1,Type=Integer,Description=\"Supporting fragments\">",
+        "##INFO=<ID=GAPR,Number=1,Type=Integer,Description=\"Fragments with the event as a CIGAR gap\">",
+        "##INFO=<ID=SR,Number=1,Type=Integer,Description=\"Split-read fragments\">",
+        "##INFO=<ID=PE,Number=1,Type=Integer,Description=\"Discordant pairs\">",
+        "##INFO=<ID=REFR,Number=1,Type=Integer,Description=\"Reads spanning the locus unchanged\">",
+        "##INFO=<ID=SPAN,Number=2,Type=Integer,Description=\"Alternate and reference reads spanning an assembled event and its repeat\">",
+        "##INFO=<ID=DEPTHR,Number=1,Type=Float,Description=\"Depth inside over beside a deletion\">",
+        "##FILTER=<ID=LowSupport,Description=\"Too few supporting fragments\">",
+        "##FILTER=<ID=Small,Description=\"Net change below the minimum size\">",
+        "##FILTER=<ID=RefGenotype,Description=\"Reads favor the reference genotype\">",
+        "##FILTER=<ID=LowQual,Description=\"Alternate allele not established\">",
+        "##FILTER=<ID=FlatDepth,Description=\"Long deletion without a depth drop\">",
+        "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
+        "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">",
+        "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reference and alternate support\">",
+    ] {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(out, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}")
+}
+
+pub fn record(
+    out: &mut impl Write,
+    c: &Call,
+    contig: &str,
+    fasta: &Fasta,
+    id: usize,
+) -> std::io::Result<()> {
+    let svtype = match c.kind {
+        Kind::Del => "DEL",
+        Kind::Ins => "INS",
+    };
+    let (pos, end, reference, alt) = match &c.alt {
+        Some(alt) => {
+            let mut start = c.start;
+            let mut ref_seq = fasta.fetch(contig, c.start, c.end);
+            let mut alt = alt.clone();
+            while !ref_seq.is_empty() && !alt.is_empty() && ref_seq.last() == alt.last() {
+                ref_seq.pop();
+                alt.pop();
+            }
+            let common = ref_seq.iter().zip(&alt).take_while(|(a, b)| a == b).count();
+            ref_seq.drain(..common);
+            alt.drain(..common);
+            start += common as i64;
+            let anchor = fasta.fetch(contig, start - 1, start);
+            let anchor = anchor.first().copied().unwrap_or(b'N');
+            let mut r = vec![anchor];
+            r.extend_from_slice(&ref_seq);
+            let mut a = vec![anchor];
+            a.extend_from_slice(&alt);
+            let end = start + ref_seq.len() as i64;
+            (start, end, String::from_utf8_lossy(&r).into_owned(), String::from_utf8_lossy(&a).into_owned())
+        }
+        None => {
+            let anchor = fasta.fetch(contig, c.start - 1, c.start);
+            let anchor = String::from_utf8_lossy(&anchor).into_owned();
+            (c.start, c.end, anchor, format!("<{svtype}>"))
+        }
+    };
+    let filter = if c.filters.is_empty() { "PASS".to_owned() } else { c.filters.join(";") };
+    let mut info = format!("SVTYPE={svtype};SVLEN={};END={end}", c.svlen);
+    if !c.precise() {
+        info.push_str(";IMPRECISE");
+    }
+    info.push_str(&format!(
+        ";SUPPORT={};GAPR={};SR={};PE={};REFR={}",
+        c.frags.len(),
+        c.gap_reads,
+        c.split_reads,
+        c.pairs,
+        c.ref_reads
+    ));
+    if let Some((a, r)) = c.span {
+        info.push_str(&format!(";SPAN={a},{r}"));
+    }
+    if let Some(r) = c.depth_ratio {
+        info.push_str(&format!(";DEPTHR={r:.2}"));
+    }
+    writeln!(
+        out,
+        "{contig}\t{pos}\tsvx{id}\t{reference}\t{alt}\t{:.1}\t{filter}\t{info}\tGT:GQ:AD\t{}/{}:{:.0}:{},{}",
+        c.qual,
+        c.gt.0,
+        c.gt.1,
+        c.gq,
+        c.ref_reads,
+        c.frags.len()
+    )
+}

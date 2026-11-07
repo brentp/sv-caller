@@ -1,0 +1,709 @@
+//! Local assembly at loci seeded by clipped or gapped reads.
+//!
+//! A locus is a small reference window with unique flanking k-mers. Reads over it build a
+//! k-mer graph, and the best-supported paths from the left flank to the right one are
+//! candidate haplotypes, along with the reference. Reads then choose the likeliest pair of
+//! haplotypes by how many of their k-mers each one holds. Because every path the reads
+//! support is offered, a haplotype carrying only the sample's small variants competes with
+//! one that adds an SV to them, so small variants do not by themselves favor an SV.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+#[derive(Debug, Clone)]
+pub struct AsmParams {
+    /// Fragments with signal needed to assemble a locus.
+    pub min_signal_frags: usize,
+    /// Signals this close join one locus.
+    pub signal_gap: i64,
+    /// Reference added each side of the signal, for anchors.
+    pub flank: i64,
+    pub max_window: i64,
+    pub ks: Vec<usize>,
+    pub min_kmer_count: u32,
+    pub max_paths: usize,
+    pub max_expansions: usize,
+    /// Times one k-mer may be expanded across all partial paths.
+    pub max_visits: u32,
+    /// Longest gain over the window that a path may spell.
+    pub max_gain: usize,
+    /// Smallest gap, in either sequence, reported as an event.
+    pub min_event: i64,
+    /// Log-likelihood cost of each haplotype that is not the reference.
+    pub hap_prior: f64,
+    /// Log-likelihood cost of one read base differing from a haplotype.
+    pub edit_cost: f64,
+    /// Lowest MAPQ of a read used to assemble and score haplotypes.
+    pub min_read_mapq: u8,
+    /// Chance a read comes from somewhere other than the locus.
+    pub mismap: f64,
+}
+
+pub struct LocusRead {
+    pub seq: Vec<u8>,
+    pub frag: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub start: i64,
+    pub end: i64,
+    pub alt: Vec<u8>,
+    pub alt_frags: Vec<u64>,
+    pub ref_reads: u32,
+    /// Reads spanning the event and any repeat around it, for the alternate and reference.
+    pub span: (u32, u32),
+    pub gt: (u8, u8),
+    pub gq: f64,
+    pub qual: f64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AsmCounts {
+    pub loci: u64,
+    pub assembled: u64,
+    pub no_unique_k: u64,
+    pub paths: u64,
+    pub events: u64,
+}
+
+/// Loci from signal positions: runs of signals with gaps under `signal_gap`, with enough
+/// distinct fragments.
+pub fn loci(signals: &mut [(i64, u64)], p: &AsmParams) -> Vec<(i64, i64)> {
+    signals.sort_unstable();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < signals.len() {
+        let mut j = i + 1;
+        while j < signals.len() && signals[j].0 - signals[j - 1].0 <= p.signal_gap {
+            j += 1;
+        }
+        let frags: FxHashSet<u64> = signals[i..j].iter().map(|s| s.1).collect();
+        if frags.len() >= p.min_signal_frags {
+            out.push((signals[i].0, signals[j - 1].0));
+        }
+        i = j;
+    }
+    out
+}
+
+fn unique_k(window: &[u8], ks: &[usize]) -> Option<usize> {
+    ks.iter().copied().find(|&k| {
+        if window.len() < 2 * k {
+            return false;
+        }
+        let mut seen = FxHashSet::default();
+        window.windows(k).all(|w| !w.contains(&b'N') && seen.insert(w))
+    })
+}
+
+struct Node {
+    parent: u32,
+    base: u8,
+    len: u32,
+}
+
+fn spell(nodes: &[Node], mut at: u32, first: &[u8]) -> Vec<u8> {
+    let mut tail = Vec::new();
+    while at != u32::MAX {
+        let n = &nodes[at as usize];
+        if n.parent == u32::MAX {
+            break;
+        }
+        tail.push(n.base);
+        at = n.parent;
+    }
+    let mut out = first.to_vec();
+    out.extend(tail.iter().rev());
+    out
+}
+
+/// Best-supported paths from the window's first k-mer to its last.
+fn paths(counts: &FxHashMap<&[u8], u32>, window: &[u8], k: usize, p: &AsmParams) -> Vec<Vec<u8>> {
+    let source = &window[..k];
+    let target = &window[window.len() - k..];
+    let reference: FxHashSet<&[u8]> = window.windows(k).collect();
+    let weight = |w: &[u8]| -> f64 {
+        let n = counts.get(w).copied().unwrap_or(0);
+        if n >= p.min_kmer_count {
+            f64::from(n)
+        } else if reference.contains(w) {
+            0.5
+        } else {
+            0.0
+        }
+    };
+    let max_len = window.len() + p.max_gain;
+    let mut nodes = vec![Node { parent: u32::MAX, base: 0, len: k as u32 }];
+    let mut heap: BinaryHeap<(Reverse<u64>, u32, Vec<u8>)> = BinaryHeap::new();
+    heap.push((Reverse(0), 0, source.to_vec()));
+    let mut visits: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut expansions = 0;
+    let mut buf = vec![0u8; k];
+    while let Some((Reverse(cost), at, kmer)) = heap.pop() {
+        if kmer == target {
+            let seq = spell(&nodes, at, source);
+            if !out.contains(&seq) {
+                out.push(seq);
+            }
+            if out.len() >= p.max_paths {
+                break;
+            }
+            continue;
+        }
+        expansions += 1;
+        if expansions > p.max_expansions {
+            break;
+        }
+        let v = visits.entry(kmer.clone()).or_default();
+        *v += 1;
+        if *v > p.max_visits {
+            continue;
+        }
+        let len = nodes[at as usize].len;
+        if len as usize >= max_len {
+            continue;
+        }
+        buf[..k - 1].copy_from_slice(&kmer[1..]);
+        let mut next = [(0u8, 0.0f64); 4];
+        for (i, b) in b"ACGT".iter().enumerate() {
+            buf[k - 1] = *b;
+            next[i] = (*b, weight(&buf));
+        }
+        let total: f64 = next.iter().map(|n| n.1).sum();
+        if total <= 0.0 {
+            continue;
+        }
+        for (b, w) in next {
+            if w <= 0.0 {
+                continue;
+            }
+            buf[k - 1] = b;
+            let step = (-(w / total).ln() * 1000.0) as u64 + 1;
+            nodes.push(Node { parent: at, base: b, len: len + 1 });
+            heap.push((Reverse(cost + step), (nodes.len() - 1) as u32, buf.clone()));
+        }
+    }
+    out
+}
+
+/// Gotoh alignment of `hap` to `reference`, as (op, length) runs with ops `M`, `I`
+/// (bases only in `hap`) and `D` (bases only in `reference`).
+fn align(hap: &[u8], reference: &[u8]) -> Vec<(u8, usize)> {
+    const MISMATCH: i32 = 4;
+    const OPEN: i32 = 8;
+    const EXTEND: i32 = 1;
+    const INF: i32 = i32::MAX / 4;
+    let (n, m) = (hap.len(), reference.len());
+    let w = m + 1;
+    // Predecessor matrix for each state: 0 = M, 1 = D, 2 = I.
+    let mut from_m = vec![0u8; (n + 1) * w];
+    let mut from_d = vec![0u8; (n + 1) * w];
+    let mut from_i = vec![0u8; (n + 1) * w];
+    let mut pm = vec![INF; w];
+    let mut pd = vec![INF; w];
+    let mut pi = vec![INF; w];
+    pm[0] = 0;
+    for j in 1..=m {
+        pd[j] = OPEN + EXTEND * j as i32;
+        from_d[j] = 1;
+    }
+    for i in 1..=n {
+        let mut cm = vec![INF; w];
+        let mut cd = vec![INF; w];
+        let mut ci = vec![INF; w];
+        ci[0] = OPEN + EXTEND * i as i32;
+        from_i[i * w] = 2;
+        for j in 1..=m {
+            let sub = if hap[i - 1] == reference[j - 1] { 0 } else { MISMATCH };
+            let (best, src) = min3(pm[j - 1], pd[j - 1], pi[j - 1]);
+            cm[j] = best.saturating_add(sub);
+            from_m[i * w + j] = src;
+            let (best, src) = min3(cm[j - 1] + OPEN + EXTEND, cd[j - 1] + EXTEND, ci[j - 1] + OPEN + EXTEND);
+            cd[j] = best;
+            from_d[i * w + j] = src;
+            let (best, src) = min3(pm[j] + OPEN + EXTEND, pd[j] + OPEN + EXTEND, pi[j] + EXTEND);
+            ci[j] = best;
+            from_i[i * w + j] = src;
+        }
+        pm = cm;
+        pd = cd;
+        pi = ci;
+    }
+    let (_, mut state) = min3(pm[m], pd[m], pi[m]);
+    let (mut i, mut j) = (n, m);
+    let mut ops: Vec<u8> = Vec::with_capacity(n + m);
+    while i > 0 || j > 0 {
+        let idx = i * w + j;
+        match state {
+            0 => {
+                ops.push(b'M');
+                state = from_m[idx];
+                i -= 1;
+                j -= 1;
+            }
+            1 => {
+                ops.push(b'D');
+                state = from_d[idx];
+                j -= 1;
+            }
+            _ => {
+                ops.push(b'I');
+                state = from_i[idx];
+                i -= 1;
+            }
+        }
+    }
+    ops.reverse();
+    let mut runs: Vec<(u8, usize)> = Vec::new();
+    for op in ops {
+        match runs.last_mut() {
+            Some((o, l)) if *o == op => *l += 1,
+            _ => runs.push((op, 1)),
+        }
+    }
+    runs
+}
+
+fn min3(m: i32, d: i32, i: i32) -> (i32, u8) {
+    if m <= d && m <= i {
+        (m, 0)
+    } else if d <= i {
+        (d, 1)
+    } else {
+        (i, 2)
+    }
+}
+
+/// One SV-sized difference of a haplotype from the reference window: reference
+/// `[rs, re)` reads as `alt`, which is haplotype `[hs, he)`.
+#[derive(Debug, Clone)]
+struct Ev {
+    rs: usize,
+    re: usize,
+    alt: Vec<u8>,
+    hs: usize,
+    he: usize,
+}
+
+impl Ev {
+    fn net(&self) -> i64 {
+        self.alt.len() as i64 - (self.re - self.rs) as i64
+    }
+
+    /// The same event, perhaps written at another place in a repeat or beside another
+    /// small difference.
+    fn same(&self, o: &Ev) -> bool {
+        crate::call::similar(self.net(), o.net(), 0.9) && self.rs.abs_diff(o.rs) <= 50
+    }
+}
+
+/// SV-sized differences of `hap` from `reference`. Gaps separated by fewer than `MERGE`
+/// aligned bases are one event.
+fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
+    let prefix = hap.iter().zip(reference).take_while(|(a, b)| a == b).count();
+    let suffix = hap[prefix..]
+        .iter()
+        .rev()
+        .zip(reference[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (h, r) = (&hap[prefix..hap.len() - suffix], &reference[prefix..reference.len() - suffix]);
+    if h.len() * r.len() > 6_000_000 {
+        return Vec::new();
+    }
+    const MERGE: usize = 10;
+    let mut out = Vec::new();
+    let (mut hi, mut ri) = (0usize, 0usize);
+    // (ref start, hap start, ref end, hap end, deleted, inserted)
+    let mut cur: Option<(usize, usize, usize, usize, usize, usize)> = None;
+    let close = |c: Option<(usize, usize, usize, usize, usize, usize)>, out: &mut Vec<_>| {
+        if let Some((rs, hs, re, he, d, i)) = c
+            && d.max(i) as i64 >= min_event
+        {
+            out.push(Ev { rs: prefix + rs, re: prefix + re, alt: h[hs..he].to_vec(), hs: prefix + hs, he: prefix + he });
+        }
+    };
+    for (op, len) in align(h, r) {
+        match op {
+            b'M' => {
+                if len >= MERGE {
+                    close(cur.take(), &mut out);
+                }
+                hi += len;
+                ri += len;
+            }
+            b'I' => {
+                let c = cur.get_or_insert((ri, hi, ri, hi, 0, 0));
+                hi += len;
+                c.5 += len;
+                (c.2, c.3) = (ri, hi);
+            }
+            _ => {
+                let c = cur.get_or_insert((ri, hi, ri, hi, 0, 0));
+                ri += len;
+                c.4 += len;
+                (c.2, c.3) = (ri, hi);
+            }
+        }
+    }
+    close(cur, &mut out);
+    // A loss and a gain this close on one haplotype are one event, with their net size: a
+    // repeat rearranged in place often aligns as a deletion beside an insertion. Two
+    // changes of one sign stay apart, since nearby independent deletions are common.
+    const JOIN: usize = 100;
+    let mut joined: Vec<Ev> = Vec::new();
+    for ev in out {
+        if let Some(last) = joined.last_mut()
+            && ev.rs <= last.re + JOIN
+            && last.net().signum() != ev.net().signum()
+        {
+            // Bases between them are unchanged, so the haplotype spells them from the reference.
+            let mut a = std::mem::take(&mut last.alt);
+            a.extend_from_slice(&reference[last.re..ev.rs]);
+            a.extend_from_slice(&ev.alt);
+            last.alt = a;
+            last.re = ev.re;
+            last.he = ev.he;
+            continue;
+        }
+        joined.push(ev);
+    }
+    joined
+}
+
+/// Seed length for placing reads on haplotypes.
+const SEED: usize = 16;
+/// Mismatches beyond which a read is taken not to come from a haplotype at all.
+const MAX_MISMATCHES: u32 = 8;
+
+fn seed_index(hap: &[u8]) -> FxHashMap<&[u8], Vec<u32>> {
+    let mut index: FxHashMap<&[u8], Vec<u32>> = FxHashMap::default();
+    for (i, w) in hap.windows(SEED).enumerate() {
+        index.entry(w).or_default().push(i as u32);
+    }
+    index
+}
+
+/// Fewest mismatches of `read` placed without gaps on `hap`, over the diagonals its seeds
+/// hit, capped at `MAX_MISMATCHES`. Bases off the haplotype count as mismatches.
+fn ungapped_mismatches(read: &[u8], hap: &[u8], index: &FxHashMap<&[u8], Vec<u32>>) -> (u32, i64) {
+    if read.len() < SEED {
+        return (MAX_MISMATCHES, i64::MIN);
+    }
+    let mut votes: FxHashMap<i64, u32> = FxHashMap::default();
+    let mut starts: Vec<usize> = (0..=read.len() - SEED).step_by(8).collect();
+    starts.push(read.len() - SEED);
+    for i in starts {
+        if let Some(hits) = index.get(&read[i..i + SEED])
+            && hits.len() <= 64
+        {
+            for &h in hits {
+                *votes.entry(i64::from(h) - i as i64).or_default() += 1;
+            }
+        }
+    }
+    let mut diagonals: Vec<(u32, i64)> = votes.into_iter().map(|(d, v)| (v, d)).collect();
+    diagonals.sort_unstable_by(|a, b| b.cmp(a));
+    let mut best = MAX_MISMATCHES;
+    let mut at_best = i64::MIN;
+    for &(_, d) in diagonals.iter().take(32) {
+        let mut m = 0;
+        for (i, &b) in read.iter().enumerate() {
+            let at = d + i as i64;
+            if at < 0 || at as usize >= hap.len() || hap[at as usize] != b {
+                m += 1;
+                if m >= best {
+                    break;
+                }
+            }
+        }
+        if m < best {
+            (best, at_best) = (m, d);
+        }
+        if best == 0 {
+            break;
+        }
+    }
+    (best, at_best)
+}
+
+/// Haplotypes at a locus and the SV-sized events of the likeliest pair.
+/// `left` and `right` are the reference beyond the window, at least a read long, so that
+/// reads extending past the window fit every haplotype equally there.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble(
+    reads: &[LocusRead],
+    window: &[u8],
+    window_start: i64,
+    left: &[u8],
+    right: &[u8],
+    p: &AsmParams,
+    counts: &mut AsmCounts,
+) -> Vec<Found> {
+    counts.loci += 1;
+    let Some(k) = unique_k(window, &p.ks) else {
+        counts.no_unique_k += 1;
+        return Vec::new();
+    };
+    counts.assembled += 1;
+    let mut kmers: FxHashMap<&[u8], u32> = FxHashMap::default();
+    for r in reads {
+        if r.seq.len() < k {
+            continue;
+        }
+        for w in r.seq.windows(k) {
+            if !w.contains(&b'N') {
+                *kmers.entry(w).or_default() += 1;
+            }
+        }
+    }
+    let mut haps: Vec<Vec<u8>> = vec![window.to_vec()];
+    for path in paths(&kmers, window, k, p) {
+        if !haps.contains(&path) {
+            haps.push(path);
+        }
+    }
+    counts.paths += (haps.len() - 1) as u64;
+    if haps.len() == 1 {
+        return Vec::new();
+    }
+    // Events of each haplotype; haplotypes with none add nothing but a background competitor.
+    let hap_events: Vec<Vec<Ev>> =
+        haps.iter().map(|h| events(h, window, p.min_event)).collect();
+    if hap_events.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    // Read log likelihoods per haplotype from mismatches on its best ungapped placement.
+    // Placement, not k-mer content, is what tells copies of a repeat apart.
+    let padded: Vec<Vec<u8>> = haps
+        .iter()
+        .map(|h| [left, h.as_slice(), right].concat())
+        .collect();
+    let indexes: Vec<FxHashMap<&[u8], Vec<u32>>> = padded.iter().map(|h| seed_index(h)).collect();
+    let placed: Vec<Vec<(u32, i64)>> = reads
+        .iter()
+        .filter(|r| r.seq.len() >= k)
+        .map(|r| padded.iter().zip(&indexes).map(|(h, index)| ungapped_mismatches(&r.seq, h, index)).collect())
+        .collect();
+    let lens: Vec<i64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.seq.len() as i64).collect();
+    // A read may come from elsewhere, whatever it fits, so no one read can establish a
+    // haplotype.
+    let ll: Vec<Vec<f64>> = placed
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&(m, _)| ((1.0 - p.mismap) * (-p.edit_cost * f64::from(m)).exp() + p.mismap).ln())
+                .collect()
+        })
+        .collect();
+    let frags: Vec<u64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.frag).collect();
+    // SVX_DEBUG=pos prints the locus containing that reference position.
+    if let Some(at) = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok())
+        && at >= window_start
+        && at < window_start + window.len() as i64
+    {
+        eprintln!("locus {window_start}+{} k={k} reads={} haps={}", window.len(), ll.len(), haps.len());
+        for (h, hap) in haps.iter().enumerate() {
+            let best = ll
+                .iter()
+                .filter(|l| (0..haps.len()).all(|o| o == h || l[h] > l[o]))
+                .count();
+            eprintln!("  hap {h} len {} events {:?} uniquely-best reads {best}", hap.len(),
+                hap_events[h].iter().map(|e| (window_start + e.rs as i64, e.re as i64 - e.rs as i64, e.alt.len())).collect::<Vec<_>>());
+        }
+        for (r, l) in reads.iter().filter(|r| r.seq.len() >= k).zip(&ll).take(400) {
+            let s: Vec<String> = l.iter().map(|x| format!("{x:.1}")).collect();
+            eprintln!("  read {} {}", s.join(" "), String::from_utf8_lossy(&r.seq));
+        }
+    }
+    let pair_ll = |a: usize, b: usize| -> f64 {
+        let prior = -p.hap_prior * (usize::from(a != 0) + usize::from(b != 0 && b != a)) as f64;
+        prior
+            + ll
+                .iter()
+                .map(|l| {
+                    let (x, y) = (l[a], l[b]);
+                    let m = x.max(y);
+                    m + (0.5 * ((x - m).exp() + (y - m).exp())).ln()
+                })
+                .sum::<f64>()
+    };
+    let mut scored: Vec<(f64, usize, usize)> = Vec::new();
+    for a in 0..haps.len() {
+        for b in a..haps.len() {
+            scored.push((pair_ll(a, b), a, b));
+        }
+    }
+    scored.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let (best, a, b) = scored[0];
+    let reference = pair_ll(0, 0);
+    if std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|at| at >= window_start && at < window_start + window.len() as i64)
+    {
+        eprintln!("  pairs: {:?} reference {reference:.1}", &scored[..scored.len().min(5)]);
+    }
+    let mut out = Vec::new();
+    let chosen: Vec<usize> = if a == b { vec![a] } else { vec![a, b] };
+    let carries = |i: usize, ev: &Ev| hap_events[i].iter().any(|e| e.same(ev));
+    let lead = left.len() as i64;
+    // Reads placed on haplotype `h` across `[from, to)` of it, with an anchor each side.
+    let spanning = |h: usize, from: usize, to: usize, rows: &[usize]| -> u32 {
+        let seq = &padded[h];
+        let (a, _) = crate::call::repeat_extent(seq, from, 100);
+        let (_, b) = crate::call::repeat_extent(seq, to.min(seq.len()), 100);
+        let (a, b) = (a.min(from) as i64 - 10, b.max(to) as i64 + 10);
+        rows.iter()
+            .filter(|&&r| {
+                let (m, d) = placed[r][h];
+                m <= 2 && d != i64::MIN && d <= a && d + lens[r] >= b
+            })
+            .count() as u32
+    };
+    for &h in &chosen {
+        for ev in &hap_events[h] {
+            let start = window_start + ev.rs as i64;
+            if out.iter().any(|f: &Found| (f.start - start).abs() <= 50 && crate::call::similar(f.alt.len() as i64 - (f.end - f.start), ev.net(), 0.9)) {
+                continue;
+            }
+            let carriers: Vec<usize> = (0..haps.len()).filter(|&i| carries(i, ev)).collect();
+            let copies = u8::from(carries(a, ev)) + u8::from(carries(b, ev));
+            let gt = if copies == 2 { (1, 1) } else { (0, 1) };
+            // Genotype quality: the best pair without this genotype.
+            let other = scored
+                .iter()
+                .find(|(_, x, y)| u8::from(carries(*x, ev)) + u8::from(carries(*y, ev)) != copies)
+                .map_or(f64::NEG_INFINITY, |s| s.0);
+            let mut alt_frags = Vec::new();
+            let mut alt_rows = Vec::new();
+            let mut ref_rows = Vec::new();
+            for (r, (l, &f)) in ll.iter().zip(&frags).enumerate() {
+                let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
+                let without = (0..haps.len())
+                    .filter(|i| !carriers.contains(i))
+                    .map(|i| l[i])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if with > without + 1.0 {
+                    alt_frags.push(f);
+                    alt_rows.push(r);
+                } else if without > with + 1.0 {
+                    ref_rows.push(r);
+                }
+            }
+            alt_frags.sort_unstable();
+            alt_frags.dedup();
+            counts.events += 1;
+            let span_alt = spanning(h, lead as usize + ev.hs, lead as usize + ev.he, &alt_rows);
+            let span_ref = spanning(0, lead as usize + ev.rs, lead as usize + ev.re, &ref_rows);
+            out.push(Found {
+                start,
+                end: window_start + ev.re as i64,
+                alt: ev.alt.clone(),
+                alt_frags,
+                ref_reads: ref_rows.len() as u32,
+                span: (span_alt, span_ref),
+                gt,
+                gq: ((best - other) * 10.0 / std::f64::consts::LN_10).min(99.0),
+                qual: ((best - reference) * 10.0 / std::f64::consts::LN_10).min(999.0),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(n: usize, mut x: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGT"[(x >> 60) as usize & 3]
+            })
+            .collect()
+    }
+
+    fn params() -> AsmParams {
+        AsmParams {
+            min_signal_frags: 3,
+            signal_gap: 50,
+            flank: 100,
+            max_window: 1500,
+            ks: vec![25, 35, 45, 55, 65],
+            min_kmer_count: 2,
+            max_paths: 16,
+            max_expansions: 50_000,
+            max_visits: 3,
+            max_gain: 1000,
+            min_event: 20,
+            hap_prior: 10.0,
+            edit_cost: 4.6,
+            min_read_mapq: 10,
+            mismap: 0.02,
+        }
+    }
+
+    fn tile(seq: &[u8], each: usize, frag0: u64) -> Vec<LocusRead> {
+        (0..seq.len().saturating_sub(100))
+            .step_by(each)
+            .enumerate()
+            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64 })
+            .collect()
+    }
+
+    #[test]
+    fn heterozygous_deletion_is_assembled_and_genotyped() {
+        let window = random(600, 11);
+        let mut alt = window[..250].to_vec();
+        alt.extend_from_slice(&window[310..]);
+        let mut reads = tile(&window, 5, 0);
+        reads.extend(tile(&alt, 5, 1000));
+        let mut c = AsmCounts::default();
+        let found = assemble(&reads, &window, 1000, &[], &[], &params(), &mut c);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].start, found[0].end), (1250, 1310));
+        assert!(found[0].alt.is_empty());
+        assert_eq!(found[0].gt, (0, 1));
+        assert!(found[0].alt_frags.len() > 10 && found[0].ref_reads > 10);
+    }
+
+    #[test]
+    fn insertion_with_nearby_snp_and_no_event_snp_alone() {
+        let window = random(600, 5);
+        let mut snp = window.clone();
+        snp[200] = if snp[200] == b'A' { b'C' } else { b'A' };
+        // Reads carry only the SNP: no SV is called.
+        let mut reads = tile(&window, 5, 0);
+        reads.extend(tile(&snp, 5, 1000));
+        let mut c = AsmCounts::default();
+        assert!(assemble(&reads, &window, 0, &[], &[], &params(), &mut c).is_empty());
+        // SNP plus a 40 bp insertion on one haplotype.
+        let mut ins = snp[..300].to_vec();
+        ins.extend(random(40, 99));
+        ins.extend_from_slice(&snp[300..]);
+        let mut reads = tile(&window, 5, 0);
+        reads.extend(tile(&ins, 5, 1000));
+        let found = assemble(&reads, &window, 0, &[], &[], &params(), &mut c);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].alt.len() as i64 - (found[0].end - found[0].start), 40);
+    }
+
+    #[test]
+    fn alignment_keeps_long_gaps_whole() {
+        let r = random(300, 3);
+        let mut h = r[..100].to_vec();
+        h.extend_from_slice(&r[180..]);
+        let ev = events(&h, &r, 20);
+        assert_eq!(ev.len(), 1);
+        let (s, e, alt) = (&ev[0].rs, &ev[0].re, &ev[0].alt);
+        assert_eq!(e - s, 80);
+        let mut applied = r[..*s].to_vec();
+        applied.extend_from_slice(alt);
+        applied.extend_from_slice(&r[*e..]);
+        assert_eq!(applied, h);
+    }
+}

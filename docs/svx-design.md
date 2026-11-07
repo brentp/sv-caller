@@ -1,0 +1,49 @@
+# svx: evidence-first rewrite
+
+`svx` (crates/svx) replaces the assemble-everything pipeline of `sv-caller`, which on the
+first real NovaSeq panel windows found 8 of 88 truth events with 28 false positives (Manta:
+10 with 1) at about 17 minutes per Mb. Its false positives came from path search over
+every region with any read disagreement: long reference-derived "deletions" that jump
+between repeat copies, preferred by reads because they carry the sample's own SNPs, with
+flat depth and no stretched pairs.
+
+## Principles
+
+- **Evidence first.** A candidate exists only where reads point at an SV: CIGAR gaps,
+  split reads, discordant pairs, and (later) quality-checked soft-clip piles. Nothing is
+  assembled or searched where no read disagrees with the reference by an SV-sized amount.
+- **Orthogonal checks for large events.** A large deletion must also lower depth or
+  stretch pairs; a junction alone is not enough.
+- **Iteration speed is the priority.** A 1.1 Mb panel window must run in seconds, so the
+  whole real panel can be called and scored in about a minute. Every stage logs counts.
+- **Real data is the metric.** `scripts/real-panel.py` (9 fixed chr19 windows for
+  development, 9 chr20 windows held out, Manta on the same slices) decides changes.
+  Simulated panels are a regression check only, because their reads lack background
+  variation and degraded tails.
+
+## Pipeline
+
+1. One BAM pass. Sequence is decoded only for reads with an SV-sized CIGAR gap or an SA
+   tag. Kept per contig: read spans (for reference support), concordant fragment spans,
+   gap observations, split junctions, discordant pairs, depth in 100 bp bins, and signal
+   positions (soft clips of at least 10 bp with mean quality at least 20, gaps of at least
+   5 bp) that seed assembly.
+2. Direct candidates: gap observations clustered by position and size; split junctions
+   clustered by both breakpoints; discordant pairs attached to those, or clustered alone
+   into imprecise deletions.
+3. Local assembly (`asm.rs`) at runs of signal from at least 3 fragments. The window is
+   extended over any tandem repeat and by 100 bp of flank, at most 1.5 kb, with the
+   smallest k (25 to 71) whose k-mers are unique in it. Reads come from the BAM index:
+   primary, MAPQ at least 10, trimmed to their part within 30 bp of the window, plus
+   unmapped mates of confidently placed reads. Best-first search over the read k-mer graph
+   gives up to 16 paths between the window's end k-mers. Reads choose the likeliest
+   haplotype pair by mismatches at their best seeded ungapped placement, on haplotypes
+   padded with flanking reference, each read possibly mismapped (2%). Events of the chosen
+   pair come from affine alignment to the window. Assembled calls replace direct calls of
+   the same event.
+4. Genotypes for direct calls from supporting fragments against reads spanning the
+   breakpoints, or the repeat around them, unchanged.
+5. Filters: support, size, genotype, QUAL at least 20, depth for deletions of 1 kb or more,
+   and pair-only deletions without depth.
+
+See [svx-experiments.md](svx-experiments.md) for the iteration log and current numbers.

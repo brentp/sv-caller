@@ -1,0 +1,79 @@
+# svx iteration log
+
+Each row is a change to `crates/svx`, measured on the real NovaSeq HG002 panel
+(`scripts/real-panel.py`): nine fixed 1 Mb chr19 cores at a 7 Mb spacing, sliced with
+50 kb padding and recovered `MQ` tags, scored with Truvari 5.5 against GIAB v5.0q
+(raw bench lane, GIAB settings, `SKIP_REFINE=1`). Chr19 has 200 truth events in these
+cores; chr20 (held out, aggregate only) has 74. Manta 1.6.0 runs on the same slices.
+A call-and-score loop over the chr19 panel takes about one minute.
+
+## Comparators
+
+| Caller | chr19 TP | chr19 FP | chr19 precision | chr20 TP | chr20 FP | Time per window |
+|---|---:|---:|---:|---:|---:|---:|
+| Manta | 31 | 2 | 93.8% | 17 | 0 | about 12 s |
+| sv-caller (old, default) | 29 | 73 | 28.4% | not run | | about 17 min |
+
+The old caller also wrote 1,007 PASS insertions without a length, which Truvari cannot
+score.
+
+## svx versions (chr19)
+
+| Version | Change | TP | FP | Precision |
+|---|---|---:|---:|---:|
+| v1 | CIGAR gaps, split reads, discordant pairs; no assembly | 17 | 3 | 85.0% |
+| v2 | Local assembly at clip and gap piles, k-mer read scoring | 24 | 35 | 40.7% |
+| v3 | Assembly reads need MAPQ at least 10 | 24 | 33 | 42.1% |
+| v4 | Score reads on haplotypes padded with flanking reference | 24 | 17 | 58.5% |
+| v5 | Trim reads to the window before assembly and scoring | 24 | 9 | 72.7% |
+| v6 | Join nearby events on one haplotype; QUAL at least 20 | 25 | 8 | 75.8% |
+| v7 | Join only a loss next to a gain | 24 | 7 | 77.4% |
+| v8 | Score reads by ungapped placement, not k-mer content | 30 | 15 | 66.7% |
+| v9 | Each read may be mismapped (2%), capping its vote | 29 | 8 | 78.4% |
+| v10 | Equivalent shifted events share carriers; `SPAN` annotation | 32 | 8 | 80.0% |
+
+v10 on held-out chr20: 15 TP, 5 FP (75.0%), against Manta's 17 and 0.
+
+## What each failure taught
+
+- **Paths can leave the window** (v4, v5). Reads extend past a small window, so a path
+  may spell real flanking sequence as an "insertion", and reads favor it for the bases the
+  window omits. Background SNPs beyond the window had the same effect through a path that
+  repeated an Alu copy. Scoring against padded haplotypes, and using only the part of each
+  read aligned within 30 bp of the window, fixed both.
+- **K-mer content cannot count repeat copies** (v8). In a 35 bp-period repeat, every
+  junction k-mer of a 135 bp deletion exists elsewhere in the reference, so reads gained
+  only 0.2 log units for the true allele. Placing reads by seeded diagonals and counting
+  mismatches recovered six events.
+- **One read must not establish an allele** (v9). Uncapped, 8 discordant reads outvoted
+  120 reference reads. A 2% mismapping floor caps each read near 3.9 log units, so
+  allele balance matters.
+- **The same deletion at two places in a repeat** split its reads between two haplotypes,
+  leaving each with no unique support (v10).
+
+## Rejected
+
+- **VNTR sizing from spanning fragments and depth.** With a 380 bp median insert and
+  151 bp reads, a fragment must exceed about 302 bp plus the array to span it, so arrays of
+  150 to 300 bp see 0 to 12 spanning fragments. A two-haplotype likelihood with the
+  empirical insert distribution and Poisson counts sized none of 135 true alleles at
+  LLR 10 or more. Array depth tracked expansion length for complex motifs (a 1,615 bp
+  expansion of a 33 bp VNTR showed the expected 3.8 times depth), but GA-rich motifs were
+  under-covered by half, and arrays shorter than a read cannot hold reads from the extra
+  copies. Diagnostic: `crates/sv-caller/examples/tr_profile.rs`.
+
+## Reach of short reads here
+
+Of the 176 chr19 panel truth events missed by v1, the tandem-repeat ones are mostly in
+arrays longer than a read or a read pair (117 of 139, by TRF extent plus event size plus
+40 bp of anchor), which is why Manta also finds few of them.
+
+## Open classes
+
+- Non-repeat insertions longer than a read (Manta 1 of 23; svx 0): needs mates placed
+  elsewhere to fill the middle.
+- Wrong-sized alleles in VNTRs next to real events, which are most of the remaining false
+  positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
+  for most of them, but also for 5 true events.
+- Expansions of perfect short repeats, which a k-mer graph cannot spell.
+- Pair-only deletions sized from the median insert (one at 753 bp against 1,127 bp truth).
