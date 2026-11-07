@@ -80,22 +80,30 @@ pub(crate) fn correct_assembly_reads(reads: &[(FragId, &[u8])]) -> Vec<Vec<u8>> 
             let mut protected = vec![false; read.len()];
             let mut votes = vec![[0u8; 4]; read.len()];
 
-            // All decisions use original words, never words corrected earlier in this pass.
-            for start in 0..=read.len() - K {
-                let Some(word) = encode(&read[start..start + K]) else {
-                    continue;
-                };
-                let n = support.get(&word).map_or(0, |s| s.len);
+            // Establish every protected base before searching substitutions. Votes
+            // on these bases can never be applied, so avoid their 3*K hash probes.
+            // All words and support still come from the original reads.
+            let words: Vec<_> = (0..=read.len() - K)
+                .filter_map(|start| {
+                    let word = encode(&read[start..start + K])?;
+                    Some((start, word, support.get(&word).map_or(0, |s| s.len)))
+                })
+                .collect();
+            for &(start, _, n) in &words {
                 if n >= 2 {
                     protected[start..start + K].fill(true);
-                    continue;
                 }
+            }
+            for (start, word, n) in words {
                 if n != 1 {
                     continue;
                 }
 
                 for offset in 0..K {
                     let pos = start + offset;
+                    if protected[pos] {
+                        continue;
+                    }
                     let Some(old) = base_code(read[pos]) else {
                         continue;
                     };
