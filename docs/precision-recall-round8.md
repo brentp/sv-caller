@@ -99,3 +99,37 @@ recognize an already reconstructed insertion as a reference copy; imperfect
 reconstructions can still use the ordinary insertion path. The supplied stress
 panels are the empirical check for background SNP/indel tolerance, rather than an
 assumption that reference-copy recognition will always work.
+
+
+## Isolated follow-ups before moving to real data
+
+Coherent diploid no-SV background (5e6ce22 baseline): stress120 chr19 matches
+77→79 (3 gained, 1 lost), extras 20→25, null calls 0→2, precision
+79.38%→74.53%, wall 493 s. Unit/integration tests 177+4 pass. Keep this as a
+research path rather than a default: small-background haplotypes can themselves
+be wrong or incomplete, so forcing one pair can expose spurious assembly edits.
+A future version needs explicit uncertainty about these background haplotypes.
+
+Unknown-insertion genotype gate (same baseline): chr20 stress120 matches 91→88,
+all 83 known-length matches retained; extras 13→12, one null unchanged,
+precision 86.67%→87.13%, Manta-only zero. The initial 1% clip-noise diploid
+model loses three positional-only matches and still falls below Manta precision;
+it is not adopted. The chr19 run was killed externally after 230/240 cases,
+without a complete report, during machine memory pressure; no partial recall is
+reported. The completed chr20 run took 775 s during that contention. Future
+simulation follow-ups should use smaller random subsets or fewer threads to meet
+the ten-minute budget; neither run was manually killed. Tests 176+4 pass. The
+prototype also needs indexed counts before use on a whole genome.
+
+Both isolated patches are archived under `robustness-checkpoint/06-*` and `07-*`,
+based on 5e6ce22, and are not part of the committed production caller. The user
+accepted the tandem checkpoint and moved the priority to real 30× HG002 data.
+
+A 40-event chr19 smoke check using the full gnomAD sites file (same error/SNP/indel
+profile, seed 7) matched 37/40 with one extra and no null calls, precision 97.37%,
+wall 193 s. Case definitions, seeds and profiles were verified against the
+per-contig panel, allowing only the catalog filename in provenance to differ.
+The matching 40-event baseline was 33/40 (82.50% recall), four extras,
+89.19% precision; Manta 22/40 (55.00%), five extras, 81.48% precision.
+The copied interval is reported through the `DUPEND` annotation on a resolved
+insertion; VCF `SVTYPE` remains INS with explicit sequence.

@@ -1264,7 +1264,7 @@ Adopt the recovered tandem-copy prototype after remeasurement on 5e6ce22. Model
 long copies by their end-to-start junction, collect outward-facing fragments and
 coarse read-start depth, and require corroborating evidence before accepting a
 long duplication. Canonicalize equivalent placements and emit the copied interval
-as DUP. This avoids requiring a contig spanning the whole copied interval.
+through DUPEND on a resolved INS. This avoids requiring a contig spanning the whole copied interval.
 
 On error/SNP/indel gnomad200 chr19/chr20: matches 180→193 and 173→183; extras
 14→7 and 11→8, no nulls. Combined recall 88.25%→94.00%, precision

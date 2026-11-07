@@ -1,0 +1,116 @@
+diff --git a/crates/sv-caller/src/assemble.rs b/crates/sv-caller/src/assemble.rs
+index 88be7ae..dff08d5 100644
+--- a/crates/sv-caller/src/assemble.rs
++++ b/crates/sv-caller/src/assemble.rs
+@@ -743,9 +743,10 @@ pub struct LocusFit<'a> {
+     fit: HaplotypeFit<'a>,
+     window: &'a [u8],
+     on_window: WindowFit<'a>,
+-    /// Each fragment's probability with no event: on the reference, or on whichever path
+-    /// with only small differences suits it best.
++    /// Each fragment's probability with no event, from one coherent diploid background pair.
+     no_event: Vec<f64>,
++    /// Reference plus the small-difference haplotypes offered at this locus.
++    backgrounds: Vec<Vec<f64>>,
+ }
+ 
+ /// An allele's fit to the locus's fragments.
+@@ -756,6 +757,36 @@ pub struct AlleleFit {
+     on_alt: Vec<f64>,
+ }
+ 
++/// Select one globally coherent no-event diploid pair. Including each haplotype with
++/// itself permits homozygous backgrounds; the reference is already candidate zero.
++fn best_diploid_background(backgrounds: &[Vec<f64>]) -> (Vec<f64>, (usize, usize)) {
++    assert!(!backgrounds.is_empty());
++    let n = backgrounds[0].len();
++    assert!(backgrounds.iter().all(|p| p.len() == n));
++    let mut best_pair = (0, 0);
++    let mut best_score = f64::NEG_INFINITY;
++    for i in 0..backgrounds.len() {
++        for j in i..backgrounds.len() {
++            let score: f64 = backgrounds[i]
++                .iter()
++                .zip(&backgrounds[j])
++                .map(|(a, b)| (0.5 * a + 0.5 * b).ln())
++                .sum();
++            if score > best_score {
++                best_score = score;
++                best_pair = (i, j);
++            }
++        }
++    }
++    let (i, j) = best_pair;
++    let mixture = backgrounds[i]
++        .iter()
++        .zip(&backgrounds[j])
++        .map(|(a, b)| 0.5 * a + 0.5 * b)
++        .collect();
++    (mixture, best_pair)
++}
++
+ impl<'a> LocusFit<'a> {
+     pub fn new(placed: &[(FragId, &'a [u8])], window: &'a [u8], library: &Library) -> Self {
+         let fit = HaplotypeFit::new(placed, library, HAPLOTYPE_MISMATCH);
+@@ -765,7 +796,8 @@ impl<'a> LocusFit<'a> {
+             fit,
+             window,
+             on_window,
+-            no_event,
++            no_event: no_event.clone(),
++            backgrounds: vec![no_event],
+         }
+     }
+ 
+@@ -786,10 +818,11 @@ impl<'a> LocusFit<'a> {
+                 (p.start, p.end),
+                 &p.alt,
+             );
+-            for (best, s) in self.no_event.iter_mut().zip(on_small) {
+-                *best = best.max(s);
++            if !self.backgrounds.iter().any(|seen| seen == &on_small) {
++                self.backgrounds.push(on_small);
+             }
+         }
++        self.no_event = best_diploid_background(&self.backgrounds).0;
+     }
+ 
+     pub fn allele(&self, start: usize, end: usize, alt: &[u8]) -> AlleleFit {
+@@ -1771,6 +1804,37 @@ mod tests {
+     use super::*;
+     use crate::evidence::RetainedRead;
+ 
++    #[test]
++    fn coherent_diploid_background_selects_the_two_real_haplotypes() {
++        let candidates = vec![
++            vec![0.01, 0.01, 0.01], // reference
++            vec![0.9, 0.1, 0.9],
++            vec![0.1, 0.9, 0.1],
++        ];
++        let (mixture, pair) = best_diploid_background(&candidates);
++        assert_eq!(pair, (1, 2));
++        assert_eq!(mixture, vec![0.5, 0.5, 0.5]);
++    }
++
++    #[test]
++    fn no_event_cannot_mosaic_support_from_three_haplotypes() {
++        let candidates = vec![
++            vec![0.01, 0.01, 0.01], // reference
++            vec![0.9, 0.1, 0.1],
++            vec![0.1, 0.9, 0.1],
++            vec![0.1, 0.1, 0.9],
++        ];
++        let (mixture, pair) = best_diploid_background(&candidates);
++        assert!(pair.0 >= 1 && pair.1 >= 1);
++        assert!(pair.0 <= 3 && pair.1 <= 3);
++        // A fragment-wise maximum gives all three fragments 0.9 support, but no
++        // diploid pair can explain all three: its weakest fragment stays at 0.1.
++        assert!(mixture.iter().any(|p| (*p - 0.1).abs() < 1e-12));
++        let mosaic_score: f64 = (0.9f64).ln() * 3.0;
++        let coherent_score: f64 = mixture.iter().map(|p| p.ln()).sum();
++        assert!(coherent_score < mosaic_score);
++    }
++
+     /// A read of `window` lacking `[del, del + 100)`, with `split` bases before the gap.
+     /// The aligner placed it whole on the flank that `from_left` names.
+     fn split_read(

@@ -1,0 +1,149 @@
+--- a/crates/sv-caller/src/genotype.rs
++++ b/crates/sv-caller/src/genotype.rs
+@@ -627,6 +627,80 @@
+     }
+ }
+ 
++/// Conservative diploid check for an insertion whose inserted sequence was not recovered.
++/// Alternate molecules are unique fragments with a terminal clip at the proposed junction;
++/// reference molecules are distinct, unclipped reads that cross it with at least 12 aligned
++/// bases on both sides. The reference-genotype ALT rate starts at 1%, ten times the existing
++/// fragment-length CHIMERA floor (0.1%), as a deliberately conservative clip-noise allowance.
++/// Since ALT support is the union of clips from both insertion junctions but reference support
++/// crosses one junction, the heterozygous ALT expectation is 2/3, not 1/2; homozygous ALT is
++/// 0.99. These initial assumptions need calibration and are not a production genotype model.
++pub(crate) fn unknown_insertion_genotype(
++    c: &Candidate,
++    evidence: &Evidence,
++) -> Option<LocusGenotype> {
++    if c.kind != Kind::Ins || c.seq.is_some() || c.inserted.is_some() {
++        return None;
++    }
++    let mut alt = std::collections::BTreeSet::new();
++    for r in &evidence.reads {
++        if r.tid != c.tid || !c.fragments.contains(&r.frag) {
++            continue;
++        }
++        let left_clip = r.trail_clip >= 12 && r.end.abs_diff(c.start) <= 8;
++        let right_clip = r.lead_clip >= 12 && r.start.abs_diff(c.start) <= 8;
++        if (left_clip || right_clip) && r.end - r.start >= 12 {
++            alt.insert(r.frag);
++        }
++    }
++    if alt.is_empty() {
++        return None;
++    }
++    let mut reference = std::collections::BTreeSet::new();
++    for r in &evidence.context {
++        if r.tid == c.tid && r.start <= c.start - 12 && r.end >= c.start + 12 {
++            reference.insert(r.frag);
++        }
++    }
++    for r in &evidence.reads {
++        if r.tid == c.tid
++            && r.lead_clip == 0
++            && r.trail_clip == 0
++            && r.start <= c.start - 12
++            && r.end >= c.start + 12
++        {
++            reference.insert(r.frag);
++        }
++    }
++    for f in &alt {
++        reference.remove(f);
++    }
++    let (a, r) = (alt.len() as f64, reference.len() as f64);
++    if r == 0.0 {
++        return None;
++    }
++    let log_binom = |p: f64| a * p.ln() + r * (1.0 - p).ln();
++    let scores = [
++        log_binom(0.01) + (1.0 - 1.5 * THETA).ln(),
++        log_binom(2.0 / 3.0) + THETA.ln(),
++        log_binom(0.99) + (THETA / 2.0).ln(),
++    ];
++    let total = scores.iter().copied().fold(f64::NEG_INFINITY, log_add);
++    let probs = scores.map(|x| (x - total).exp());
++    let best = (0..3).max_by(|&i, &j| scores[i].total_cmp(&scores[j])).unwrap();
++    let pair = match best {
++        0 => (None, None),
++        1 => (None, Some(0)),
++        _ => (Some(0), Some(0)),
++    };
++    Some(LocusGenotype {
++        pair,
++        qual: phred(probs[0].ln()),
++        gq: phred((1.0 - probs[best]).max(f64::MIN_POSITIVE).ln()),
++        allele_gq: vec![phred((probs[0]).max(f64::MIN_POSITIVE).ln())],
++    })
++}
++
+ /// Score every diploid pair of the candidates' haplotypes against local reads. `None` if no
+ /// candidate has an allele. Candidates earlier in the list win exact ties.
+ #[allow(clippy::too_many_arguments)]
+@@ -770,6 +844,36 @@
+         }
+     }
+ 
++    #[test]
++    fn unknown_insertions_use_distinct_clips_and_spanning_reference_fragments() {
++        let mut c = Candidate::new(Kind::Ins, 0, 1_000, 1_000);
++        c.fragments.extend(0..5);
++        let mut e = Evidence::default();
++        e.reads = (0..5)
++            .map(|frag| RetainedRead {
++                tid: 0, start: 900, end: 1_000, lead_clip: 0, trail_clip: 20,
++                seq: vec![b'A'; 120], frag,
++            })
++            .collect();
++        e.context = (100..136)
++            .map(|frag| ContextRead {
++                frag, tid: 0, start: 900, end: 1_100, seq: vec![b'A'; 200],
++            })
++            .collect();
++        let v = unknown_insertion_genotype(&c, &e).unwrap();
++        assert_eq!(v.pair, (None, None), "1% conservative clip noise should explain 5/41");
++
++        c.fragments = (0..10).collect();
++        e.reads.truncate(10);
++        e.reads.extend((5..10).map(|frag| RetainedRead {
++            tid: 0, start: 900, end: 1_000, lead_clip: 0, trail_clip: 20,
++            seq: vec![b'A'; 120], frag,
++        }));
++        e.context.truncate(15);
++        let v = unknown_insertion_genotype(&c, &e).unwrap();
++        assert_eq!(v.pair, (None, Some(0)), "2:1 junction exposure still favors het");
++    }
++
+     /// Quadratic semi-global edit distance, for checking the bit-vector version.
+     fn brute(read: &[u8], text: &[u8]) -> Vec<i32> {
+         let mut column: Vec<i32> = (0..=read.len() as i32).collect();
+--- a/crates/sv-caller/src/calling.rs
++++ b/crates/sv-caller/src/calling.rs
+@@ -13,7 +13,7 @@
+ use crate::error::Result;
+ use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
+ use crate::fit::read_fit;
+-use crate::genotype::{LocusGenotype, RescuedIndex, genotype_locus};
++use crate::genotype::{LocusGenotype, RescuedIndex, genotype_locus, unknown_insertion_genotype};
+ use crate::reference::RefSource;
+ use crate::repeat::best_period_identity;
+ use crate::spans::{best_change, log_likelihood, repeat_extent};
+@@ -437,6 +437,17 @@
+     }
+ 
+     for c in &mut candidates {
++        if let Some(v) = unknown_insertion_genotype(c, &evidence) {
++            let copies = [v.pair.0, v.pair.1].iter().filter(|&&x| x == Some(0)).count() as u8;
++            c.genotype = Some(CallGenotype {
++                copies, compound: false, qual: v.qual, gq: v.gq, allele_gq: v.allele_gq[0],
++            });
++            if v.pair == (None, None) {
++                c.filters.push("GenotypeRef");
++            } else if v.qual < config.genotype_min_gq {
++                c.filters.push("LowGQ");
++            }
++        }
+         apply_filters(c, config);
+     }
+     candidates.sort_by_key(|c| (c.tid, c.start, c.end, c.kind, c.inserted));

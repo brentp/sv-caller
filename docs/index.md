@@ -26,6 +26,7 @@ caller release.**
 | [allele-fit-evidence.md](allele-fit-evidence.md) | Method-labeled advisory ALT fit evidence, interpretation and development audit |
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [precision-recall-round8.md](precision-recall-round8.md) | Tandem junction recovery, error/SNP/indel guards and follow-up hypotheses |
+| [hg002-real-data.md](hg002-real-data.md) | Real 30× HG002 acquisition, library calibration, GIAB/Truvari method and scalability validation |
 | [dysgu-comparison.md](dysgu-comparison.md) | Matched simulation comparison with Dysgu and methods worth exploring |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |
