@@ -55,12 +55,15 @@ has 17 windows and 160 truth events, held out.
 
 | v19 | `--hap-prior` exposed; 5 and 10 identical on chr19 | 81 | 10 | 88.1% | 28 | 3 | 90.3% |
 | v20 | Assemble a window spanning each direct deletion of up to 2.8 kb | 81 | 10 | 88.1% | | | |
-| v21 | Merge after filtering: a passing direct call beats a filtered assembled one | 83 | 10 | 89.2% | | | |
-| v22 | Visit cap 16 instead of 6 (rejected) | 79 | 8 | 90.8% | | | |
-| v23 | SV events also offered on substitution-only backgrounds (no change) | 83 | 10 | 89.2% | 28 | 3 | 90.3% |
-| v24 | Mismapping rate 0.005 instead of 0.02 | 89 | 13 | 87.3% | 30 | 2 | 93.8% |
+| v21 | Merge after filtering: a passing direct call beats a filtered assembled one | 83 | 10 | 88.4% | | | |
+| v22 | Visit cap 16 instead of 6 (rejected) | 79 | 8 | 90.0% | | | |
+| v23 | SV events also offered on substitution-only backgrounds (no change) | 83 | 10 | 88.4% | 28 | 3 | 90.0% |
+| v24 | Mismapping rate 0.005 instead of 0.02 | 89 | 13 | 86.2% | 30 | 2 | 93.3% |
 
-Combined, v24 is 119 TP and 15 FP (88.8%) against Manta's 112 and 9 (92.6%).
+Combined, v24 is 119 TP and 15 FP (87.9%) against Manta's 112 and 9 (91.9%).
+
+TP counts truth events matched (TP-base); precision is Truvari's, from matched calls
+(TP-comp), which can be fewer when one call matches several truth records.
 
 - **The mismapping floor sank real heterozygous deletions** (v24). Under a heterozygous
   model each of about 48 reads inside a 329 bp deleted segment pays ln 2, because they
