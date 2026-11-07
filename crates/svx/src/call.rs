@@ -29,6 +29,12 @@ pub struct CallParams {
     pub min_pair_only: usize,
     /// Lowest QUAL, the phred-scaled probability of no alternate allele, to pass.
     pub min_qual: f64,
+    pub min_allele_fraction: f64,
+    /// Support needed as a share of the contig's median depth.
+    pub min_support_fraction: f64,
+    /// Closely fitting reads needed over every base of an assembled event, as a share of
+    /// the contig's median depth.
+    pub min_bridge_fraction: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +60,10 @@ pub struct Call {
     pub ref_reads: u32,
     /// Reads spanning an assembled event and its repeat, for the alternate and reference.
     pub span: Option<(u32, u32)>,
+    /// Reads near an assembled event that fit no haplotype.
+    pub unexplained: Option<u32>,
+    /// Fewest closely fitting reads over any base of an assembled event.
+    pub bridge: Option<u32>,
     pub depth_ratio: Option<f64>,
     pub gt: (u8, u8),
     pub gq: f64,
@@ -78,6 +88,8 @@ impl Call {
             pairs: 0,
             ref_reads: 0,
             span: None,
+            unexplained: None,
+            bridge: None,
             depth_ratio: None,
             gt: (0, 0),
             gq: 0.0,
@@ -299,7 +311,7 @@ fn spanning(ev: &ContigEvidence, from: i64, to: i64, anchor: i64, exclude: &FxHa
 }
 
 /// Binomial genotype likelihoods, flat prior. Returns GT, GQ and QUAL.
-fn genotype(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
+pub fn genotype(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     let (k, n) = (f64::from(alt), f64::from(alt + reference));
     let ll: Vec<f64> = [0.03, 0.5, 0.97]
         .iter()
@@ -361,6 +373,13 @@ pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
 
 /// Reference support and genotypes for calls not from assembly, then filters for all.
 pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &Fasta, p: &CallParams) {
+    // Support needed grows with coverage: a real heterozygous event has about half the
+    // reads at its locus, and a handful of misplaced reads should not pass at high depth.
+    let min_support = p.min_support.max((p.min_support_fraction * ev.median_depth()).round() as usize);
+    // An assembled allele must be read through: a correct one, even heterozygous, has
+    // several closely fitting reads over every base. A path joining two pieces of a longer
+    // allele does not.
+    let min_bridge = (p.min_bridge_fraction * ev.median_depth()).round() as u32;
     for c in calls.iter_mut() {
         if !c.assembled {
             // Reads must reach past any tandem repeat around the event to show which allele
@@ -391,7 +410,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
                 c.depth_ratio = Some(inside / (0.5 * (left + right)));
             }
         }
-        if c.frags.len() < p.min_support {
+        if c.frags.len() < min_support {
             c.filters.push("LowSupport");
         }
         if c.svlen.abs() < p.min_len {
@@ -402,11 +421,25 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         } else if c.qual < p.min_qual {
             c.filters.push("LowQual");
         }
+        // Reads that tell the alleles apart should be near half alternate at a
+        // heterozygous site; far fewer suggests reads from a similar copy elsewhere.
+        let alt = c.frags.len() as f64;
+        if alt + f64::from(c.ref_reads) > 0.0 && alt / (alt + f64::from(c.ref_reads)) < p.min_allele_fraction {
+            c.filters.push("LowAlleleFraction");
+        }
+        if c.bridge.is_some_and(|b| b < min_bridge) {
+            c.filters.push("Unbridged");
+        }
         if c.depth_ratio.is_some_and(|r| r >= p.max_depth_ratio) {
             c.filters.push("FlatDepth");
         }
-        if !c.precise() && c.depth_ratio.is_none() && c.pairs < (2 * p.min_pair_only) as u32 {
-            c.filters.push("PairsOnly");
+        // Pairs give no breakpoint, so a pair-only deletion needs depth to agree. A long
+        // one where depth cannot be measured, as in a segmental duplication, is unproven.
+        if !c.precise() {
+            let long = -c.svlen >= p.depth_min_len;
+            if (long && c.depth_ratio.is_none()) || (!long && c.pairs < (2 * p.min_pair_only) as u32) {
+                c.filters.push("PairsOnly");
+            }
         }
     }
     calls.sort_by_key(|c| (c.start, c.end, c.svlen));

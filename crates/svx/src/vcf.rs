@@ -22,11 +22,15 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##INFO=<ID=PE,Number=1,Type=Integer,Description=\"Discordant pairs\">",
         "##INFO=<ID=REFR,Number=1,Type=Integer,Description=\"Reads spanning the locus unchanged\">",
         "##INFO=<ID=SPAN,Number=2,Type=Integer,Description=\"Alternate and reference reads spanning an assembled event and its repeat\">",
+        "##INFO=<ID=UNEXP,Number=1,Type=Integer,Description=\"Reads near an assembled event that fit no haplotype\">",
+        "##INFO=<ID=BRIDGE,Number=1,Type=Integer,Description=\"Fewest closely fitting reads over any base of an assembled event\">",
         "##INFO=<ID=DEPTHR,Number=1,Type=Float,Description=\"Depth inside over beside a deletion\">",
         "##FILTER=<ID=LowSupport,Description=\"Too few supporting fragments\">",
         "##FILTER=<ID=Small,Description=\"Net change below the minimum size\">",
         "##FILTER=<ID=RefGenotype,Description=\"Reads favor the reference genotype\">",
         "##FILTER=<ID=LowQual,Description=\"Alternate allele not established\">",
+        "##FILTER=<ID=LowAlleleFraction,Description=\"Too few discriminating reads carry the alternate allele\">",
+        "##FILTER=<ID=Unbridged,Description=\"Some base of the assembled allele lies in too few closely fitting reads\">",
         "##FILTER=<ID=FlatDepth,Description=\"Long deletion without a depth drop\">",
         "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
@@ -92,6 +96,12 @@ pub fn record(
     ));
     if let Some((a, r)) = c.span {
         info.push_str(&format!(";SPAN={a},{r}"));
+    }
+    if let Some(u) = c.unexplained {
+        info.push_str(&format!(";UNEXP={u}"));
+    }
+    if let Some(b) = c.bridge {
+        info.push_str(&format!(";BRIDGE={b}"));
     }
     if let Some(r) = c.depth_ratio {
         info.push_str(&format!(";DEPTHR={r:.2}"));

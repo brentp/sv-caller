@@ -42,13 +42,19 @@ def log(msg):
     print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
 
 
+# --sets N uses N sets of cores, evenly offset within the spacing and chosen the same way;
+# --wide is --sets 2.
+SETS = 1
+
+
 def windows(contig):
     out = []
-    start = FIRST
-    while start + CORE <= LENGTHS[contig]:
-        out.append((contig, start, start + CORE))
-        start += SPACING
-    return out
+    for first in [FIRST + i * SPACING // SETS for i in range(SETS)]:
+        start = first
+        while start + CORE <= LENGTHS[contig]:
+            out.append((contig, start, start + CORE))
+            start += SPACING
+    return sorted(out)
 
 
 ONLY = None
@@ -59,11 +65,11 @@ def all_windows(contigs):
 
 
 def scope(contigs):
-    return "+".join(contigs) + ("." + "-".join(sorted(ONLY)) if ONLY else "")
+    return "+".join(contigs) + {1: "", 2: ".wide"}.get(SETS, f".sets{SETS}") + ("." + "-".join(sorted(ONLY)) if ONLY else "")
 
 
 def name(w):
-    return f"{w[0]}_{w[1] // 1_000_000:02d}M"
+    return f"{w[0]}_{w[1] / 1_000_000:04.1f}M".replace(".0M", "M")
 
 
 def slice_path(w):
@@ -101,6 +107,12 @@ def manta_one(w):
     run(["rm", "-rf", str(out)])
     out.parent.mkdir(parents=True, exist_ok=True)
     contig, start, end = w
+    # Manta fails on a slice without reads, such as one inside a centromere gap.
+    if subprocess.check_output(["samtools", "view", "-c", str(slice_path(w))], text=True).strip() == "0":
+        vcf.parent.mkdir(parents=True)
+        header = f"##fileformat=VCFv4.1\n##contig=<ID={contig},length={LENGTHS[contig]}>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n"
+        subprocess.run(["bgzip", "-c"], input=header.encode(), stdout=open(vcf, "wb"), check=True)
+        return f"{name(w)} has no reads; empty VCF"
     region = f"{contig}:{max(1, start - PAD + 1)}-{end + PAD}"
     bam = slice_path(w)
     cmd = ["docker", "run", "--rm", "-u", f"{os.getuid()}:{os.getgid()}",
@@ -297,9 +309,12 @@ def main():
     ap.add_argument("--contigs", default="chr19", help="comma-separated: chr19 (development) or chr20 (held out)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--only", help="comma-separated window names, such as chr19_01M")
+    ap.add_argument("--wide", action="store_true", help="two sets of cores (--sets 2)")
+    ap.add_argument("--sets", type=int, default=1, help="sets of cores, evenly offset")
     ns, flags = ap.parse_known_args()
     contigs = ns.contigs.split(",")
-    global ONLY
+    global ONLY, SETS
+    SETS = 2 if ns.wide else ns.sets
     ONLY = set(ns.only.split(",")) if ns.only else None
     ws = all_windows(contigs)
     (PANEL / "slices").mkdir(parents=True, exist_ok=True)

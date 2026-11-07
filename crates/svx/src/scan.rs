@@ -109,6 +109,17 @@ impl ContigEvidence {
         }
     }
 
+    /// Median depth over bins with any reads.
+    pub fn median_depth(&self) -> f64 {
+        let mut d: Vec<u32> = self.depth.iter().copied().filter(|&v| v > 0).collect();
+        if d.is_empty() {
+            return 0.0;
+        }
+        let mid = d.len() / 2;
+        let (_, m, _) = d.select_nth_unstable(mid);
+        f64::from(*m) / BIN as f64
+    }
+
     /// Mean depth over `[from, to)`, or `None` if it holds no whole bin.
     pub fn depth(&self, from: i64, to: i64) -> Option<f64> {
         let (a, b) = ((from.max(0) + BIN - 1) / BIN, to / BIN);

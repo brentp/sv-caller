@@ -57,6 +57,16 @@ enum Command {
         /// Chance a read comes from somewhere other than its locus.
         #[arg(long, default_value_t = 0.02)]
         mismap: f64,
+        /// Lowest share of discriminating reads that carry the alternate allele.
+        #[arg(long, default_value_t = 0.25)]
+        min_allele_fraction: f64,
+        /// Support needed as a share of median depth, if above --min-support.
+        #[arg(long, default_value_t = 0.15)]
+        min_support_fraction: f64,
+        /// Closely fitting reads needed over every base of an assembled event, as a share
+        /// of median depth.
+        #[arg(long, default_value_t = 0.1)]
+        min_bridge_fraction: f64,
     },
 }
 
@@ -161,7 +171,8 @@ fn locus_reads(
             }
         }
         let name = record.name().map_or(&b""[..], |n| n.as_ref());
-        out.push(LocusRead { seq, frag: scan::frag_id(name) });
+        let pos = record.alignment_start().transpose()?.map_or(start, |p| usize::from(p) as i64 - 1);
+        out.push(LocusRead { seq, frag: scan::frag_id(name), pos });
     }
     Ok(out)
 }
@@ -220,6 +231,9 @@ fn assemble_contig(
     for (from, to) in windows {
         if to - from > ap.max_window {
             *skipped += 1;
+            if debug.is_some_and(|at| from <= at && at < to) {
+                eprintln!("reason: window {from}-{to} longer than {}", ap.max_window);
+            }
             continue;
         }
         let window = fasta.fetch(contig, from, to);
@@ -234,7 +248,11 @@ fn assemble_contig(
             c.frags = f.alt_frags.iter().copied().collect::<FxHashSet<u64>>();
             c.ref_reads = f.ref_reads;
             c.span = Some(f.span);
-            (c.gt, c.gq, c.qual) = (f.gt, f.gq, f.qual);
+            c.unexplained = Some(f.unexplained);
+            c.bridge = Some(f.bridge);
+            // The haplotype pair says the event exists; its own reads say how many copies.
+            let (gt, gq, _) = call::genotype(c.frags.len() as u32, c.ref_reads);
+            (c.gt, c.gq, c.qual) = (if gt == (0, 0) { f.gt } else { gt }, gq, f.qual);
             out.push(c);
         }
     }
@@ -283,6 +301,9 @@ fn main() -> std::io::Result<()> {
         no_assembly,
         min_read_mapq,
         mismap,
+        min_allele_fraction,
+        min_support_fraction,
+        min_bridge_fraction,
     } = Cli::parse().command;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
@@ -311,17 +332,20 @@ fn main() -> std::io::Result<()> {
         max_depth_ratio: 0.8,
         min_pair_only: 3,
         min_qual: 20.0,
+        min_allele_fraction,
+        min_support_fraction,
+        min_bridge_fraction,
     };
     let asm_params = AsmParams {
         min_signal_frags: 3,
         signal_gap: 50,
         flank: 100,
-        max_window: 1_500,
+        max_window: 3_000,
         ks: vec![25, 31, 41, 51, 61, 71],
         min_kmer_count: 2,
         max_paths: 16,
         max_expansions: 20_000,
-        max_visits: 3,
+        max_visits: 6,
         max_gain: 1_000,
         min_event: 20,
         hap_prior: 10.0,

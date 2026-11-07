@@ -44,6 +44,8 @@ pub struct AsmParams {
 pub struct LocusRead {
     pub seq: Vec<u8>,
     pub frag: u64,
+    /// Reference position of the read, or of its placed mate if unmapped.
+    pub pos: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,11 @@ pub struct Found {
     pub ref_reads: u32,
     /// Reads spanning the event and any repeat around it, for the alternate and reference.
     pub span: (u32, u32),
+    /// Reads near the event that fit no haplotype, as reads from inside a longer allele
+    /// than the one assembled would.
+    pub unexplained: u32,
+    /// Fewest closely fitting reads over any base of the event's haplotype sequence.
+    pub bridge: u32,
     pub gt: (u8, u8),
     pub gq: f64,
     pub qual: f64,
@@ -89,13 +96,26 @@ pub fn loci(signals: &mut [(i64, u64)], p: &AsmParams) -> Vec<(i64, i64)> {
     out
 }
 
+/// The smallest k with every k-mer of the window unique. Failing that, inside a repeat
+/// with copies longer than any k, the largest k whose two end k-mers occur once, since
+/// only the anchors must be unique: a cycle through the repeat is how a path spells a
+/// different number of copies.
 fn unique_k(window: &[u8], ks: &[usize]) -> Option<usize> {
-    ks.iter().copied().find(|&k| {
+    let all_unique = ks.iter().copied().find(|&k| {
         if window.len() < 2 * k {
             return false;
         }
         let mut seen = FxHashSet::default();
         window.windows(k).all(|w| !w.contains(&b'N') && seen.insert(w))
+    });
+    all_unique.or_else(|| {
+        let &k = ks.last()?;
+        if window.len() < 2 * k {
+            return None;
+        }
+        let (first, last) = (&window[..k], &window[window.len() - k..]);
+        let once = |end: &[u8]| window.windows(k).filter(|w| *w == end).count() == 1;
+        (once(first) && once(last)).then_some(k)
     })
 }
 
@@ -375,6 +395,8 @@ fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
     joined
 }
 
+/// Mismatches on every haplotype at which a read is unexplained.
+const UNEXPLAINED_MISMATCHES: u32 = 4;
 /// Seed length for placing reads on haplotypes.
 const SEED: usize = 16;
 /// Mismatches beyond which a read is taken not to come from a haplotype at all.
@@ -445,8 +467,13 @@ pub fn assemble(
     counts: &mut AsmCounts,
 ) -> Vec<Found> {
     counts.loci += 1;
+    let debug = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|at| at >= window_start && at < window_start + window.len() as i64);
     let Some(k) = unique_k(window, &p.ks) else {
         counts.no_unique_k += 1;
+        if debug {
+            eprintln!("reason: no unique k in {} bp window", window.len());
+        }
         return Vec::new();
     };
     counts.assembled += 1;
@@ -469,12 +496,18 @@ pub fn assemble(
     }
     counts.paths += (haps.len() - 1) as u64;
     if haps.len() == 1 {
+        if debug {
+            eprintln!("reason: no path besides the reference (k={k}, {} reads)", reads.len());
+        }
         return Vec::new();
     }
     // Events of each haplotype; haplotypes with none add nothing but a background competitor.
     let hap_events: Vec<Vec<Ev>> =
         haps.iter().map(|h| events(h, window, p.min_event)).collect();
     if hap_events.iter().all(Vec::is_empty) {
+        if debug {
+            eprintln!("reason: {} paths, none with an SV-sized event (k={k})", haps.len() - 1);
+        }
         return Vec::new();
     }
     // Read log likelihoods per haplotype from mismatches on its best ungapped placement.
@@ -501,6 +534,7 @@ pub fn assemble(
         })
         .collect();
     let frags: Vec<u64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.frag).collect();
+    let rows_reads: Vec<&LocusRead> = reads.iter().filter(|r| r.seq.len() >= k).collect();
     // SVX_DEBUG=pos prints the locus containing that reference position.
     if let Some(at) = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok())
         && at >= window_start
@@ -580,16 +614,22 @@ pub fn assemble(
             let mut alt_frags = Vec::new();
             let mut alt_rows = Vec::new();
             let mut ref_rows = Vec::new();
+            // A read speaks for this event only where it lies over it: a haplotype with
+            // several events must not lend one event's reads to another.
+            let over = |r: usize, hap: usize, from: usize, to: usize| {
+                let (_, d) = placed[r][hap];
+                d != i64::MIN && d < lead + to as i64 + 10 && d + lens[r] > lead + from as i64 - 10
+            };
             for (r, (l, &f)) in ll.iter().zip(&frags).enumerate() {
                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
                 let without = (0..haps.len())
                     .filter(|i| !carriers.contains(i))
                     .map(|i| l[i])
                     .fold(f64::NEG_INFINITY, f64::max);
-                if with > without + 1.0 {
+                if with > without + 1.0 && over(r, h, ev.hs, ev.he) {
                     alt_frags.push(f);
                     alt_rows.push(r);
-                } else if without > with + 1.0 {
+                } else if without > with + 1.0 && over(r, 0, ev.rs, ev.re) {
                     ref_rows.push(r);
                 }
             }
@@ -597,6 +637,32 @@ pub fn assemble(
             alt_frags.dedup();
             counts.events += 1;
             let span_alt = spanning(h, lead as usize + ev.hs, lead as usize + ev.he, &alt_rows);
+            let unexplained = rows_reads
+                .iter()
+                .zip(&placed)
+                .filter(|(r, row)| {
+                    (r.pos - start).abs() <= 200 && row.iter().all(|&(m, _)| m >= UNEXPLAINED_MISMATCHES)
+                })
+                .count() as u32;
+            // Every base of the event's haplotype sequence, and k beyond each end, should
+            // lie inside some read that fits the haplotype closely. A path joining two
+            // pieces of a longer allele at a k-mer they share has a gap here.
+            let (from, to) = ((lead as usize + ev.hs).saturating_sub(k), lead as usize + ev.he + k);
+            let mut cover = vec![0u32; to.saturating_sub(from)];
+            for (r, row) in placed.iter().enumerate() {
+                let (m, d) = row[h];
+                if m > 1 || d == i64::MIN {
+                    continue;
+                }
+                let (a, b) = (d + 10, d + lens[r] - 10);
+                for (i, c) in cover.iter_mut().enumerate() {
+                    let at = (from + i) as i64;
+                    if a <= at && at < b {
+                        *c += 1;
+                    }
+                }
+            }
+            let bridge = cover.iter().copied().min().unwrap_or(0);
             let span_ref = spanning(0, lead as usize + ev.rs, lead as usize + ev.re, &ref_rows);
             out.push(Found {
                 start,
@@ -605,6 +671,8 @@ pub fn assemble(
                 alt_frags,
                 ref_reads: ref_rows.len() as u32,
                 span: (span_alt, span_ref),
+                unexplained,
+                bridge,
                 gt,
                 gq: ((best - other) * 10.0 / std::f64::consts::LN_10).min(99.0),
                 qual: ((best - reference) * 10.0 / std::f64::consts::LN_10).min(999.0),
@@ -651,7 +719,7 @@ mod tests {
         (0..seq.len().saturating_sub(100))
             .step_by(each)
             .enumerate()
-            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64 })
+            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64, pos: s as i64 })
             .collect()
     }
 

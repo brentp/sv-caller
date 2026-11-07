@@ -34,6 +34,40 @@ score.
 
 v10 on held-out chr20: 15 TP, 5 FP (75.0%), against Manta's 17 and 0.
 
+| v11 | If no k is unique in the window, the largest k with unique end k-mers; 3 kb windows | 37 | 20 | 63.6% |
+| v12 | A read supports an event only where it is placed over it | 36 | 9 | 79.1% |
+| v13 | Allele fraction at least 0.25 among discriminating reads (no change) | 36 | 9 | 79.1% |
+| v14 | Support at least 0.15 of the contig's median depth | 35 | 3 | 92.1% |
+
+### Larger panels
+
+Three of v14's chr19 false positives left too little to learn from, so the panel gained
+sets of cores offset within the 7 Mb spacing (`--wide` is 2 sets, `--sets 4` is 4), still
+chosen without truth. Sets 4 on chr19 has 33 windows and 566 truth events; chr20 wide
+has 17 windows and 160 truth events, held out.
+
+| Version | Change | chr19 sets 4 TP | FP | Precision | chr20 wide TP | FP | Precision |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Manta | | 77 | 8 | 90.0% | 35 | 1 | 96.8% |
+| v15 | Event-local genotypes; long pair-only deletions need depth | 84 | 14 | 85.7% | 33 | 9 | 77.5% |
+| v16, v17 | `UNEXP` and `BRIDGE` annotations | 84 | 14 | 85.7% | | | |
+| v18 | `BRIDGE` at least 0.1 of median depth | 81 | 10 | 88.1% | 28 | 3 | 90.3% |
+
+Combined, v18 is 109 TP and 13 FP (89.3%) against Manta's 112 and 9 (92.6%).
+
+- **Truncated insertions** were most remaining false positives: homozygous, no reference
+  reads, no spanning reads, at real insertions of 321 to 1,917 bp assembled as 78 to
+  158 bp. Reads cannot bridge such an allele, but clipped reads from each side share a
+  k-mer of the repeat, so a path closes early. `BRIDGE`, the fewest closely fitting reads
+  (at most one mismatch, 10 bases inside the read) over any base of the event's haplotype
+  sequence and k beyond, is low for these: 3 of 10 false positives had 0, against 2 of
+  51 true events. `UNEXP` (reads near the event that fit no haplotype) did not separate
+  them, because ungapped placement leaves reads with small indels unexplained too.
+- **Calls under 50 bp.** Passing assembled events from 45 bp gained 3 TP and no FP on wide
+  chr19, because GIAB's method neither matches nor penalizes unmatched calls under 50 bp.
+  That exploits the scoring rather than improving calls, so the minimum stays at 50, as
+  in Manta.
+
 ## What each failure taught
 
 - **Paths can leave the window** (v4, v5). Reads extend past a small window, so a path
@@ -70,8 +104,11 @@ arrays longer than a read or a read pair (117 of 139, by TRF extent plus event s
 
 ## Open classes
 
-- Non-repeat insertions longer than a read (Manta 1 of 23; svx 0): needs mates placed
-  elsewhere to fill the middle.
+- Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
+  Their clip piles are found, but reads cannot fill the middle. Near four of them, 25 to
+  60 anchored reads have mates on other chromosomes, mostly many different ones, which is
+  the mobile-element pattern. Those mates are not in these chr19-only BAMs, so this class
+  waits for a whole-genome BAM and a mate-fetching step.
 - Wrong-sized alleles in VNTRs next to real events, which are most of the remaining false
   positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
   for most of them, but also for 5 true events.
