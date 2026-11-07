@@ -15,7 +15,7 @@ use wfa2lib_rs::penalties::{Affine2pPenalties, WavefrontPenalties};
 
 use crate::clips::{assemble_insertion, place};
 use crate::config::{Config, Library};
-use crate::edits::{Edit, reduce, with_undone};
+use crate::edits::{Edit, anchored_ops, reduce, with_undone};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Side};
 use crate::paths::{
@@ -1083,19 +1083,34 @@ fn reduced_alleles(
         let alt = a.alt.as_deref().unwrap_or_default();
         let (start, end) = ((a.start - lo) as usize, (a.end - lo) as usize);
         let bounded = alt.len().abs_diff(end - start) <= MAX_REDUCE_SCORE as usize;
-        let reduced = (!alt.is_empty() && end > start && bounded)
-            .then(|| aligner.end_to_end(alt, &window[start..end]))
-            .flatten()
-            .and_then(|ops| {
-                reduce(
-                    ops,
-                    alt,
-                    &window[start..end],
-                    config.asm_merge_gap,
-                    min_structural,
-                    MAX_BACKGROUND_CHANGE,
-                )
-            });
+        let ops = if alt.is_empty() || end <= start {
+            None
+        } else if bounded {
+            aligner
+                .end_to_end(alt, &window[start..end])
+                .map(<[u8]>::to_vec)
+        } else if alt.len() < end - start {
+            // Long gains can have indistinguishable repeat-copy counts. Preserve their
+            // existing competition until fragment evidence can choose among them.
+            anchored_ops(alt, &window[start..end], 31, |a, r| {
+                if a.len().abs_diff(r.len()) > MAX_REDUCE_SCORE as usize {
+                    return None;
+                }
+                aligner.end_to_end(a, r).map(<[u8]>::to_vec)
+            })
+        } else {
+            None
+        };
+        let reduced = ops.as_deref().and_then(|ops| {
+            reduce(
+                ops,
+                alt,
+                &window[start..end],
+                config.asm_merge_gap,
+                min_structural,
+                MAX_BACKGROUND_CHANGE,
+            )
+        });
         let Some(r) = reduced else {
             add(a, None);
             continue;
@@ -2088,6 +2103,23 @@ mod tests {
         let (alleles, _, backgrounds) = reduced(&window, replacing(400, 2_400, alt));
         assert!(alleles.is_empty());
         assert_eq!(backgrounds.len(), 1);
+    }
+
+    #[test]
+    fn kilobase_deletions_keep_the_background_competitor() {
+        let window = random(5_000, 881);
+        let mut background = window[400..4_400].to_vec();
+        swap(&mut background[100]);
+        swap(&mut background[3_800]);
+        let mut alt = background.clone();
+        alt.drain(1_200..3_000);
+        let mut expected = window.clone();
+        expected.drain(1_600..3_400);
+        let (alleles, carriers, backgrounds) = reduced(&window, replacing(400, 4_400, alt.clone()));
+        assert_eq!(alleles.len(), 1);
+        assert_eq!(apply_allele(&window, &alleles[0]), expected);
+        assert_eq!(carriers[0][0].alt, alt);
+        assert_eq!(backgrounds[0].alt, background);
     }
 
     #[test]

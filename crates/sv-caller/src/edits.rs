@@ -13,6 +13,119 @@ pub struct Edit {
     pub on_alt: (usize, usize),
 }
 
+/// Align two long, mostly shared haplotypes by unique exact k-mer anchors. Only the
+/// intervening blocks are sent to the caller's bounded aligner. Ambiguous anchors and
+/// unalignable blocks fail closed.
+pub fn anchored_ops<F>(alt: &[u8], reference: &[u8], k: usize, mut align: F) -> Option<Vec<u8>>
+where
+    F: FnMut(&[u8], &[u8]) -> Option<Vec<u8>>,
+{
+    if k == 0 || alt.len() < k || reference.len() < k {
+        return None;
+    }
+    let mut ref_pos = std::collections::HashMap::<&[u8], (usize, bool)>::new();
+    for i in 0..=reference.len() - k {
+        let key = &reference[i..i + k];
+        ref_pos
+            .entry(key)
+            .and_modify(|x| x.1 = true)
+            .or_insert((i, false));
+    }
+    let mut alt_counts = std::collections::HashMap::<&[u8], usize>::new();
+    for i in 0..=alt.len() - k {
+        *alt_counts.entry(&alt[i..i + k]).or_default() += 1;
+    }
+    let mut anchors = Vec::new();
+    for i in 0..=alt.len() - k {
+        let key = &alt[i..i + k];
+        if alt_counts[key] == 1
+            && let Some(&(j, repeated)) = ref_pos.get(key)
+            && !repeated
+            && anchors.last().is_none_or(|&(a, _)| a + k <= i)
+        {
+            anchors.push((i, j));
+        }
+    }
+    // Longest increasing, non-overlapping chain in reference coordinates. This avoids
+    // choosing a first common k-mer that crosses the true collinear chain.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev = vec![None; anchors.len()];
+    for (i, &(_, r)) in anchors.iter().enumerate() {
+        let mut lo = 0;
+        let mut hi = tails.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if anchors[tails[mid]].1 + k <= r {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0 {
+            prev[i] = Some(tails[lo - 1]);
+        }
+        if lo == tails.len() {
+            tails.push(i);
+        } else {
+            tails[lo] = i;
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cursor = tails.last().copied();
+    while let Some(i) = cursor {
+        chain.push(anchors[i]);
+        cursor = prev[i];
+    }
+    chain.reverse();
+    if chain.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::new();
+    let (mut a, mut r) = (0, 0);
+    for (ai, ri) in chain
+        .into_iter()
+        .chain(std::iter::once((alt.len(), reference.len())))
+    {
+        let (ab, rb) = (&alt[a..ai], &reference[r..ri]);
+        if ab.is_empty() {
+            ops.extend(std::iter::repeat_n(b'I', rb.len()));
+        } else if rb.is_empty() {
+            ops.extend(std::iter::repeat_n(b'D', ab.len()));
+        } else {
+            let prefix = ab.iter().zip(rb).take_while(|(a, r)| a == r).count();
+            let (ab, rb) = (&ab[prefix..], &rb[prefix..]);
+            let suffix = ab
+                .iter()
+                .rev()
+                .zip(rb.iter().rev())
+                .take_while(|(a, r)| a == r)
+                .count();
+            let (ab, rb) = (&ab[..ab.len() - suffix], &rb[..rb.len() - suffix]);
+            ops.extend(std::iter::repeat_n(b'M', prefix));
+            if ab.is_empty() {
+                ops.extend(std::iter::repeat_n(b'I', rb.len()));
+            } else if rb.is_empty() {
+                ops.extend(std::iter::repeat_n(b'D', ab.len()));
+            } else {
+                ops.extend(align(ab, rb)?);
+            }
+            ops.extend(std::iter::repeat_n(b'M', suffix));
+        }
+        if ai < alt.len() {
+            ops.extend(std::iter::repeat_n(b'M', k));
+            a = ai + k;
+            r = ri + k;
+        } else {
+            a = ai;
+            r = ri;
+        }
+        if a > alt.len() || r > reference.len() {
+            return None;
+        }
+    }
+    Some(ops)
+}
+
 impl Edit {
     /// Net size change: positive for a gain.
     pub fn change(&self) -> i64 {
@@ -238,5 +351,65 @@ mod tests {
         let keep_second = with_undone(&alt, &reference, &r.undone[..1]);
         assert_eq!(keep_second.len(), reference.len() - 70);
         assert_eq!(&keep_second[..400], &reference[..400]);
+    }
+
+    #[test]
+    fn unique_anchors_bound_a_long_single_gap() {
+        let reference = b"ACGTTGCACTGATCGACCTGACTGACGTAGCTAGCA";
+        let mut alt = reference[..17].to_vec();
+        alt.extend_from_slice(&reference[25..]);
+        let mut aligner = crate::assemble::ContigAligner::new(200);
+        let ops = anchored_ops(&alt, reference, 6, |a, r| {
+            aligner.end_to_end(a, r).map(<[u8]>::to_vec)
+        })
+        .unwrap();
+        let (gaps, mismatch) = gaps_of(&ops, 0);
+        assert_eq!(mismatch, 0.0);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].change(), -8);
+        let reduced = reduce(&ops, &alt, reference, 0, 5, 2).unwrap();
+        assert_eq!(reduced.structural.len(), 1);
+        assert_eq!(reduced.no_event, reference);
+    }
+
+    #[test]
+    fn anchored_operations_reconstruct_both_haplotypes() {
+        for seed in 1..20 {
+            let reference = random(4_000, seed);
+            let mut alt = reference.clone();
+            alt.drain(800..2_400);
+            alt[100] = if alt[100] == b'A' { b'C' } else { b'A' };
+            let mut aligner = crate::assemble::ContigAligner::new(1_024);
+            let ops = anchored_ops(&alt, &reference, 31, |a, r| {
+                aligner.end_to_end(a, r).map(<[u8]>::to_vec)
+            })
+            .unwrap();
+            let (mut a, mut r) = (0, 0);
+            for op in ops {
+                match op {
+                    b'M' => {
+                        assert_eq!(alt[a], reference[r]);
+                        a += 1;
+                        r += 1;
+                    }
+                    b'X' => {
+                        assert_ne!(alt[a], reference[r]);
+                        a += 1;
+                        r += 1;
+                    }
+                    b'D' => a += 1,
+                    b'I' => r += 1,
+                    _ => panic!("unexpected alignment operation"),
+                }
+            }
+            assert_eq!((a, r), (alt.len(), reference.len()));
+        }
+    }
+
+    #[test]
+    fn repeated_anchors_are_not_used_to_choose_a_copy() {
+        let reference = random(100, 999);
+        let alt = reference.repeat(2);
+        assert!(anchored_ops(&alt, &reference, 31, |_, _| panic!("no unique anchors")).is_none());
     }
 }
