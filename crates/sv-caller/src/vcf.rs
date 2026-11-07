@@ -18,6 +18,7 @@ const HEADER: &str = "\
 ##INFO=<ID=AFIT_METHOD,Number=1,Type=String,Description=\"Allele-fit method: ANCHORED, ALLELE_WFA, or REPEAT_WFA; penalties may include both reads of a fragment\">
 ##INFO=<ID=DUPEND,Number=1,Type=Integer,Description=\"Tandem duplication: the reference from POS+1 to this position is present twice in a row\">
 ##INFO=<ID=DEPTH_RATIO,Number=1,Type=Float,Description=\"Depth across a long tandem duplication relative to its flanks\">
+##INFO=<ID=CIPOS,Number=2,Type=Integer,Description=\"Position confidence offsets for a symbolic insertion\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints are uncertain\">
 ##INFO=<ID=DV,Number=1,Type=Integer,Description=\"Unique supporting fragments\">
 ##INFO=<ID=SR,Number=1,Type=Integer,Description=\"Split-read observations\">
@@ -165,11 +166,20 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     } else {
         c.filters.join(";")
     };
+    // Symbolic INS occupies its REF anchor, not the span between competing
+    // placements. Keep that uncertainty in CIPOS without inventing inserted size.
+    let interval_end = c.end.max(c.start).max(anchor0 + 1);
+    let symbolic_ins = c.kind == Kind::Ins && c.seq.is_none();
+    let end = if symbolic_ins { anchor0 + 1 } else { interval_end };
+    let uncertain_ins = symbolic_ins && interval_end > end;
     let mut info = format!(
         "SVTYPE={svtype};END={};DV={}",
-        c.end.max(c.start).max(anchor0 + 1),
+        end,
         c.support
     );
+    if uncertain_ins {
+        let _ = write!(info, ";CIPOS=0,{}", interval_end - end);
+    }
     if let Some(fit) = c.alt_fit {
         let _ = write!(
             info,
@@ -191,7 +201,7 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     if let Some(ratio) = c.depth_ratio {
         let _ = write!(info, ";DEPTH_RATIO={ratio:.3}");
     }
-    if !c.precise {
+    if !c.precise || uncertain_ins {
         info += ";IMPRECISE";
     }
     let mut counts = std::collections::BTreeMap::<&str, u32>::new();
@@ -235,6 +245,30 @@ mod tests {
     use super::*;
     use crate::reference::MemoryRef;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn symbolic_insertions_preserve_position_uncertainty_without_a_reference_span() {
+        let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
+        let mut c = SvCall {
+            contig: "c".into(), start: 4, end: 10, kind: Kind::Ins,
+            seq: None, inserted: None, support: 3, sources: BTreeMap::new(),
+            precise: true, repeat_span_log_likelihood: None, alt_fit: None,
+            genotype: None, duplicated: None, depth_ratio: None, filters: Vec::new(),
+        };
+        let text = record(0, &c, &reference).unwrap();
+        let fields: Vec<_> = text.split('\t').collect();
+        assert_eq!((fields[1], fields[3], fields[4]), ("4", "T", "<INS>"));
+        assert!(fields[7].contains("END=4;"));
+        assert!(fields[7].contains("CIPOS=0,6"));
+        assert!(fields[7].contains("IMPRECISE"));
+        assert!(!fields[7].contains("SVLEN"));
+        c.inserted = Some(150);
+        let text = record(0, &c, &reference).unwrap();
+        assert!(text.contains("END=4;") && text.contains("SVLEN=150"));
+        c.start = 0;
+        let text = record(0, &c, &reference).unwrap();
+        assert!(text.contains("END=1;") && text.contains("CIPOS=0,9"));
+    }
 
     #[test]
     fn deletion_replacement_preserves_inserted_bases_and_net_size() {
