@@ -60,7 +60,18 @@ has 17 windows and 160 truth events, held out.
 | v23 | SV events also offered on substitution-only backgrounds (no change) | 83 | 10 | 88.4% | 28 | 3 | 90.0% |
 | v24 | Mismapping rate 0.005 instead of 0.02 | 89 | 13 | 86.2% | 30 | 2 | 93.3% |
 
-Combined, v24 is 119 TP and 15 FP (87.9%) against Manta's 112 and 9 (91.9%).
+| v25 | No per-step cost in path search (rejected: mixed) | 88 | 14 | 85.1% | 31 | 2 | 93.5% |
+| v26 | Support and contradiction counted only across an allele's junctions | 90 | 11 | 88.2% | 30 | 3 | 90.3% |
+
+Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
+Manta's 112 and 9 (91.9%).
+
+- **Reads inside a deletion are not evidence against it** (v26). Reference support had
+  counted every read overlapping the deleted interval, and those can only come from the
+  reference haplotype, so allele fraction was biased low for any deletion longer than a few
+  dozen bases: an exact 467 bp deletion with 17 supporting reads was filtered against 66.
+  Counting only reads that cross a junction of each allele, with 10 bases each side,
+  recovered it and a 142 bp deletion and removed 2 false positives on chr19.
 
 TP counts truth events matched (TP-base); precision is Truvari's, from matched calls
 (TP-comp), which can be fewer when one call matches several truth records.

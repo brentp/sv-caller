@@ -397,6 +397,8 @@ fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
 
 /// Mismatches on every haplotype at which a read is unexplained.
 const UNEXPLAINED_MISMATCHES: u32 = 4;
+/// Bases a read must have on each side of a junction to support or contradict it.
+const JUNCTION_ANCHOR: i64 = 10;
 /// Most haplotypes offered to reads at one locus.
 const MAX_HAPLOTYPES: usize = 32;
 /// Seed length for placing reads on haplotypes.
@@ -644,11 +646,17 @@ pub fn assemble(
             let mut alt_frags = Vec::new();
             let mut alt_rows = Vec::new();
             let mut ref_rows = Vec::new();
-            // A read speaks for this event only where it lies over it: a haplotype with
-            // several events must not lend one event's reads to another.
+            // A read speaks for an allele only across one of its junctions, with bases each
+            // side: a haplotype with several events must not lend one event's reads to
+            // another, and reads inside a deleted stretch would otherwise all count for the
+            // reference, however many fit the deletion's junction.
             let over = |r: usize, hap: usize, from: usize, to: usize| {
                 let (_, d) = placed[r][hap];
-                d != i64::MIN && d < lead + to as i64 + 10 && d + lens[r] > lead + from as i64 - 10
+                let crosses = |at: usize| {
+                    let at = lead + at as i64;
+                    d <= at - JUNCTION_ANCHOR && d + lens[r] >= at + JUNCTION_ANCHOR
+                };
+                d != i64::MIN && (crosses(from) || crosses(to))
             };
             for (r, (l, &f)) in ll.iter().zip(&frags).enumerate() {
                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
