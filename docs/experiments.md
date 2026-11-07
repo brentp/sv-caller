@@ -25,25 +25,32 @@ now available; its results and stricter matching rules are in small-variants.md.
 
 | Panel | Measure | chr19 (development) | chr20 (held out) |
 |---|---|---|---|
-| Clean, all events | Recall | 737 of 988 (74.60%) | 618 of 802 (77.06%) |
-| | Known length | 712 | 594 |
-| | Extra / null calls | 99 / 0 | 86 / 0 |
-| | Precision | 88.16% | 87.78% |
+| Clean, all events | Recall | 730 of 988 (73.89%) | 615 of 802 (76.68%) |
+| | Known length | 705 | 590 |
+| | Extra / null calls | 91 / 0 | 76 / 0 |
+| | Precision | 88.92% | 89.00% |
 | | Manta recall, precision | 29.45%, 83.38% | 30.80%, 87.28% |
-| | Manta-only events | 4 | 2 |
-| Stress, 120 events | Recall | 65 (54.17%) | 87 (72.50%) |
-| | Known length | 60 | 79 |
-| | Extra / null calls | 29 / 2 | 20 / 2 |
-| | Precision | 67.71% | 79.82% |
+| | Manta-only events | 5 | 2 |
+| Stress, 120 events | Recall | 77 (64.17%) | 91 (75.83%) |
+| | Known length | 71 | 83 |
+| | Extra / null calls | 20 / 0 | 13 / 1 |
+| | Precision | 79.38% | 86.67% |
 | | Manta recall, precision | 29.17%, 81.40% | 30.00%, 90.00% |
-| | Manta-only events | 2 | 2 |
+| | Manta-only events | 0 | 0 |
+| gnomAD locations, 200 events, stress | Recall | 180 (90.00%) | 173 (86.50%) |
+| | Known length | 174 | 167 |
+| | Extra / null calls | 14 / 0 | 11 / 0 |
+| | Precision | 92.78% | 94.02% |
+| | Manta recall, precision | 71.50%, 92.86% | 66.00%, 87.42% |
+| | Manta-only events | 16 | 13 |
 
 The stress panel adds 0.005 base errors, 0.001 heterozygous SNPs and 0.0002 small indels, and is closer to real
-reads. On clean reads this caller matches Manta's precision at more than twice its recall. Under stress it keeps
-the recall lead and loses precision, which is the main open problem.
+reads. Panels of 120-200 events are noisy, about +/- 4 points on recall. Precision equals or passes Manta on clean and
+gnomAD panels, except a 0.08-point gap on gnomAD chr19, and is 2-3 points short on stress, with more than twice Manta's
+recall on GIAB panels. Most Manta-only events on gnomAD are large tandem duplications.
 
-Relative to Milestone 1 (13b4b58), clean primary matches rise from 321 to 737 on chr19 and 267 to 618
-on chr20. Extra event calls fall from 257 to 99 and from 201 to 86. Similar results across
+Relative to Milestone 1 (13b4b58), clean primary matches rise from 321 to 730 on chr19 and 267 to 615
+on chr20. Extra event calls fall from 257 to 91 and from 201 to 76. Similar results across
 contigs are encouraging, but do not establish performance on other samples or real reads. Open
 problems and research directions are in [recall-research.md](recall-research.md).
 
@@ -1220,3 +1227,32 @@ Reported clean results come from a build of the same patch before lint-only chan
   119 to 131 / 121 extra, precision flat. It holds 97% of null-case reads and implies about 800,000 loci genome-wide, so it can't
   run at that scale as designed. It adds one null call under SNP stress. Of 296 misses at that point, 255 never had the true size
   proposed.
+
+### Reducing replacement alleles to their structural edits
+
+A sample has an SV only if some single edit in it is SV-sized. Half of the chr19 stress extras, and all its null calls, both
+removed and added bases. A trace of 3,167 such alleles found 3,060 came from anchored paths: a path's allele runs from its first
+difference to its last, so a small background difference at each end turned a long span into one replacement. Several misses held
+the true edit exactly, such as a 369-base deletion inside a 4,022-base replacement.
+
+`edits.rs` aligns each replacing allele to the span it replaces and reports its SV-sized edits as separate alleles. The allele with
+every edit over 10 bases undone competes in the genotyper as a no-SV haplotype, up to 8 per locus, since reads carrying background
+variants otherwise favour any allele containing them over a plain reference. Unrelated sequence stays whole. The thresholds 10%, 8
+and 4 were set before scoring; the 1,024 alignment budget was set after a memory failure.
+
+Recall, precision, null calls and Manta-only events, against the read correction commit:
+
+| Panel | chr19 | chr20 |
+|---|---|---|
+| Stress | 54.17% to 64.17%, 67.71% to 79.38%, 2 to 0, 2 to 0 | 72.50% to 75.83%, 79.82% to 86.67%, 2 to 1, 2 to 0 |
+| gnomAD | 88.00% to 90.00%, 89.80% to 92.78%, 1 to 0, 16 to 16 | 80.50% to 86.50%, 88.46% to 94.02%, 0 to 0, 18 to 13 |
+| Clean | 74.60% to 73.89%, 88.16% to 88.92%, 0 to 0, 4 to 5 | 77.06% to 76.68%, 87.78% to 89.00%, 0 to 0, 2 to 2 |
+
+Gained / lost: stress 12 / 0 and 6 / 2, gnomAD 4 / 0 and 12 / 0, clean 7 / 14 and 5 / 8. The clean losses are not diagnosed; most have no
+passing call, and a competitor built from a path that jumped between repeat copies may be absorbing true reads.
+
+**Compound events are unmeasured, because truth holds none.** Unit fixtures show the costs: a 500-to-100 replacement inside a long allele keeps
+the right net change but only 80 of its 100 new bases, with one breakpoint 20 bases off; two distant edits become two alleles without phase; and a
+30-base change beside a 100-base deletion is not reported. Simulated background indels are also small and clean, which flatters the
+no-SV competitor. Of the 23 extras left on chr19 stress before merging read correction, 21 are at insertions of 1 kb or more, which this
+does not address.

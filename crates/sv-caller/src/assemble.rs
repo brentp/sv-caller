@@ -15,11 +15,12 @@ use wfa2lib_rs::penalties::{Affine2pPenalties, WavefrontPenalties};
 
 use crate::clips::{assemble_insertion, place};
 use crate::config::{Config, Library};
+use crate::edits::{Edit, reduce, with_undone};
 use crate::error::Result;
 use crate::evidence::{Evidence, FragId, Side};
 use crate::paths::{
-    AnchoredPath, HaplotypeFit, Mates, PathParams, Tables, WindowFit, fits_only_beyond, search,
-    unexplained,
+    AnchoredPath, HaplotypeFit, MAX_BACKGROUND_CHANGE, Mates, PathParams, Tables, WindowFit,
+    fits_only_beyond, search, unexplained,
 };
 use crate::pool::{PoolIndex, anchored_allele, bridging_fragments};
 use crate::reference::RefSource;
@@ -554,6 +555,16 @@ impl ContigAligner {
         let ops = self.aligner.cigar().operations_slice();
         differences_of(ops, contig, window, min_change, min_anchor, merge_gap)
     }
+
+    /// Operations aligning all of `alt` to all of `reference`, within the score limit.
+    pub fn end_to_end(&mut self, alt: &[u8], reference: &[u8]) -> Option<&[u8]> {
+        if alt.is_empty() || reference.is_empty() {
+            return None;
+        }
+        self.aligner.align_end2end(alt, reference);
+        matches!(self.aligner.status(), AlignStatus::Completed)
+            .then(|| self.aligner.cigar().operations_slice())
+    }
 }
 
 /// Read differences from alignment operations: `M`/`X` consume both, `I` consumes the
@@ -791,6 +802,35 @@ impl<'a> LocusFit<'a> {
         }
     }
 
+    /// An allele's fit, where its haplotype may also hold the small differences of `carriers`,
+    /// fragment by fragment, as for a sample with no event. Then those differences favour neither.
+    pub fn allele_carried(
+        &self,
+        start: usize,
+        end: usize,
+        alt: &[u8],
+        carriers: &[AnchoredPath],
+    ) -> AlleleFit {
+        let mut on_alt =
+            self.fit
+                .allele_probabilities(self.window, &self.on_window, (start, end), alt);
+        for c in carriers {
+            let on_carrier = self.fit.allele_probabilities(
+                self.window,
+                &self.on_window,
+                (c.start, c.end),
+                &c.alt,
+            );
+            for (best, p) in on_alt.iter_mut().zip(on_carrier) {
+                *best = best.max(p);
+            }
+        }
+        AlleleFit {
+            likelihood: self.fit.diploid(&on_alt, &self.no_event),
+            on_alt,
+        }
+    }
+
     /// Fragments that favour the allele over no event clearly enough to count one by one: a
     /// thousand to one, which a single mismatch cannot do alone.
     pub fn preferring(&self, allele: &AlleleFit) -> Vec<FragId> {
@@ -984,6 +1024,120 @@ pub fn scored_paths(
     scored
 }
 
+/// Most haplotypes that keep an allele's small differences, offered per locus as a sample with
+/// no event, and most tried on one structural edit.
+const MAX_BACKGROUND_HAPLOTYPES: usize = 8;
+const MAX_CARRIERS: usize = 4;
+/// Alignment budget for reducing an allele. It bounds memory, and an allele costing more than
+/// this holds more than small differences and one or two gaps, so it is left whole.
+const MAX_REDUCE_SCORE: i32 = 1_024;
+
+/// Alleles reduced to their structural edits. A path spells its haplotype's small variants too,
+/// so the bases from its first to its last difference can be thousands long with only one real
+/// change among them, and a sample has an SV only if some edit in it is SV-sized. An allele with
+/// no such edit goes. Unrelated or out-of-budget alleles stay whole. Returns the alleles;
+/// whether each was walked; the haplotypes that hold each edit with its small differences; and
+/// haplotypes with those differences alone, for a sample with no event.
+#[allow(clippy::type_complexity)]
+fn reduced_alleles(
+    alleles: Vec<AssembledAllele>,
+    walked: usize,
+    window: &[u8],
+    lo: i64,
+    config: &Config,
+) -> (
+    Vec<AssembledAllele>,
+    Vec<bool>,
+    Vec<Vec<AnchoredPath>>,
+    Vec<AnchoredPath>,
+) {
+    let mut aligner = ContigAligner::new(MAX_REDUCE_SCORE);
+    let mut out: Vec<AssembledAllele> = Vec::new();
+    let mut was_walked: Vec<bool> = Vec::new();
+    let mut carriers: Vec<Vec<AnchoredPath>> = Vec::new();
+    let mut backgrounds: Vec<AnchoredPath> = Vec::new();
+    let mut at: HashMap<(i64, i64, Vec<u8>), usize> = HashMap::new();
+    let min_structural = i64::from(config.min_sv_len);
+    for (i, a) in alleles.into_iter().enumerate() {
+        let is_walked = i < walked;
+        let mut add = |a: AssembledAllele, carrier: Option<AnchoredPath>| {
+            let key = (a.start, a.end, a.alt.clone().unwrap_or_default());
+            let n = *at.entry(key).or_insert_with(|| {
+                out.push(AssembledAllele {
+                    bridging: 0,
+                    ..a.clone()
+                });
+                was_walked.push(false);
+                carriers.push(Vec::new());
+                out.len() - 1
+            });
+            out[n].bridging = out[n].bridging.max(a.bridging);
+            was_walked[n] |= is_walked;
+            if let Some(c) = carrier
+                && carriers[n].len() < MAX_CARRIERS
+                && !carriers[n].contains(&c)
+            {
+                carriers[n].push(c);
+            }
+        };
+        let alt = a.alt.as_deref().unwrap_or_default();
+        let (start, end) = ((a.start - lo) as usize, (a.end - lo) as usize);
+        let bounded = alt.len().abs_diff(end - start) <= MAX_REDUCE_SCORE as usize;
+        let reduced = (!alt.is_empty() && end > start && bounded)
+            .then(|| aligner.end_to_end(alt, &window[start..end]))
+            .flatten()
+            .and_then(|ops| {
+                reduce(
+                    ops,
+                    alt,
+                    &window[start..end],
+                    config.asm_merge_gap,
+                    min_structural,
+                    MAX_BACKGROUND_CHANGE,
+                )
+            });
+        let Some(r) = reduced else {
+            add(a, None);
+            continue;
+        };
+        // With no small differences to keep, this is the reference and needs no comparison.
+        let keeps_background = r.no_event != window[start..end];
+        let known = backgrounds
+            .iter()
+            .any(|b| b.alt == r.no_event && b.start == start && b.end == end);
+        let offered = keeps_background && (known || backgrounds.len() < MAX_BACKGROUND_HAPLOTYPES);
+        if offered && !known {
+            backgrounds.push(AnchoredPath {
+                start,
+                end,
+                alt: r.no_event.clone(),
+                cost: 0,
+            });
+        }
+        for e in &r.structural {
+            let others: Vec<Edit> = r.undone.iter().copied().filter(|o| o != e).collect();
+            // Only with its background also open to no event, or those differences would
+            // count for the edit alone.
+            let carrier = offered.then(|| AnchoredPath {
+                start,
+                end,
+                alt: with_undone(alt, &window[start..end], &others),
+                cost: 0,
+            });
+            add(
+                AssembledAllele {
+                    start: lo + (start + e.on_reference.0) as i64,
+                    end: lo + (start + e.on_reference.1) as i64,
+                    alt: Some(alt[e.on_alt.0..e.on_alt.1].to_vec()),
+                    ..a.clone()
+                },
+                carrier,
+            );
+        }
+    }
+    (out, was_walked, carriers, backgrounds)
+}
+
 /// Compare a region's alleles and the anchored search's by how well whole fragments fit
 /// each, and keep the likeliest, flagged, along with those that explain fragments it does
 /// not. An allele with no sequence, or reaching outside the window, cannot be compared and
@@ -1046,16 +1200,21 @@ fn compare_alleles(
             });
         }
     }
+    let (alleles, walked, carriers, backgrounds) =
+        reduced_alleles(alleles, walked, window, lo, config);
+    fit.allow_background(&backgrounds);
     if alleles.is_empty() {
         return kept;
     }
     let fits: Vec<AlleleFit> = alleles
         .iter()
-        .map(|a| {
-            fit.allele(
+        .zip(&carriers)
+        .map(|(a, c)| {
+            fit.allele_carried(
                 (a.start - lo) as usize,
                 (a.end - lo) as usize,
                 a.alt.as_deref().unwrap_or_default(),
+                c,
             )
         })
         .collect();
@@ -1074,7 +1233,7 @@ fn compare_alleles(
             } else {
                 0.0
             }
-            + if i < walked { WALKED_ALLELE_PRIOR } else { 0.0 }
+            + if walked[i] { WALKED_ALLELE_PRIOR } else { 0.0 }
     };
     let mut order: Vec<usize> = (0..fits.len()).collect();
     order.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
@@ -1856,6 +2015,167 @@ mod tests {
             other,
         ];
         assert_eq!(proposals(&w, two_sided), [(800, 900)]);
+    }
+
+    fn replacing(start: usize, end: usize, alt: Vec<u8>) -> AssembledAllele {
+        AssembledAllele {
+            end: end as i64,
+            ..insertion(start, alt)
+        }
+    }
+
+    fn reduced(
+        window: &[u8],
+        a: AssembledAllele,
+    ) -> (
+        Vec<AssembledAllele>,
+        Vec<Vec<AnchoredPath>>,
+        Vec<AnchoredPath>,
+    ) {
+        let (alleles, _, carriers, backgrounds) =
+            reduced_alleles(vec![a], 0, window, 0, &Config::default());
+        (alleles, carriers, backgrounds)
+    }
+
+    fn swap(b: &mut u8) {
+        *b = if *b == b'A' { b'C' } else { b'A' };
+    }
+
+    /// `window` from 400 to 2_400 with small differences, and optionally the bases at 1_500 to
+    /// 1_560 gone. The differences are close enough that a read holding them fits nowhere on
+    /// the reference.
+    fn with_background(window: &[u8], lose: bool) -> Vec<u8> {
+        let mut alt = window[400..2_400].to_vec();
+        for at in (20..1_980).step_by(30) {
+            swap(&mut alt[at]);
+        }
+        alt.splice(10..10, *b"GT");
+        if lose {
+            alt.drain(1_102..1_162);
+        }
+        alt
+    }
+
+    #[test]
+    fn a_long_replacement_becomes_its_one_structural_edit() {
+        let window = random(3_000, 301);
+        let mut alt = window[400..2_400].to_vec();
+        swap(&mut alt[1_900]);
+        alt.drain(1_100..1_160);
+        alt.splice(10..10, *b"GT");
+        let (alleles, carriers, backgrounds) = reduced(&window, replacing(400, 2_400, alt.clone()));
+        assert_eq!(alleles.len(), 1);
+        let a = &alleles[0];
+        // Equivalent placements of a gap give one haplotype.
+        let mut lost = window.clone();
+        lost.drain(1_500..1_560);
+        assert_eq!(apply_allele(&window, a), lost);
+        assert_eq!(a.alt.as_deref(), Some(&[][..]));
+        // The whole allele remains as the edit with its small differences, and those
+        // differences alone are open to a sample with no event.
+        assert_eq!(carriers[0].len(), 1);
+        assert_eq!(carriers[0][0].alt, alt);
+        assert_eq!(backgrounds.len(), 1);
+        assert_eq!(backgrounds[0].alt.len(), 2_002);
+    }
+
+    #[test]
+    fn an_allele_of_only_small_edits_is_not_a_structural_variant() {
+        let window = random(3_000, 302);
+        let mut alt = window[400..2_400].to_vec();
+        alt.drain(1_000..1_004);
+        swap(&mut alt[50]);
+        let (alleles, _, backgrounds) = reduced(&window, replacing(400, 2_400, alt));
+        assert!(alleles.is_empty());
+        assert_eq!(backgrounds.len(), 1);
+    }
+
+    #[test]
+    fn unrelated_replacements_stay_whole() {
+        let window = random(3_000, 303);
+        // Beyond the alignment budget.
+        let long = replacing(400, 1_400, random(1_100, 304));
+        assert_eq!(reduced(&window, long.clone()).0, vec![long]);
+        // Within it, but all gaps and mismatches, so nothing here is one copy with background.
+        let short = replacing(400, 500, random(170, 305));
+        let (alleles, _, backgrounds) = reduced(&window, short.clone());
+        assert_eq!(alleles.len(), 1);
+        assert_eq!(
+            alleles[0].alt.as_ref().unwrap().len() as i64 - (alleles[0].end - alleles[0].start),
+            70
+        );
+        assert!(backgrounds.is_empty());
+    }
+
+    /// What reduction does to events truth does not hold: a replaced segment inside a long
+    /// allele stays one edit but can lose bases at its edge, two distant edits become two
+    /// alleles with no phase, and a sub-SV change beside an SV is not reported.
+    #[test]
+    fn compound_events_lose_edge_bases_phase_and_small_parts() {
+        let window = random(4_000, 306);
+        let novel = random(100, 307);
+        let mut alt = window[400..3_400].to_vec();
+        swap(&mut alt[50]);
+        alt.splice(1_000..1_500, novel.iter().copied());
+        let (alleles, _, _) = reduced(&window, replacing(400, 3_400, alt));
+        assert_eq!(alleles.len(), 1);
+        let net =
+            alleles[0].alt.as_ref().unwrap().len() as i64 - (alleles[0].end - alleles[0].start);
+        assert_eq!(net, -400);
+        // The net change is right, but the end of the new bases aligned as mismatches, and
+        // those are taken as background: the call holds 80 of 100 bases, and its right
+        // breakpoint is 20 off. A known cost of reducing a real replacement.
+        assert_eq!(alleles[0].start, 1_400);
+        assert_eq!(alleles[0].end, 1_880);
+        assert_eq!(alleles[0].alt.as_ref().unwrap().len(), 80);
+
+        let mut two = window[400..3_400].to_vec();
+        two.drain(2_000..2_080);
+        two.drain(500..600);
+        let (alleles, _, _) = reduced(&window, replacing(400, 3_400, two));
+        assert_eq!(alleles.len(), 2);
+
+        let mut small_part = window[400..3_400].to_vec();
+        small_part.drain(2_000..2_030);
+        small_part.drain(500..600);
+        let (alleles, _, _) = reduced(&window, replacing(400, 3_400, small_part));
+        assert_eq!(alleles.len(), 1);
+        assert_eq!(alleles[0].end - alleles[0].start, 100);
+    }
+
+    #[test]
+    fn reads_of_background_alone_do_not_support_a_gap_found_beside_it() {
+        let window = random(3_000, 308);
+        let mut sample = window[..400].to_vec();
+        sample.extend_from_slice(&with_background(&window, false));
+        sample.extend_from_slice(&window[2_400..]);
+        let reads = paired_reads(&sample, 6, 0);
+        let spurious = replacing(400, 2_400, with_background(&window, true));
+        let kept = compare(&window, reads, vec![spurious]);
+        assert!(
+            kept.iter().all(|a| {
+                let net = a.alt.as_ref().map_or(0, Vec::len) as i64 - (a.end - a.start);
+                net.abs() < 50
+            }),
+            "{:?}",
+            kept.iter().map(|a| (a.start, a.end)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn reads_of_a_real_edit_among_background_keep_it_as_a_plain_allele() {
+        let window = random(3_000, 309);
+        let mut sample = window[..400].to_vec();
+        sample.extend_from_slice(&with_background(&window, true));
+        sample.extend_from_slice(&window[2_400..]);
+        let reads = paired_reads(&sample, 6, 0);
+        let whole = replacing(400, 2_400, with_background(&window, true));
+        let kept = compare(&window, reads, vec![whole]);
+        let edit = kept
+            .iter()
+            .find(|a| a.end - a.start == 60 && a.alt.as_deref() == Some(&[][..]))
+            .expect("the edit alone");
+        assert!(!edit.preferring.is_empty());
     }
 
     fn random(n: usize, mut x: u64) -> Vec<u8> {

@@ -11,6 +11,7 @@ pub mod bam;
 pub mod calling;
 pub mod clips;
 pub mod config;
+pub mod edits;
 pub mod error;
 pub mod evidence;
 pub mod expand;

@@ -108,7 +108,7 @@ const MAX_PER_SIZE: u32 = 2;
 const MAX_SMALL: usize = 8;
 /// Largest size change of the variants a sample with no event is taken to have. A larger one
 /// could be a smaller reading of the event itself, and fit its reads nearly as well.
-const MAX_BACKGROUND_CHANGE: i64 = 10;
+pub(crate) const MAX_BACKGROUND_CHANGE: i64 = 10;
 
 const BASES: [u8; 4] = *b"ACGT";
 
