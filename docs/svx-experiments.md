@@ -53,7 +53,24 @@ has 17 windows and 160 truth events, held out.
 | v16, v17 | `UNEXP` and `BRIDGE` annotations | 84 | 14 | 85.7% | | | |
 | v18 | `BRIDGE` at least 0.1 of median depth | 81 | 10 | 88.1% | 28 | 3 | 90.3% |
 
-Combined, v18 is 109 TP and 13 FP (89.3%) against Manta's 112 and 9 (92.6%).
+| v19 | `--hap-prior` exposed; 5 and 10 identical on chr19 | 81 | 10 | 88.1% | 28 | 3 | 90.3% |
+| v20 | Assemble a window spanning each direct deletion of up to 2.8 kb | 81 | 10 | 88.1% | | | |
+| v21 | Merge after filtering: a passing direct call beats a filtered assembled one | 83 | 10 | 89.2% | | | |
+| v22 | Visit cap 16 instead of 6 (rejected) | 79 | 8 | 90.8% | | | |
+| v23 | SV events also offered on substitution-only backgrounds (no change) | 83 | 10 | 89.2% | 28 | 3 | 90.3% |
+| v24 | Mismapping rate 0.005 instead of 0.02 | 89 | 13 | 87.3% | 30 | 2 | 93.8% |
+
+Combined, v24 is 119 TP and 15 FP (88.8%) against Manta's 112 and 9 (92.6%).
+
+- **The mismapping floor sank real heterozygous deletions** (v24). Under a heterozygous
+  model each of about 48 reads inside a 329 bp deleted segment pays ln 2, because they
+  can only come from one haplotype, while at 2% each of 11 junction reads could gain at
+  most 3.9. At 0.005 (cap 5.3) chr19 gained 6 TP and 3 FP, chr20 2 TP and lost 1 FP;
+  0.001 added one more chr19 TP.
+- **A larger visit cap** let more repeat paths compete and lost 4 TP for 2 FP (v22).
+- **Remaining chr19 false positives** are mostly misrepresented VNTRs: deletions inside a
+  16.9 kb homozygous expansion, a deletion beside a real 215 bp insertion, and truncated
+  insertions that still pass `BRIDGE`.
 
 - **Truncated insertions** were most remaining false positives: homozygous, no reference
   reads, no spanning reads, at real insertions of 321 to 1,917 bp assembled as 78 to

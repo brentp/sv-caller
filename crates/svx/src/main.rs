@@ -55,7 +55,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         min_read_mapq: u8,
         /// Chance a read comes from somewhere other than its locus.
-        #[arg(long, default_value_t = 0.02)]
+        #[arg(long, default_value_t = 0.005)]
         mismap: f64,
         /// Lowest share of discriminating reads that carry the alternate allele.
         #[arg(long, default_value_t = 0.25)]
@@ -67,6 +67,9 @@ enum Command {
         /// of median depth.
         #[arg(long, default_value_t = 0.1)]
         min_bridge_fraction: f64,
+        /// Log-likelihood cost of each haplotype that is not the reference.
+        #[arg(long, default_value_t = 10.0)]
+        hap_prior: f64,
     },
 }
 
@@ -200,10 +203,19 @@ fn assemble_contig(
     ap: &AsmParams,
     counts: &mut AsmCounts,
     skipped: &mut u64,
+    direct: &[Call],
 ) -> std::io::Result<Vec<Call>> {
-    let loci = asm::loci(&mut ev.signals, ap);
+    let mut loci = asm::loci(&mut ev.signals, ap);
+    // A deletion found by split reads or pairs is assembled whole, so that one window holds
+    // both breakpoints, which clip piles alone would assemble apart.
+    loci.extend(
+        direct
+            .iter()
+            .filter(|c| c.kind == call::Kind::Del && c.frags.len() >= 2 && c.end - c.start <= ap.max_window - 2 * ap.flank)
+            .map(|c| (c.start, c.end)),
+    );
     // Windows reach past any repeat around the signal, into unique flanks.
-    let mut windows: Vec<(i64, i64)> = Vec::new();
+    let mut spans: Vec<(i64, i64)> = Vec::new();
     for (s, e) in loci {
         let lo = (s - 600).max(0);
         let seq = fasta.fetch(contig, lo, e + 600);
@@ -214,9 +226,14 @@ fn assemble_contig(
         let (_, b) = call::repeat_extent(&seq, ((e - lo) as usize).min(seq.len()), 100);
         let from = (lo + a as i64).min(s) - ap.flank;
         let to = (lo + b as i64).max(e) + ap.flank;
+        spans.push((from.max(0), to));
+    }
+    spans.sort_unstable();
+    let mut windows: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in spans {
         match windows.last_mut() {
             Some(w) if from <= w.1 => w.1 = w.1.max(to),
-            _ => windows.push((from.max(0), to)),
+            _ => windows.push((from, to)),
         }
     }
     let debug = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok());
@@ -259,7 +276,8 @@ fn assemble_contig(
     Ok(out)
 }
 
-/// Assembled calls replace direct calls of the same event.
+/// One call per event, from finished calls: an assembled call that passes, else a direct
+/// call that passes, else the assembled call.
 fn merge(direct: Vec<Call>, assembled: Vec<Call>, p: &CallParams) -> Vec<Call> {
     let mut out: Vec<Call> = Vec::with_capacity(direct.len() + assembled.len());
     let same = |a: &Call, b: &Call| {
@@ -268,13 +286,21 @@ fn merge(direct: Vec<Call>, assembled: Vec<Call>, p: &CallParams) -> Vec<Call> {
             && a.start - p.gap_window <= b.end
             && b.start - p.gap_window <= a.end
     };
+    let mut assembled = assembled;
     for d in direct {
-        if let Some(a) = assembled.iter().find(|a| same(a, &d)) {
-            // Keep the direct call's fragments as support for the assembled allele.
-            let _ = a;
+        let matches: Vec<usize> = (0..assembled.len()).filter(|&i| same(&assembled[i], &d)).collect();
+        if matches.is_empty() {
+            out.push(d);
             continue;
         }
-        out.push(d);
+        let assembled_passes = matches.iter().any(|&i| assembled[i].filters.is_empty());
+        if !assembled_passes && d.filters.is_empty() {
+            // The direct call stands for the event; its assembled versions go.
+            for &i in matches.iter().rev() {
+                assembled.remove(i);
+            }
+            out.push(d);
+        }
     }
     for mut a in assembled {
         if out.iter().any(|o| o.assembled && same(o, &a) && o.alt == a.alt) {
@@ -304,6 +330,7 @@ fn main() -> std::io::Result<()> {
         min_allele_fraction,
         min_support_fraction,
         min_bridge_fraction,
+        hap_prior,
     } = Cli::parse().command;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
@@ -348,7 +375,7 @@ fn main() -> std::io::Result<()> {
         max_visits: 6,
         max_gain: 1_000,
         min_event: 20,
-        hap_prior: 10.0,
+        hap_prior,
         edit_cost: 4.6,
         min_read_mapq,
         mismap,
@@ -378,7 +405,7 @@ fn main() -> std::io::Result<()> {
             } else {
                 match assemble_contig(
                     &mut ev, name, &fasta, &mut indexed, &sam_header, &asm_params, &mut asm_counts,
-                    &mut skipped,
+                    &mut skipped, &direct,
                 ) {
                     Ok(a) => a,
                     Err(e) => {
@@ -388,8 +415,11 @@ fn main() -> std::io::Result<()> {
                 }
             };
             asm_seconds += t.elapsed().as_secs_f64();
+            let (mut direct, mut assembled) = (direct, assembled);
+            call::finish(&mut direct, &ev, name, &fasta, &call_params);
+            call::finish(&mut assembled, &ev, name, &fasta, &call_params);
             let mut merged = merge(direct, assembled, &call_params);
-            call::finish(&mut merged, &ev, name, &fasta, &call_params);
+            merged.sort_by_key(|c| (c.start, c.end, c.svlen));
             calls.extend(merged);
         },
     )?;

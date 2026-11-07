@@ -397,6 +397,8 @@ fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
 
 /// Mismatches on every haplotype at which a read is unexplained.
 const UNEXPLAINED_MISMATCHES: u32 = 4;
+/// Most haplotypes offered to reads at one locus.
+const MAX_HAPLOTYPES: usize = 32;
 /// Seed length for placing reads on haplotypes.
 const SEED: usize = 16;
 /// Mismatches beyond which a read is taken not to come from a haplotype at all.
@@ -502,8 +504,36 @@ pub fn assemble(
         return Vec::new();
     }
     // Events of each haplotype; haplotypes with none add nothing but a background competitor.
-    let hap_events: Vec<Vec<Ev>> =
+    let mut hap_events: Vec<Vec<Ev>> =
         haps.iter().map(|h| events(h, window, p.min_event)).collect();
+    // The search may find an SV and the sample's substitutions only on separate paths. A
+    // read with both then fits neither well, and the background alone can win. So each
+    // event is also offered on each background that differs from the reference only by
+    // substitutions outside it.
+    let backgrounds: Vec<usize> = (1..haps.len())
+        .filter(|&i| hap_events[i].is_empty() && haps[i].len() == window.len())
+        .collect();
+    let mut combined: Vec<Vec<u8>> = Vec::new();
+    for evs in &hap_events {
+        for ev in evs {
+            for &b in &backgrounds {
+                let bg = &haps[b];
+                if bg[ev.rs..ev.re] != window[ev.rs..ev.re] {
+                    continue;
+                }
+                let mut h = bg[..ev.rs].to_vec();
+                h.extend_from_slice(&ev.alt);
+                h.extend_from_slice(&bg[ev.re..]);
+                if !haps.contains(&h) && !combined.contains(&h) {
+                    combined.push(h);
+                }
+            }
+        }
+    }
+    for h in combined.into_iter().take(MAX_HAPLOTYPES.saturating_sub(haps.len())) {
+        hap_events.push(events(&h, window, p.min_event));
+        haps.push(h);
+    }
     if hap_events.iter().all(Vec::is_empty) {
         if debug {
             eprintln!("reason: {} paths, none with an SV-sized event (k={k})", haps.len() - 1);
