@@ -108,6 +108,9 @@ pub struct Candidate {
     /// Fragments that fit an assembled allele much better than the reference, wherever
     /// their reads were aligned.
     pub preferring: Vec<FragId>,
+    /// Bounded assembly carriers and their background-only competitors, in local context.
+    pub context_alt: Vec<Vec<u8>>,
+    pub context_ref: Vec<Vec<u8>>,
     /// The diploid model's verdict, when it ran.
     pub genotype: Option<CallGenotype>,
     /// Outward-facing pairs agreeing with a tandem duplication long enough to have them.
@@ -140,6 +143,8 @@ impl Candidate {
             anchored: false,
             lead: None,
             preferring: Vec::new(),
+            context_alt: Vec::new(),
+            context_ref: Vec::new(),
             genotype: None,
             outward: None,
             depth_ratio: None,
@@ -307,6 +312,8 @@ pub fn call_evidence(
             c.anchored = a.anchored;
             c.lead = a.compared.then_some(a.lead);
             c.preferring = a.preferring;
+            c.context_alt = a.context_alt;
+            c.context_ref = a.context_ref;
             c.seq = j.seq.clone();
             if kind == Kind::Ins {
                 c.inserted = Some(change as u32);
@@ -322,6 +329,9 @@ pub fn call_evidence(
     for c in &mut candidates {
         resolve_duplicated_sequence(c, contigs, reference, config)?;
         weigh_tandem_evidence(c, &evidence.outward, &evidence.depth, config, library);
+        if config.deletion_support_check {
+            weigh_deletion_evidence(c, &evidence.pairs, &evidence.depth, config, library);
+        }
         if !c.precise {
             continue;
         }
@@ -426,6 +436,13 @@ pub fn call_evidence(
             library,
         )
     };
+    // A hypothesis already unable to pass local ALT preference must not win a
+    // genotype competition and absorb a supported neighbor before being filtered.
+    for c in &mut candidates {
+        if c.alt_support.is_some_and(|n| n < config.min_support) {
+            c.filters.push("NoAltSupport");
+        }
+    }
     let mut candidates = if config.genotype {
         let rescued = RescuedIndex::new(&evidence);
         let mut genotyper = |alleles: &[&Candidate]| {
@@ -586,7 +603,8 @@ fn apply_filters(c: &mut Candidate, config: &Config) {
     {
         c.filters.push("TooLong");
     }
-    if c.alt_support.is_some_and(|n| n < config.min_support) {
+    if c.alt_support.is_some_and(|n| n < config.min_support) && !c.filters.contains(&"NoAltSupport")
+    {
         c.filters.push("NoAltSupport");
     }
     // Reads over a junction can be chimeras or come from a similar copy elsewhere, so a
@@ -599,8 +617,9 @@ fn apply_filters(c: &mut Candidate, config: &Config) {
     }
     // Mismapped reads can make both a junction and outward-facing pairs, as an insertion's do
     // when they map to a similar copy nearby. They cannot add reads across the whole interval.
-    if c.depth_ratio
-        .is_some_and(|r| r < config.dup_flat_depth_ratio)
+    if c.kind == Kind::Ins
+        && c.depth_ratio
+            .is_some_and(|r| r < config.dup_flat_depth_ratio)
     {
         c.filters.push("FlatDepth");
     }
@@ -617,6 +636,59 @@ fn outward_supports(
     p.left + config.pair_overrun >= from
         && p.right_end <= to + config.pair_overrun
         && ((to - from - p.size(library.median)).abs() as f64) <= config.pe_z * library.sigma
+}
+
+/// A large claimed loss should lower depth or stretch fragments. Apply this only
+/// where full interior bins exist and the claimed loss removes at least half of
+/// the replacement interval, so a heterozygote is expected to lower depth by >=25%.
+fn weigh_deletion_evidence(
+    c: &mut Candidate,
+    pairs: &[Pair],
+    depth: &Depth,
+    config: &Config,
+    library: &Library,
+) {
+    if c.kind != Kind::Del || !c.precise {
+        return;
+    }
+    let loss = -net_change(c);
+    let span = c.end - c.start;
+    if loss < 2 * Depth::BIN || loss * 2 < span {
+        return;
+    }
+    let Some(inside) = depth.rate(c.tid, c.start, c.end) else {
+        return;
+    };
+    let Some(left) = depth.rate(c.tid, c.start - span, c.start) else {
+        return;
+    };
+    let Some(right) = depth.rate(c.tid, c.end, c.end + span) else {
+        return;
+    };
+    if left <= 0.0 || right <= 0.0 {
+        return;
+    }
+    let ratio = inside / (0.5 * (left + right));
+    c.depth_ratio = Some(ratio);
+    if ratio < 0.8 {
+        return;
+    }
+    let reach = (library.median + config.pe_z * library.sigma) as i64;
+    let first =
+        pairs.partition_point(|p| (p.tid, p.left) < (c.tid, c.start - config.pair_overrun - reach));
+    let support: BTreeSet<_> = pairs[first..]
+        .iter()
+        .take_while(|p| p.tid == c.tid && p.left <= c.start + config.pair_overrun)
+        .filter(|p| {
+            p.right + config.pair_overrun >= c.end
+                && ((p.span as f64 - library.median) - loss as f64).abs()
+                    <= config.pe_z * library.sigma
+        })
+        .map(|p| p.frag)
+        .collect();
+    if support.len() < 2 {
+        c.filters.push("NoDeletionSupport");
+    }
 }
 
 /// Count what lines of evidence besides the junction's own reads a tandem duplication has. An
@@ -2388,6 +2460,53 @@ mod tests {
         apply_filters(&mut resolved, &config);
         assert!(resolved.filters.is_empty());
     }
+    #[test]
+    fn deletion_veto_requires_two_contradicting_witnesses() {
+        let make_depth = |interior| {
+            let mut d = Depth::default();
+            for bin in 0..12 {
+                let n = if (4..8).contains(&bin) { interior } else { 50 };
+                for _ in 0..n {
+                    d.add_for_test(0, bin * Depth::BIN);
+                }
+            }
+            d
+        };
+        let candidate = || {
+            let mut c = Candidate::new(Kind::Del, 0, 2048, 4096);
+            c.precise = true;
+            c
+        };
+        let flat = make_depth(50);
+        let mut c = candidate();
+        weigh_deletion_evidence(&mut c, &[], &flat, &Config::default(), &lib());
+        assert_eq!(c.filters, ["NoDeletionSupport"]);
+        let mut c = candidate();
+        weigh_deletion_evidence(&mut c, &[], &make_depth(25), &Config::default(), &lib());
+        assert!(c.filters.is_empty());
+        apply_filters(&mut c, &Config::default());
+        assert!(!c.filters.contains(&"FlatDepth"));
+        let p = |frag| Pair {
+            tid: 0,
+            left: 2000,
+            right: 4100,
+            span: 2398,
+            frag,
+        };
+        let mut c = candidate();
+        weigh_deletion_evidence(&mut c, &[p(1), p(2)], &flat, &Config::default(), &lib());
+        assert!(c.filters.is_empty());
+        let mut c = candidate();
+        weigh_deletion_evidence(&mut c, &[p(1), p(1)], &flat, &Config::default(), &lib());
+        assert_eq!(c.filters, ["NoDeletionSupport"]);
+        let mut c = candidate();
+        weigh_deletion_evidence(&mut c, &[], &Depth::default(), &Config::default(), &lib());
+        assert!(c.filters.is_empty());
+        let mut c = Candidate::new(Kind::Ins, 0, 1000, 1000);
+        weigh_deletion_evidence(&mut c, &[], &flat, &Config::default(), &lib());
+        assert!(c.filters.is_empty());
+    }
+
     #[test]
     fn read_balance_failures_propagate_without_silently_using_an_untested_allele() {
         let mut c = Candidate::new(Kind::Del, 0, 1000, 1060);

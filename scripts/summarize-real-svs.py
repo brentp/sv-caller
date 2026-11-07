@@ -16,7 +16,16 @@ def events(path):
 def summary(directory):
     result = {}
     for lane, filename in [('raw', 'summary.json'), ('refined', 'refine.variant_summary.json')]:
-        result[lane] = json.loads((directory / 'bench' / filename).read_text())
+        path = directory / 'bench' / filename
+        if lane == 'refined' and not path.exists():
+            # Truvari 5.5.0 exits successfully without a summary when phab has
+            # no regions to refine. Preserve that distinction from a failed run.
+            log = (directory / 'bench' / 'refine.log.txt').read_text()
+            if '0 regions to be refined' in log and 'No regions to be refined. Exiting' in log:
+                result[lane] = None
+                result['refinement_status'] = 'not_applicable_no_regions'
+                continue
+        result[lane] = json.loads(path.read_text())
     inventory = collections.Counter()
     unresolved = 0
     for line in (directory / 'pass.inventory.tsv').read_text().splitlines():

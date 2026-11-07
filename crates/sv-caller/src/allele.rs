@@ -244,10 +244,17 @@ pub fn allele_balance(
     const NEITHER: u8 = 8;
     let mut fragments: HashMap<FragId, u8> = HashMap::new();
     let mut test = |seq: &[u8], frag: FragId| -> Result<()> {
-        let alt = scorer.score(seq, &contigs.alt);
+        // A carrier's background is offered to REF as well, so background SNPs
+        // can explain reads without manufacturing preference for the SV.
+        let alt = std::iter::once(contigs.alt.as_slice())
+            .chain(c.context_alt.iter().map(Vec::as_slice))
+            .map(|x| scorer.score(seq, x))
+            .min()
+            .unwrap_or(scorer.max_score);
         let best_ref = contigs
             .reference
             .iter()
+            .chain(&c.context_ref)
             .map(|x| scorer.score(seq, x))
             .min()
             .unwrap_or(scorer.max_score);
@@ -557,6 +564,48 @@ mod tests {
         .unwrap();
         assert_eq!(b.examined, 1);
         assert!(b.alt.is_empty() && b.reference.is_empty() && b.neither.is_empty());
+    }
+
+    #[test]
+    fn carrier_context_rescues_junctions_without_crediting_background_snps() {
+        use crate::reference::MemoryRef;
+        let seq = balance_reference();
+        let reference = MemoryRef(HashMap::from([("c".into(), seq.clone())]));
+        let mut background = seq.clone();
+        for at in (950..1120).step_by(10) {
+            background[at] = if background[at] == b'A' { b'C' } else { b'A' };
+        }
+        let mut carrier = background.clone();
+        carrier.drain(1000..1060);
+        let evidence = Evidence {
+            reads: vec![
+                test_read(carrier[950..1050].to_vec(), 1),
+                test_read(background[950..1050].to_vec(), 2),
+            ],
+            ..Evidence::default()
+        };
+        let mut c = Candidate::new(Kind::Del, 0, 1000, 1060);
+        let classify = |c: &Candidate| {
+            allele_balance(
+                c,
+                &[],
+                "c",
+                &evidence,
+                &reference,
+                &mut ReadScorer::new(150),
+                &Config::default(),
+                &balance_library(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(classify(&c).neither, BTreeSet::from([1, 2]));
+        c.context_alt.push(carrier);
+        c.context_ref.push(background);
+        let b = classify(&c);
+        assert_eq!(b.alt, BTreeSet::from([1]));
+        assert_eq!(b.reference, BTreeSet::from([2]));
+        assert!(b.neither.is_empty());
     }
 
     #[test]

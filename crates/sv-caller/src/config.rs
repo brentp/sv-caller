@@ -121,6 +121,12 @@ pub struct Config {
     pub asm_pool_min_bridging: u32,
     /// Also search for whole haplotypes between reference anchors. See `crate::paths`.
     pub asm_paths: bool,
+    /// Offer assembly carrier/background pairs to the final read-balance test.
+    pub asm_balance_background: bool,
+    /// Retain graph alleles for independent local read/genotype testing.
+    pub asm_retain_graph: bool,
+    /// Reject large claimed deletions contradicted by both depth and fragment evidence.
+    pub deletion_support_check: bool,
     /// Most alleles compared by that search at one locus.
     pub asm_paths_max: usize,
     /// Sizes the anchored search and walks pass on from one locus, the likeliest by whole
@@ -262,6 +268,9 @@ impl Default for Config {
             asm_pool_max_observations: 8_000_000,
             asm_pool_min_bridging: 2,
             asm_paths: true,
+            asm_balance_background: false,
+            asm_retain_graph: false,
+            deletion_support_check: false,
             asm_paths_max: 24,
             asm_paths_keep: 1,
             asm_paths_second: 10.8,

@@ -17,7 +17,7 @@ const HEADER: &str = "\
 ##INFO=<ID=AFIT_PEN,Number=1,Type=Integer,Description=\"Raw allele-fit penalty sum; mismatch counts for ANCHORED, integer WFA score divided by four per supporting read for WFA methods\">
 ##INFO=<ID=AFIT_METHOD,Number=1,Type=String,Description=\"Allele-fit method: ANCHORED, ALLELE_WFA, or REPEAT_WFA; penalties may include both reads of a fragment\">
 ##INFO=<ID=DUPEND,Number=1,Type=Integer,Description=\"Tandem duplication: the reference from POS+1 to this position is present twice in a row\">
-##INFO=<ID=DEPTH_RATIO,Number=1,Type=Float,Description=\"Depth across a long tandem duplication relative to its flanks\">
+##INFO=<ID=DEPTH_RATIO,Number=1,Type=Float,Description=\"Depth across an event relative to its flanks\">
 ##INFO=<ID=CIPOS,Number=2,Type=Integer,Description=\"Position confidence offsets for a symbolic insertion\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints are uncertain\">
 ##INFO=<ID=DV,Number=1,Type=Integer,Description=\"Unique supporting fragments\">
@@ -35,6 +35,7 @@ const HEADER: &str = "\
 ##FILTER=<ID=LowRepeatSpanEvidence,Description=\"Repeat candidate lacks the selected fragment-span evidence threshold\">\n\
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
 ##FILTER=<ID=NoOutwardPairs,Description=\"A long tandem duplication has neither outward-facing pairs nor a gain in depth\">
+##FILTER=<ID=NoDeletionSupport,Description=\"Large deletion contradicted by depth and fragment evidence\">
 ##FILTER=<ID=FlatDepth,Description=\"Depth across a long tandem duplication is no higher than beside it\">
 ##FILTER=<ID=GenotypeRef,Description=\"The likeliest diploid genotype at this locus is homozygous reference\">
 ##FILTER=<ID=LowGQ,Description=\"Too little confidence that this locus differs from the reference\">
@@ -170,13 +171,13 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     // placements. Keep that uncertainty in CIPOS without inventing inserted size.
     let interval_end = c.end.max(c.start).max(anchor0 + 1);
     let symbolic_ins = c.kind == Kind::Ins && c.seq.is_none();
-    let end = if symbolic_ins { anchor0 + 1 } else { interval_end };
+    let end = if symbolic_ins {
+        anchor0 + 1
+    } else {
+        interval_end
+    };
     let uncertain_ins = symbolic_ins && interval_end > end;
-    let mut info = format!(
-        "SVTYPE={svtype};END={};DV={}",
-        end,
-        c.support
-    );
+    let mut info = format!("SVTYPE={svtype};END={};DV={}", end, c.support);
     if uncertain_ins {
         let _ = write!(info, ";CIPOS=0,{}", interval_end - end);
     }
@@ -250,10 +251,21 @@ mod tests {
     fn symbolic_insertions_preserve_position_uncertainty_without_a_reference_span() {
         let reference = MemoryRef(HashMap::from([("c".to_owned(), b"ACGTACGTACGT".to_vec())]));
         let mut c = SvCall {
-            contig: "c".into(), start: 4, end: 10, kind: Kind::Ins,
-            seq: None, inserted: None, support: 3, sources: BTreeMap::new(),
-            precise: true, repeat_span_log_likelihood: None, alt_fit: None,
-            genotype: None, duplicated: None, depth_ratio: None, filters: Vec::new(),
+            contig: "c".into(),
+            start: 4,
+            end: 10,
+            kind: Kind::Ins,
+            seq: None,
+            inserted: None,
+            support: 3,
+            sources: BTreeMap::new(),
+            precise: true,
+            repeat_span_log_likelihood: None,
+            alt_fit: None,
+            genotype: None,
+            duplicated: None,
+            depth_ratio: None,
+            filters: Vec::new(),
         };
         let text = record(0, &c, &reference).unwrap();
         let fields: Vec<_> = text.split('\t').collect();

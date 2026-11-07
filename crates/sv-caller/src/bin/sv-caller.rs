@@ -65,6 +65,15 @@ enum Command {
         /// Use only the original independent fixed-k assembly passes.
         #[arg(long, conflicts_with = "multi_context")]
         fixed_k_only: bool,
+        /// Offer assembly carrier/background haplotypes to the final read-balance test.
+        #[arg(long)]
+        assembly_background_balance: bool,
+        /// Retain graph alleles for independent local read/genotype testing.
+        #[arg(long)]
+        retain_graph_alleles: bool,
+        /// Require orthogonal support for long, mostly deleted replacement intervals.
+        #[arg(long)]
+        require_deletion_support: bool,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
@@ -99,6 +108,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_looped_contigs,
         multi_context: _,
         fixed_k_only,
+        assembly_background_balance,
+        retain_graph_alleles,
+        require_deletion_support,
     } = Cli::parse().command;
     let start = Instant::now();
     let config = Config {
@@ -106,6 +118,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         expand_repeats: repeat_expansion && !no_repeat_expansion,
         asm_reject_looped: reject_looped_contigs && !allow_looped_contigs,
         asm_multi_context: !fixed_k_only,
+        asm_balance_background: assembly_background_balance,
+        asm_retain_graph: retain_graph_alleles,
+        deletion_support_check: require_deletion_support,
         expand_min_span_log_likelihood: repeat_span_min_llr,
         ..Config::default()
     };

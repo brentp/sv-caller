@@ -678,6 +678,9 @@ pub struct AssembledAllele {
     /// aligned. A read in a repeat often sits on the wrong copy, so its own coordinates
     /// cannot test an allele.
     pub preferring: Vec<FragId>,
+    /// Bounded assembly carriers and their background-only competitors, in local context.
+    pub context_alt: Vec<Vec<u8>>,
+    pub context_ref: Vec<Vec<u8>>,
 }
 
 /// A looped walk may have lost repeat copies. When the precision profile is
@@ -1194,6 +1197,21 @@ fn compare_alleles(
         .into_iter()
         .partition(|a| a.alt.is_some() && a.start >= lo && a.end <= hi && a.start <= a.end);
     let mut kept: BTreeSet<_> = other.into_iter().collect();
+    if config.asm_retain_graph {
+        // Whole-window competition can lose an independent nearby SV to a long
+        // repeat haplotype. Keep graph haplotypes for local read preference
+        // and the diploid model, without credit from the global path fit.
+        for a in &alleles {
+            if a.alt.is_some() {
+                let mut local = a.clone();
+                local.preferring.clear();
+                local.compared = false;
+                local.anchored = false;
+                local.lead = 0;
+                kept.insert(local);
+            }
+        }
+    }
     let known: HashSet<(i64, i64, Vec<u8>)> = alleles
         .iter()
         .filter_map(|a| Some((a.start, a.end, a.alt.clone()?)))
@@ -1212,6 +1230,8 @@ fn compare_alleles(
                 compared: false,
                 lead: 0,
                 preferring: Vec::new(),
+                context_alt: Vec::new(),
+                context_ref: Vec::new(),
             });
         }
     }
@@ -1278,6 +1298,21 @@ fn compare_alleles(
             // Such an allele must pass on reads at their own coordinates.
             if replaced(&a) == 0.0 {
                 a.preferring = fit.preferring(&fits[i]);
+            }
+            if config.asm_balance_background {
+                let spell = |p: &AnchoredPath| {
+                    let mut seq = window[..p.start].to_vec();
+                    seq.extend_from_slice(&p.alt);
+                    seq.extend_from_slice(&window[p.end..]);
+                    seq
+                };
+                a.context_alt = carriers[i].iter().map(spell).collect();
+                a.context_ref = backgrounds
+                    .iter()
+                    .chain(&small)
+                    .take(MAX_BACKGROUND_HAPLOTYPES)
+                    .map(spell)
+                    .collect();
             }
             kept.insert(a);
         }
@@ -1357,6 +1392,8 @@ pub fn assembled_alleles(
                         compared: false,
                         lead: 0,
                         preferring: Vec::new(),
+                        context_alt: Vec::new(),
+                        context_ref: Vec::new(),
                     });
                 }
                 tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
@@ -1394,6 +1431,8 @@ pub fn assembled_alleles(
                             compared: false,
                             lead: 0,
                             preferring: Vec::new(),
+                            context_alt: Vec::new(),
+                            context_ref: Vec::new(),
                         });
                     }
                     tails.extend(found.tails.into_iter().map(|t| (lo + t.pos, t.side, t.seq)));
@@ -1466,6 +1505,8 @@ pub fn assembled_alleles(
                             compared: false,
                             lead: 0,
                             preferring: Vec::new(),
+                            context_alt: Vec::new(),
+                            context_ref: Vec::new(),
                         });
                     }
                 }
@@ -1483,6 +1524,8 @@ pub fn assembled_alleles(
                     compared: false,
                     lead: 0,
                     preferring: Vec::new(),
+                    context_alt: Vec::new(),
+                    context_ref: Vec::new(),
                 });
             }
         }
@@ -1687,6 +1730,8 @@ fn alleles_from_tails(
                     compared: false,
                     lead: 0,
                     preferring: Vec::new(),
+                    context_alt: Vec::new(),
+                    context_ref: Vec::new(),
                 });
             }
             Some(p) => {
@@ -1702,6 +1747,8 @@ fn alleles_from_tails(
                     compared: false,
                     lead: 0,
                     preferring: Vec::new(),
+                    context_alt: Vec::new(),
+                    context_ref: Vec::new(),
                 });
             }
             None => novel.push(tail),
@@ -1729,6 +1776,8 @@ fn alleles_from_tails(
                     compared: false,
                     lead: 0,
                     preferring: Vec::new(),
+                    context_alt: Vec::new(),
+                    context_ref: Vec::new(),
                 },
                 Some(seq) => {
                     let mut alt = reference.fetch(
@@ -1747,6 +1796,8 @@ fn alleles_from_tails(
                         compared: false,
                         lead: 0,
                         preferring: Vec::new(),
+                        context_alt: Vec::new(),
+                        context_ref: Vec::new(),
                     }
                 }
                 None => AssembledAllele {
@@ -1759,6 +1810,8 @@ fn alleles_from_tails(
                     compared: false,
                     lead: 0,
                     preferring: Vec::new(),
+                    context_alt: Vec::new(),
+                    context_ref: Vec::new(),
                 },
             };
             alleles.insert(allele);
@@ -1882,6 +1935,8 @@ mod tests {
             compared: false,
             lead: 0,
             preferring: Vec::new(),
+            context_alt: Vec::new(),
+            context_ref: Vec::new(),
         }
     }
 

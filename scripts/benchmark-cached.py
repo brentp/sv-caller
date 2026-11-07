@@ -20,6 +20,9 @@ def main():
     p.add_argument('--reference', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--jobs', type=int, default=4)
+    p.add_argument('--assembly-background-balance', action='store_true')
+    p.add_argument('--retain-graph-alleles', action='store_true')
+    p.add_argument('--require-deletion-support', action='store_true')
     p.add_argument('--insert-median', type=float, default=350)
     p.add_argument('--insert-sigma', type=float, default=50)
     p.add_argument('--read-length', type=int, default=150)
@@ -62,6 +65,12 @@ def main():
                    '--read-length', str(args.read_length)]
         if args.min_sv_len is not None:
             command += ['--min-sv-len', str(args.min_sv_len)]
+        if args.assembly_background_balance:
+            command += ['--assembly-background-balance']
+        if args.retain_graph_alleles:
+            command += ['--retain-graph-alleles']
+        if args.require_deletion_support:
+            command += ['--require-deletion-support']
         if args.repeat_span_min_llr is not None:
             command += ['--repeat-span-min-llr', str(args.repeat_span_min_llr)]
         if args.repeat_expansion:
@@ -95,6 +104,9 @@ def main():
               'reference': str(args.reference.resolve()),
               'manifest_sha256': hashlib.sha256((args.export_dir / 'batches.tsv').read_bytes()).hexdigest(),
               'jobs': args.jobs, 'insert_median': args.insert_median,
+              'assembly_background_balance': args.assembly_background_balance,
+              'retain_graph_alleles': args.retain_graph_alleles,
+              'require_deletion_support': args.require_deletion_support,
               'insert_sigma': args.insert_sigma, 'read_length': args.read_length,
               'min_sv_len': args.min_sv_len,
               'repeat_span_min_llr': args.repeat_span_min_llr,
