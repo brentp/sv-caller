@@ -32,12 +32,12 @@ score.
 | v9 | Each read may be mismapped (2%), capping its vote | 29 | 8 | 78.4% |
 | v10 | Equivalent shifted events share carriers; `SPAN` annotation | 32 | 8 | 80.0% |
 
-v10 on held-out chr20: 15 TP, 5 FP (75.0%), against Manta's 17 and 0.
-
 | v11 | If no k is unique in the window, the largest k with unique end k-mers; 3 kb windows | 37 | 20 | 63.6% |
 | v12 | A read supports an event only where it is placed over it | 36 | 9 | 79.1% |
 | v13 | Allele fraction at least 0.25 among discriminating reads (no change) | 36 | 9 | 79.1% |
 | v14 | Support at least 0.15 of the contig's median depth | 35 | 3 | 92.1% |
+
+v10 and v14 on held-out chr20: 15 TP, 5 FP (75.0%), against Manta's 17 and 0.
 
 ### Larger panels
 
