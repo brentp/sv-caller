@@ -1256,3 +1256,26 @@ the right net change but only 80 of its 100 new bases, with one breakpoint 20 ba
 30-base change beside a 100-base deletion is not reported. Simulated background indels are also small and clean, which flatters the
 no-SV competitor. Of the 23 extras left on chr19 stress before merging read correction, 21 are at insertions of 1 kb or more, which this
 does not address.
+
+
+## Tandem junctions with independent duplication evidence (2026-11-06)
+
+Adopt the recovered tandem-copy prototype after remeasurement on 5e6ce22. Model
+long copies by their end-to-start junction, collect outward-facing fragments and
+coarse read-start depth, and require corroborating evidence before accepting a
+long duplication. Canonicalize equivalent placements and emit the copied interval
+as DUP. This avoids requiring a contig spanning the whole copied interval.
+
+On error/SNP/indel gnomad200 chr19/chr20: matches 180→193 and 173→183; extras
+14→7 and 11→8, no nulls. Combined recall 88.25%→94.00%, precision
+93.39%→96.16%; Manta 68.75%/90.16%, Manta-only 29→7. Both stress120 panels
+retain all baseline matches and unchanged metrics. Clean200 loses one
+length-unknown match on chr19 and removes one extra on chr20; known-length
+baseline matches are retained. Caller tests: 190 unit +4 integration pass;
+formatting and diff checks pass. Every evaluation was under 10 minutes.
+
+See [round 8](precision-recall-round8.md) for full per-panel metrics, provenance,
+commands and limitations, especially missing/mappability-biased depth, one
+repeat-associated insertion loss, and the remaining GIAB stress precision gap.
+The matched [Dysgu comparison](dysgu-comparison.md) retains raw outputs and adds
+50 bp output harmonization; sparse pooled simulation contexts limit interpretation.

@@ -31,6 +31,9 @@ pub fn read_fit(
     config: &Config,
     library: &Library,
 ) -> Result<Option<Fit>> {
+    if let Some((from, to)) = c.tandem() {
+        return tandem_fit(c.tid, from, to, contig, reads, reference, config, library).map(Some);
+    }
     let inserted: &[u8] = match (c.kind, &c.seq) {
         (Kind::Del, Some(s)) | (Kind::Ins, Some(s)) => s,
         (Kind::Del, None) => &[],
@@ -83,6 +86,60 @@ pub fn read_fit(
         }
     }
     Ok(Some(fit))
+}
+
+/// Reads fitting a tandem duplication of `[from, to)` across its one new junction, which
+/// joins `to` to `from`. Reads crossing the copied interval's outer edges fit the reference
+/// as well, so they say nothing. A read crossing the junction aligns at one end or the other,
+/// depending on which part of it the aligner kept, and only the bases around the junction
+/// matter, whatever the size of the interval.
+#[allow(clippy::too_many_arguments)]
+fn tandem_fit(
+    tid: i32,
+    from: i64,
+    to: i64,
+    contig: &str,
+    reads: &[RetainedRead],
+    reference: &dyn RefSource,
+    config: &Config,
+    library: &Library,
+) -> Result<Fit> {
+    let flank = i64::from(library.read_len) * 2;
+    let lo = (to - flank).max(0);
+    let mut alt = reference.fetch(contig, lo as u64, to.max(0) as u64)?;
+    let junction = alt.len() as i64;
+    alt.extend(reference.fetch(contig, from.max(0) as u64, (from + flank).max(0) as u64)?);
+
+    let overhang = i64::from(config.fit_min_overhang);
+    let mut fit = Fit::default();
+    let first = reads.partition_point(|r| (r.tid, r.start) < (tid, from - flank));
+    for r in &reads[first..] {
+        if r.tid != tid || r.start > to + flank {
+            break;
+        }
+        let len = r.seq.len() as i64;
+        let allowed = (r.seq.len() as f64 * config.fit_max_mismatch).floor() as u32;
+        let left_anchor = (r.start < to).then(|| r.start - i64::from(r.lead_clip) - lo);
+        let right_anchor =
+            (r.end > from).then(|| junction + (r.end - from) + i64::from(r.trail_clip) - len);
+        let best = [left_anchor, right_anchor]
+            .into_iter()
+            .flatten()
+            .filter(|&begin| begin >= 0 && begin + len <= alt.len() as i64)
+            .filter(|&begin| begin + overhang <= junction && begin + len >= junction + overhang)
+            .map(|begin| {
+                let window = &alt[begin as usize..(begin + len) as usize];
+                window.iter().zip(&r.seq).filter(|(x, y)| x != y).count() as u32
+            })
+            .min();
+        if let Some(m) = best
+            && m <= allowed
+        {
+            fit.fragments.insert(r.frag);
+            fit.mismatches += m;
+        }
+    }
+    Ok(fit)
 }
 
 #[cfg(test)]
@@ -189,6 +246,84 @@ mod tests {
         }];
         let f = read_fit(
             &deletion(1000, 1500),
+            "c",
+            &reads,
+            &r,
+            &Config::default(),
+            &library(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(f.fragments.is_empty());
+    }
+
+    fn tandem(from: i64, to: i64) -> Candidate {
+        let mut c = Candidate::new(Kind::Ins, 0, from, from);
+        c.duplicated = Some((from, to));
+        c.gap_seq = Some(Vec::new());
+        c.seq = Some(Vec::new());
+        c
+    }
+
+    #[test]
+    fn reads_at_both_ends_of_a_tandem_copy_fit_its_junction() {
+        let seq = random(30_000, 5);
+        let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
+        // The sample reads ...seq[..20_000] seq[8_000..]... A read crossing the junction is
+        // clipped at whichever end kept its longer part.
+        let mut at_end = seq[19_900..20_000].to_vec();
+        at_end.extend_from_slice(&seq[8_000..8_050]);
+        let mut at_start = seq[19_950..20_000].to_vec();
+        at_start.extend_from_slice(&seq[8_000..8_100]);
+        let reads = [
+            RetainedRead {
+                tid: 0,
+                start: 8_000,
+                end: 8_100,
+                lead_clip: 50,
+                trail_clip: 0,
+                seq: at_start,
+                frag: 1,
+            },
+            RetainedRead {
+                tid: 0,
+                start: 19_900,
+                end: 20_000,
+                lead_clip: 0,
+                trail_clip: 50,
+                seq: at_end,
+                frag: 2,
+            },
+        ];
+        let config = Config::default();
+        let f = read_fit(&tandem(8_000, 20_000), "c", &reads, &r, &config, &library())
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.fragments.len(), 2);
+        // A span shifted by a few bases spells a different junction.
+        let wrong = read_fit(&tandem(8_010, 20_000), "c", &reads, &r, &config, &library())
+            .unwrap()
+            .unwrap();
+        assert!(wrong.fragments.is_empty());
+    }
+
+    #[test]
+    fn a_read_crossing_only_an_outer_edge_does_not_support_a_tandem_copy() {
+        let seq = random(30_000, 6);
+        let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
+        // It lies on the reference across the start of the copied interval, and is retained
+        // for some other reason.
+        let reads = [RetainedRead {
+            tid: 0,
+            start: 7_950,
+            end: 8_100,
+            lead_clip: 0,
+            trail_clip: 0,
+            seq: seq[7_950..8_100].to_vec(),
+            frag: 3,
+        }];
+        let f = read_fit(
+            &tandem(8_000, 20_000),
             "c",
             &reads,
             &r,

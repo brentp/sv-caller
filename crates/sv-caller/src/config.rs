@@ -197,6 +197,16 @@ pub struct Config {
     /// Minimum fragment-span ALT-vs-REF log likelihood for a repeat candidate to pass.
     /// Candidates below this threshold remain in output with a FILTER annotation.
     pub expand_min_span_log_likelihood: f64,
+    /// Fewest outward-facing pairs that must agree with a long tandem duplication's junction.
+    /// A junction read and such a pair are separate lines of evidence, and a chimera can make
+    /// either. At 30x a heterozygous copy has about fifteen pairs, so few are needed.
+    pub dup_min_outward: u32,
+    /// Depth across a long tandem duplication, relative to its flanks, that can stand in for
+    /// outward-facing pairs. Halfway, on a log scale, from no change to one extra copy in two.
+    pub dup_min_depth_ratio: f64,
+    /// Depth across a long tandem duplication, relative to its flanks, below which no copy was
+    /// added whatever else says so. One extra copy in two gives 1.5; 1.1 leaves room for bias.
+    pub dup_flat_depth_ratio: f64,
     /// Fewest unique fragments for a call to pass.
     pub min_support: u32,
     /// Fewest unique fragments for a pair-only candidate to clear LowSupport.
@@ -286,6 +296,9 @@ impl Default for Config {
             expand_min_signal: 3,
             expand_min_side: 1.0 / 3.0,
             expand_min_span_log_likelihood: 10.8,
+            dup_min_outward: 2,
+            dup_min_depth_ratio: 1.22,
+            dup_flat_depth_ratio: 1.1,
             min_support: 2,
             min_pe_only_support: 3,
         }

@@ -25,6 +25,8 @@ caller release.**
 | [long-allele-recruitment.md](long-allele-recruitment.md) | Long-insertion read-recruitment audit and bounded next experiment |
 | [allele-fit-evidence.md](allele-fit-evidence.md) | Method-labeled advisory ALT fit evidence, interpretation and development audit |
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
+| [precision-recall-round8.md](precision-recall-round8.md) | Tandem junction recovery, error/SNP/indel guards and follow-up hypotheses |
+| [dysgu-comparison.md](dysgu-comparison.md) | Matched simulation comparison with Dysgu and methods worth exploring |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |
 | [testing-harness.md](testing-harness.md) | Known, inline, or generated events to heterozygous simulated reads aligned on request, production-function tests, fixed-seed agent iteration, and failure replay |

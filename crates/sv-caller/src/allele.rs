@@ -70,6 +70,32 @@ fn build_contigs(
     reference: &dyn RefSource,
     flank: i64,
 ) -> Result<Option<Contigs>> {
+    // A tandem duplication adds one junction. Around it the alternate haplotype is the end of
+    // the copied interval followed by its start, whatever lies between them.
+    if let Some((from, to)) = c.tandem() {
+        let around = |at: i64| {
+            reference.fetch(
+                contig,
+                (at - flank).max(0) as u64,
+                (at + flank).max(0) as u64,
+            )
+        };
+        let mut alt = reference.fetch(contig, (to - flank).max(0) as u64, to.max(0) as u64)?;
+        alt.extend(reference.fetch(contig, from.max(0) as u64, (from + flank).max(0) as u64)?);
+        let reference_contigs = if to - from > flank {
+            vec![around(from)?, around(to)?]
+        } else {
+            vec![reference.fetch(
+                contig,
+                (from - flank).max(0) as u64,
+                (to + flank).max(0) as u64,
+            )?]
+        };
+        return Ok(Some(Contigs {
+            alt,
+            reference: reference_contigs,
+        }));
+    }
     let inserted: &[u8] = match (c.kind, &c.seq) {
         (Kind::Del, None) => &[],
         (Kind::Del | Kind::Ins, Some(s)) => s,
@@ -117,7 +143,18 @@ pub fn alt_support(
         return Ok(None);
     };
     let reach = library.median as i64;
-    let (lo, hi) = (c.start - reach, c.end + reach);
+    let (lo, hi) = match c.tandem() {
+        Some((from, to)) => (from - reach, to + reach),
+        None => (c.start - reach, c.end + reach),
+    };
+    // Only reads reaching a junction matter, and a tandem copy's are at its two ends.
+    let beside = |r: &RetainedRead| match c.tandem() {
+        Some((from, to)) => {
+            r.end >= from - reach && r.start <= from + reach
+                || r.end >= to - reach && r.start <= to + reach
+        }
+        None => true,
+    };
 
     // Reads are sorted by start; a read cannot end much past the fragment window.
     let first = reads.partition_point(|r| (r.tid, r.start) < (c.tid, lo - reach));
@@ -126,7 +163,7 @@ pub fn alt_support(
         if r.tid != c.tid || r.start > hi {
             break;
         }
-        if r.end < lo || fit.fragments.contains(&r.frag) {
+        if r.end < lo || !beside(r) || fit.fragments.contains(&r.frag) {
             continue;
         }
         let alt = scorer.score(&r.seq, &contigs.alt);
@@ -189,13 +226,15 @@ pub fn allele_balance(
     let Some(contigs) = build_contigs(c, contig, reference, flank)? else {
         return Ok(None);
     };
+    // A tandem duplication's reads lie at both ends of the copied interval.
+    let (first_at, last_at) = c.tandem().unwrap_or((c.start, c.end));
     let near = |start: i64, end: i64| {
         let inside = |at: i64| start >= at - flank && end <= at + flank;
-        inside(c.start) || inside(c.end)
+        inside(first_at) || inside(last_at)
             // A CIGAR/split read spanning a long deletion has endpoints on
             // different flanks; its reference span is much longer than its sequence.
-            || (start >= c.start - flank && start <= c.start
-                && end >= c.end && end <= c.end + flank)
+            || (start >= first_at - flank && start <= first_at
+                && end >= last_at && end <= last_at + flank)
     };
     // Built only if a read fits neither primary hypothesis. The competing contigs
     // borrow no new BAM records, and are discarded after this candidate's test.
@@ -252,9 +291,9 @@ pub fn allele_balance(
     };
     let first = evidence
         .reads
-        .partition_point(|r| (r.tid, r.start) < (c.tid, c.start - flank));
+        .partition_point(|r| (r.tid, r.start) < (c.tid, first_at - flank));
     for read in &evidence.reads[first..] {
-        if read.tid != c.tid || read.start > c.end + flank {
+        if read.tid != c.tid || read.start > last_at + flank {
             break;
         }
         if near(
@@ -266,9 +305,9 @@ pub fn allele_balance(
     }
     let first = evidence
         .context
-        .partition_point(|r| (r.tid, r.start) < (c.tid, c.start - flank));
+        .partition_point(|r| (r.tid, r.start) < (c.tid, first_at - flank));
     for read in &evidence.context[first..] {
-        if read.tid != c.tid || read.start > c.end + flank {
+        if read.tid != c.tid || read.start > last_at + flank {
             break;
         }
         if near(read.start, read.end) {

@@ -11,7 +11,7 @@ use crate::bam::Contigs;
 use crate::clips::{ClipCluster, assemble_insertion, cluster_clips, realign};
 use crate::config::{Config, Library};
 use crate::error::Result;
-use crate::evidence::{Evidence, FragId, Junction, Pair, Side, Source};
+use crate::evidence::{Depth, Evidence, FragId, Junction, OutwardPair, Pair, Side, Source};
 use crate::fit::read_fit;
 use crate::genotype::{LocusGenotype, RescuedIndex, genotype_locus};
 use crate::reference::RefSource;
@@ -110,6 +110,10 @@ pub struct Candidate {
     pub preferring: Vec<FragId>,
     /// The diploid model's verdict, when it ran.
     pub genotype: Option<CallGenotype>,
+    /// Outward-facing pairs agreeing with a tandem duplication long enough to have them.
+    pub outward: Option<u32>,
+    /// Depth across a long tandem duplication relative to its flanks, where both have reads.
+    pub depth_ratio: Option<f64>,
     pub filters: Vec<&'static str>,
 }
 
@@ -137,7 +141,20 @@ impl Candidate {
             lead: None,
             preferring: Vec::new(),
             genotype: None,
+            outward: None,
+            depth_ratio: None,
             filters: Vec::new(),
+        }
+    }
+
+    /// The reference interval a tandem duplication copies, when the sample holds it twice
+    /// in a row with nothing between the copies. Such an allele has one junction the
+    /// reference lacks, joining the interval's end to its start. An interval too long to
+    /// resolve is usually reads mapping to a distant copy, so it is no allele to test.
+    pub(crate) fn tandem(&self) -> Option<(i64, i64)> {
+        match (self.kind, self.duplicated, &self.gap_seq, &self.seq) {
+            (Kind::Ins, Some(span), Some(gap), Some(_)) if gap.is_empty() => Some(span),
+            _ => None,
         }
     }
 
@@ -180,6 +197,10 @@ pub struct SvCall {
     pub alt_fit: Option<AltFit>,
     /// The diploid model's verdict, when it ran.
     pub genotype: Option<CallGenotype>,
+    /// The reference interval present twice in a row, for a tandem duplication.
+    pub duplicated: Option<(u64, u64)>,
+    /// Depth across a long tandem duplication relative to its flanks.
+    pub depth_ratio: Option<f64>,
     pub filters: Vec<&'static str>,
 }
 
@@ -289,6 +310,9 @@ pub fn call_evidence(
             c.seq = j.seq.clone();
             if kind == Kind::Ins {
                 c.inserted = Some(change as u32);
+                if let Some(contig) = name_of(a.tid) {
+                    mark_tandem(&mut c, contig, reference)?;
+                }
             }
             candidates.push(c);
         }
@@ -297,6 +321,7 @@ pub fn call_evidence(
     let mut scorer = ReadScorer::new(config.max_read_score);
     for c in &mut candidates {
         resolve_duplicated_sequence(c, contigs, reference, config)?;
+        weigh_tandem_evidence(c, &evidence.outward, &evidence.depth, config, library);
         if !c.precise {
             continue;
         }
@@ -463,6 +488,8 @@ pub fn call_evidence(
             repeat_span_log_likelihood: c.repeat_span_log_likelihood,
             alt_fit: c.alt_fit(),
             genotype: c.genotype,
+            duplicated: c.tandem().map(|(a, b)| (a.max(0) as u64, b.max(0) as u64)),
+            depth_ratio: c.depth_ratio,
             filters: c.filters.clone(),
         });
     }
@@ -492,7 +519,33 @@ fn resolve_duplicated_sequence(
     }
     let mut seq = reference.fetch(&contig.0, from.max(0) as u64, to.max(0) as u64)?;
     seq.extend_from_slice(gap);
+    if gap.is_empty() {
+        // A copy placed after the interval and one placed before it spell one haplotype, so
+        // it has one place: the leftmost, like any other insertion. Evidence from the two
+        // ends then meets at one locus, instead of reporting the allele once from each.
+        let shift = insertion_shift(&seq, from, &contig.0, reference)?;
+        rotate_insertion(&mut seq, shift);
+        c.start = from - shift;
+        c.end = c.start;
+        c.duplicated = Some((from - shift, to - shift));
+    }
     c.seq = Some(seq);
+    Ok(())
+}
+
+/// Note when a left-normalized insertion is a copy of the reference that follows it.
+fn mark_tandem(c: &mut Candidate, contig: &str, reference: &dyn RefSource) -> Result<()> {
+    let Some(seq) = &c.seq else {
+        return Ok(());
+    };
+    if c.start != c.end || seq.is_empty() || c.start < 0 {
+        return Ok(());
+    }
+    let to = c.start + seq.len() as i64;
+    if reference.fetch(contig, c.start as u64, to as u64)? == *seq {
+        c.duplicated = Some((c.start, to));
+        c.gap_seq = Some(Vec::new());
+    }
     Ok(())
 }
 
@@ -536,6 +589,80 @@ fn apply_filters(c: &mut Candidate, config: &Config) {
     if c.alt_support.is_some_and(|n| n < config.min_support) {
         c.filters.push("NoAltSupport");
     }
+    // Reads over a junction can be chimeras or come from a similar copy elsewhere, so a
+    // tandem duplication needs a second, independent kind of evidence: fragments facing away
+    // from each other across it, or more reads inside it than beside it.
+    if c.outward.is_some_and(|n| n < config.dup_min_outward)
+        && c.depth_ratio.is_none_or(|r| r < config.dup_min_depth_ratio)
+    {
+        c.filters.push("NoOutwardPairs");
+    }
+    // Mismapped reads can make both a junction and outward-facing pairs, as an insertion's do
+    // when they map to a similar copy nearby. They cannot add reads across the whole interval.
+    if c.depth_ratio
+        .is_some_and(|r| r < config.dup_flat_depth_ratio)
+    {
+        c.filters.push("FlatDepth");
+    }
+}
+
+/// True if a fragment with these outward-facing reads could lie across this junction.
+fn outward_supports(
+    p: &OutwardPair,
+    from: i64,
+    to: i64,
+    config: &Config,
+    library: &Library,
+) -> bool {
+    p.left + config.pair_overrun >= from
+        && p.right_end <= to + config.pair_overrun
+        && ((to - from - p.size(library.median)).abs() as f64) <= config.pe_z * library.sigma
+}
+
+/// Count what lines of evidence besides the junction's own reads a tandem duplication has. An
+/// interval shorter than a long fragment gives no outward-facing pairs to expect.
+fn weigh_tandem_evidence(
+    c: &mut Candidate,
+    pairs: &[OutwardPair],
+    depth: &Depth,
+    config: &Config,
+    library: &Library,
+) {
+    let Some((from, to)) = c.tandem() else {
+        return;
+    };
+    let reach = library.median + config.pe_z * library.sigma;
+    if ((to - from) as f64) < reach {
+        return;
+    }
+    let first = pairs.partition_point(|p| (p.tid, p.left) < (c.tid, from - config.pair_overrun));
+    let mut n = 0;
+    for p in &pairs[first..] {
+        if p.tid != c.tid || (p.left as f64) > from as f64 + reach {
+            break;
+        }
+        if outward_supports(p, from, to, config, library) {
+            c.add(p.frag, Source::Pair);
+            n += 1;
+        }
+    }
+    c.outward = Some(n);
+    c.depth_ratio = depth_ratio(depth, c.tid, from, to);
+}
+
+/// Reads inside an interval relative to those beside it. `None` where they cannot be compared:
+/// an interval or flank without whole bins of depth, or a side with no reads, as at a contig
+/// end or next to a gap in the assembly, where a low count does not mean low depth.
+fn depth_ratio(depth: &Depth, tid: i32, from: i64, to: i64) -> Option<f64> {
+    const MIN_BINS: i64 = 4;
+    let flank = to - from;
+    if flank < MIN_BINS * Depth::BIN {
+        return None;
+    }
+    let inside = depth.rate(tid, from, to)?;
+    let left = depth.rate(tid, from - flank, from)?;
+    let right = depth.rate(tid, to, to + flank)?;
+    (left > 0.0 && right > 0.0).then(|| inside / (0.5 * (left + right)))
 }
 
 /// The net size change of a junction: positive for a gain.
@@ -961,7 +1088,11 @@ fn merge_by_genotype(
                     && overlap * 2 > (w.end - w.start).max(other.end - other.start);
             }
             let (a, b) = (w.start.min(other.start), w.start.max(other.start));
-            b - a <= window || same_repeat(w.tid, a, b)
+            // A tandem duplication's evidence gathers at both ends of the copied interval.
+            let at_far_end = w
+                .tandem()
+                .is_some_and(|(_, to)| (to - other.start).abs() <= window);
+            b - a <= window || at_far_end || same_repeat(w.tid, a, b)
         });
         match absorbed {
             Some(m) => {
@@ -1069,6 +1200,11 @@ fn reject_contradicted_length(
     // A size below the reporting minimum stays known, so that it stays filtered.
     let n = net_change(c);
     if n < i64::from(config.min_sv_len) {
+        return;
+    }
+    // Fragments crossing either end of a long tandem copy have ordinary lengths whether or
+    // not it is there, so their lengths say nothing about its size.
+    if c.tandem().is_some() && n > config.span_reach {
         return;
     }
     let spans = spans_at(c.tid, c.start, c.end);
@@ -1206,10 +1342,37 @@ fn two_sided_insertions(
     used
 }
 
+/// Furthest a breakpoint moves through a repeat when normalized.
+const MAX_SHIFT: i64 = 5_000;
+
+/// How far left an insertion at `at` can move and still spell the same haplotype. Stopping
+/// inside a tandem copy would leave a place no read supports, so the bound is measured from
+/// beyond one whole copy.
+fn insertion_shift(seq: &[u8], at: i64, contig: &str, reference: &dyn RefSource) -> Result<i64> {
+    if seq.is_empty() {
+        return Ok(0);
+    }
+    let from = (at - MAX_SHIFT - seq.len() as i64).max(0);
+    let bases = reference.fetch(contig, from as u64, at.max(0) as u64)?;
+    let shift = bases
+        .iter()
+        .rev()
+        .zip(seq.iter().rev().cycle())
+        .take_while(|(a, b)| a == b)
+        .count();
+    Ok(shift as i64)
+}
+
+/// Give an insertion moved left by `shift` the bases it has at its new place.
+fn rotate_insertion(seq: &mut [u8], shift: i64) {
+    if !seq.is_empty() {
+        seq.rotate_right(shift as usize % seq.len());
+    }
+}
+
 /// Move a junction as far left as its bases allow, so that equivalent placements in
 /// a repeat become identical and cluster together.
 fn left_normalize(j: &mut Junction, contig: &str, reference: &dyn RefSource) -> Result<()> {
-    const MAX_SHIFT: i64 = 5_000;
     if j.inserted > 0 && j.seq.is_none() {
         return Ok(());
     }
@@ -1218,16 +1381,10 @@ fn left_normalize(j: &mut Junction, contig: &str, reference: &dyn RefSource) -> 
         if j.start != j.end || seq.is_empty() {
             return Ok(());
         }
-        let from = (j.start - MAX_SHIFT).max(0);
-        let bases = reference.fetch(contig, from as u64, j.start as u64)?;
-        for &b in bases.iter().rev() {
-            if b != *seq.last().expect("not empty") {
-                break;
-            }
-            seq.rotate_right(1);
-            j.start -= 1;
-            j.end -= 1;
-        }
+        let shift = insertion_shift(seq, j.start, contig, reference)?;
+        rotate_insertion(seq, shift);
+        j.start -= shift;
+        j.end -= shift;
         return Ok(());
     }
     let from = (j.start.min(j.end) - MAX_SHIFT).max(0);
@@ -1337,6 +1494,232 @@ mod tests {
             &Config::default(),
         );
         assert_eq!(out.len(), 2);
+    }
+
+    fn random_bases(n: usize, mut x: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(x >> 60) as usize & 3]
+            })
+            .collect()
+    }
+
+    fn outward_pair(left: i64, right: i64, frag: u32) -> OutwardPair {
+        OutwardPair {
+            tid: 0,
+            left,
+            left_end: left + 150,
+            right,
+            right_end: right + 150,
+            frag,
+        }
+    }
+
+    /// Pairs from a fragment of 350 across the junction of `[from, to)`.
+    fn pairs_across(from: i64, to: i64, n: u32) -> Vec<OutwardPair> {
+        (0..n)
+            .map(|i| {
+                // The fragment leaves `i` bases of its length to the right of the junction.
+                let part = 160 + i64::from(i) % 30;
+                outward_pair(from + part - 150, to - (350 - part), i + 100)
+            })
+            .collect()
+    }
+
+    fn tandem_candidate(from: i64, to: i64) -> Candidate {
+        let mut c = Candidate::new(Kind::Ins, 0, from, from);
+        c.precise = true;
+        c.duplicated = Some((from, to));
+        c.gap_seq = Some(Vec::new());
+        c.seq = Some(Vec::new());
+        c.inserted = Some((to - from) as u32);
+        c
+    }
+
+    #[test]
+    fn outward_pairs_support_only_a_junction_they_agree_with() {
+        let pairs = pairs_across(10_000, 30_000, 5);
+        let (config, library) = (Config::default(), lib());
+        let mut right = tandem_candidate(10_000, 30_000);
+        weigh_tandem_evidence(&mut right, &pairs, &Depth::default(), &config, &library);
+        assert_eq!(right.outward, Some(5));
+        assert_eq!(right.sources.get(&Source::Pair), Some(&5));
+        // A similar interval further along, or one much larger, has none of them.
+        for (from, to) in [(10_500, 30_500), (10_000, 31_000)] {
+            let mut wrong = tandem_candidate(from, to);
+            weigh_tandem_evidence(&mut wrong, &pairs, &Depth::default(), &config, &library);
+            assert_eq!(wrong.outward, Some(0));
+        }
+        // Too short to expect outward-facing pairs: nothing is asked of it.
+        let mut short = tandem_candidate(10_000, 10_300);
+        weigh_tandem_evidence(&mut short, &pairs, &Depth::default(), &config, &library);
+        assert_eq!(short.outward, None);
+    }
+
+    #[test]
+    fn a_long_tandem_call_needs_a_second_line_of_evidence() {
+        let config = Config::default();
+        let filtered = |outward: Option<u32>, depth: Option<f64>| {
+            let mut c = tandem_candidate(10_000, 30_000);
+            c.add(1, Source::Split);
+            c.add(2, Source::Split);
+            c.outward = outward;
+            c.depth_ratio = depth;
+            apply_filters(&mut c, &config);
+            c.filters.contains(&"NoOutwardPairs")
+        };
+        assert!(filtered(Some(0), None), "a junction alone");
+        assert!(filtered(Some(1), Some(1.0)), "one pair, flat depth");
+        assert!(!filtered(Some(2), None), "pairs");
+        assert!(!filtered(Some(0), Some(1.5)), "depth");
+        assert!(!filtered(None, None), "nothing is expected of a short copy");
+
+        let flat = |depth: Option<f64>| {
+            let mut c = tandem_candidate(10_000, 30_000);
+            c.add(1, Source::Split);
+            c.add(2, Source::Split);
+            c.outward = Some(9);
+            c.depth_ratio = depth;
+            apply_filters(&mut c, &config);
+            c.filters.contains(&"FlatDepth")
+        };
+        assert!(flat(Some(1.0)), "pairs do not outweigh flat depth");
+        assert!(!flat(Some(1.5)));
+        assert!(!flat(None), "depth that cannot be compared says nothing");
+    }
+
+    #[test]
+    fn a_lone_chimeric_pair_is_not_a_second_line_of_evidence() {
+        let (config, library) = (Config::default(), lib());
+        let mut c = tandem_candidate(10_000, 30_000);
+        c.add(1, Source::Split);
+        c.add(2, Source::Split);
+        weigh_tandem_evidence(
+            &mut c,
+            &pairs_across(10_000, 30_000, 1),
+            &Depth::default(),
+            &config,
+            &library,
+        );
+        assert_eq!(c.outward, Some(1));
+        apply_filters(&mut c, &config);
+        assert!(c.filters.contains(&"NoOutwardPairs"));
+    }
+
+    #[test]
+    fn depth_ratio_needs_reads_on_both_sides() {
+        let b = Depth::BIN;
+        let rate = |left: u32, inside: u32, right: u32| {
+            let mut d = Evidence::default().depth;
+            let mut add = |range: std::ops::Range<i64>, n: u32| {
+                for bin in range {
+                    for _ in 0..n {
+                        d.add_for_test(0, bin * b);
+                    }
+                }
+            };
+            add(0..20, left);
+            add(20..40, inside);
+            add(40..60, right);
+            depth_ratio(&d, 0, 20 * b, 40 * b)
+        };
+        assert_eq!(rate(10, 15, 10), Some(1.5));
+        assert_eq!(rate(10, 10, 10), Some(1.0));
+        // As where the sample runs out of reads past the interval: nothing to compare with.
+        assert_eq!(rate(10, 15, 0), None);
+        // Too short to measure.
+        let d = Depth::default();
+        assert_eq!(depth_ratio(&d, 0, 0, 3 * b), None);
+    }
+
+    #[test]
+    fn a_tandem_copy_of_any_length_has_one_place_at_the_start_of_the_interval() {
+        // Longer than any bound on moving through a repeat.
+        let seq = random_bases(60_000, 3);
+        let r = reference(&seq);
+        let contigs = vec![("c".to_owned(), 60_000)];
+        let mut j = junction(40_000, 20_000);
+        j.source = Source::Split;
+        let mut c = cluster_junctions(&[j], &Config::default()).remove(0);
+        resolve_duplicated_sequence(&mut c, &contigs, &r, &Config::default()).unwrap();
+        assert_eq!((c.start, c.end), (20_000, 20_000));
+        assert_eq!(c.tandem(), Some((20_000, 40_000)));
+        assert_eq!(c.seq.as_deref(), Some(&seq[20_000..40_000]));
+
+        // Spelled by an assembly as an insertion after the interval, it moves to the same place.
+        let mut a = Junction {
+            tid: 0,
+            start: 40_000,
+            end: 40_000,
+            inserted: 20_000,
+            seq: Some(seq[20_000..40_000].to_vec()),
+            source: Source::Assembly,
+            frag: 0,
+        };
+        left_normalize(&mut a, "c", &r).unwrap();
+        assert_eq!((a.start, a.end), (20_000, 20_000));
+        assert_eq!(a.seq.as_deref(), Some(&seq[20_000..40_000]));
+        let mut assembled = Candidate::new(Kind::Ins, 0, a.start, a.end);
+        assembled.seq = a.seq;
+        mark_tandem(&mut assembled, "c", &r).unwrap();
+        assert_eq!(assembled.tandem(), c.tandem());
+    }
+
+    #[test]
+    fn a_duplication_too_long_to_resolve_stays_untestable() {
+        let seq = random_bases(5_000, 7);
+        let config = Config {
+            max_allele_seq: 1_000,
+            ..Config::default()
+        };
+        let mut j = junction(4_000, 1_000);
+        j.source = Source::Split;
+        let mut c = cluster_junctions(&[j], &config).remove(0);
+        resolve_duplicated_sequence(
+            &mut c,
+            &vec![("c".to_owned(), 5_000)],
+            &reference(&seq),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(c.tandem(), None);
+        assert_eq!(c.seq, None);
+        assert_eq!((c.start, c.end), (4_000, 4_000));
+        apply_filters(&mut c, &config);
+        assert!(c.filters.contains(&"TooLong"));
+    }
+
+    #[test]
+    fn an_insertion_unlike_what_follows_it_is_not_a_tandem_copy() {
+        let seq = random_bases(5_000, 4);
+        let r = reference(&seq);
+        let mut c = Candidate::new(Kind::Ins, 0, 1_000, 1_000);
+        c.seq = Some(random_bases(300, 5));
+        mark_tandem(&mut c, "c", &r).unwrap();
+        assert_eq!(c.tandem(), None);
+    }
+
+    #[test]
+    fn duplicated_bases_with_more_between_the_copies_stay_after_the_interval() {
+        let mut c = Candidate::new(Kind::Ins, 0, 1_020, 1_020);
+        c.duplicated = Some((1_000, 1_020));
+        c.gap_seq = Some(b"ACGT".to_vec());
+        c.seq = Some(Vec::new());
+        assert_eq!(c.tandem(), None);
+        c.seq = None;
+        let seq = random_bases(2_000, 6);
+        resolve_duplicated_sequence(
+            &mut c,
+            &vec![("c".to_owned(), 2_000)],
+            &reference(&seq),
+            &Config::default(),
+        )
+        .unwrap();
+        assert_eq!(c.start, 1_020);
+        assert_eq!(c.seq.as_ref().unwrap().len(), 24);
     }
 
     #[test]

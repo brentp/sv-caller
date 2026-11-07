@@ -99,6 +99,76 @@ pub struct Pair {
     pub frag: FragId,
 }
 
+/// A pair facing away from each other, with the left read reversed and clear of the right
+/// one. A fragment over a tandem duplication's junction looks like this: its right read lies
+/// at the end of the copied interval and its left read at the start. Chimeric fragments look
+/// like this too, one at a time, so on its own a pair establishes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutwardPair {
+    pub tid: i32,
+    /// The left read's alignment.
+    pub left: i64,
+    pub left_end: i64,
+    /// The right read's alignment.
+    pub right: i64,
+    pub right_end: i64,
+    pub frag: FragId,
+}
+
+impl OutwardPair {
+    /// The copied interval's length, if this fragment has the library's usual length. A
+    /// fragment runs from the right read to the interval's end, then from its start to the
+    /// left read's end, so the distance between the reads is what it leaves out.
+    pub fn size(&self, median: f64) -> i64 {
+        median as i64 + self.right - self.left_end
+    }
+}
+
+/// Read starts per stretch of a contig, for comparing depth across long intervals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Depth(Vec<Vec<u32>>);
+
+impl Depth {
+    /// Bases per bin: short enough to fit in small events, long enough to count many reads.
+    pub const BIN: i64 = 512;
+
+    fn add(&mut self, tid: i32, pos: i64) {
+        let (Ok(t), Ok(p)) = (usize::try_from(tid), usize::try_from(pos / Self::BIN)) else {
+            return;
+        };
+        if self.0.len() <= t {
+            self.0.resize(t + 1, Vec::new());
+        }
+        let bins = &mut self.0[t];
+        if bins.len() <= p {
+            bins.resize(p + 1, 0);
+        }
+        bins[p] += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_for_test(&mut self, tid: i32, pos: i64) {
+        self.add(tid, pos);
+    }
+
+    /// Reads per bin over the whole bins inside `[from, to)`. `None` if it holds none.
+    pub fn rate(&self, tid: i32, from: i64, to: i64) -> Option<f64> {
+        let first = (from.max(0) + Self::BIN - 1) / Self::BIN;
+        let last = to / Self::BIN;
+        if first >= last {
+            return None;
+        }
+        let bins = usize::try_from(tid).ok().and_then(|t| self.0.get(t));
+        let total: u64 = (first..last)
+            .map(|b| {
+                bins.and_then(|v| v.get(b as usize))
+                    .map_or(0, |&n| u64::from(n))
+            })
+            .sum();
+        Some(total as f64 / (last - first) as f64)
+    }
+}
+
 /// The unclipped outer extent of a properly oriented fragment near signal, whatever its
 /// length. Such a fragment measures any event lying wholly between its ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +236,10 @@ pub struct Evidence {
     pub junctions: Vec<Junction>,
     pub clips: Vec<Clip>,
     pub pairs: Vec<Pair>,
+    /// Outward-facing pairs, in coordinate order.
+    pub outward: Vec<OutwardPair>,
+    /// Depth along each contig from reads with confident places.
+    pub depth: Depth,
     /// Outer extents of the fragments near signal, of any length.
     pub spans: Vec<Span>,
     /// In coordinate order, because records are scanned in coordinate order.
@@ -278,12 +352,14 @@ impl<'a> Extractor<'a> {
             return;
         }
         let frag = self.frag(&a.name);
+        self.evidence.depth.add(a.tid, a.pos);
         let signal = a.sa.is_some()
             || a.cigar.iter().any(|&(op, len)| {
                 (op == b'S' && len >= self.config.min_clip)
                     || (matches!(op, b'I' | b'D') && len >= self.config.min_sv_len)
             })
-            || (self.config.assemble && self.disagrees(a));
+            || (self.config.assemble && self.disagrees(a))
+            || self.faces_away(a);
         if self.config.assemble {
             self.keep_context(a, signal, frag);
         }
@@ -309,6 +385,30 @@ impl<'a> Extractor<'a> {
         let (left_explained, right_explained) = self.splits(a, frag);
         self.clips(a, frag, left_explained, right_explained);
         self.pair(a, frag);
+    }
+
+    /// Where a read's mate ends on the reference.
+    fn mate_end(&self, a: &Alignment) -> i64 {
+        let span = a.mate_cigar.as_deref().and_then(parse_cigar);
+        a.mate_pos + span.map_or(i64::from(self.library.read_len), |cigar| ref_span(&cigar))
+    }
+
+    /// Whether this read and its confidently placed mate form an outward-facing pair.
+    fn faces_away(&self, a: &Alignment) -> bool {
+        if !a.has(PAIRED)
+            || a.has(MATE_UNMAPPED)
+            || a.tid != a.mate_tid
+            || a.has(REVERSE) == a.has(MATE_REVERSE)
+            || a.mate_mapq.is_none_or(|q| q < self.config.min_mapq)
+        {
+            return false;
+        }
+        // Reads that overlap are a short fragment's ends, which also face away.
+        if a.has(REVERSE) {
+            a.ref_end() <= a.mate_pos
+        } else {
+            self.mate_end(a) <= a.pos
+        }
     }
 
     /// A read whose alignment shows more difference from the reference than sequencing
@@ -617,7 +717,18 @@ impl<'a> Extractor<'a> {
         }
         let fr = !a.has(REVERSE) && a.has(MATE_REVERSE);
         if a.tid != a.mate_tid || !fr {
-            self.evidence.diagnostics.other_topology_pairs += 1;
+            if a.has(REVERSE) && self.faces_away(a) {
+                self.evidence.outward.push(OutwardPair {
+                    tid: a.tid,
+                    left: a.pos,
+                    left_end: a.ref_end(),
+                    right: a.mate_pos,
+                    right_end: self.mate_end(a),
+                    frag,
+                });
+            } else {
+                self.evidence.diagnostics.other_topology_pairs += 1;
+            }
             return;
         }
         let span = a.tlen.abs();
@@ -770,6 +881,71 @@ mod tests {
             mate_pos: -1,
             ..Alignment::default()
         }
+    }
+
+    fn outward_record(name: &str, pos: i64, mate: i64, reverse: bool) -> Alignment {
+        let mut a = read(name, pos, "150M");
+        a.flags = PAIRED | if reverse { REVERSE } else { MATE_REVERSE };
+        a.mate_tid = 0;
+        a.mate_pos = mate;
+        a.mate_mapq = Some(60);
+        a.mate_cigar = Some("150M".to_owned());
+        a
+    }
+
+    #[test]
+    fn outward_pairs_are_kept_once_with_both_reads_as_signal() {
+        let e = extract(&[
+            outward_record("x", 1_000, 9_000, true),
+            outward_record("x", 9_000, 1_000, false),
+        ]);
+        assert_eq!(
+            e.outward,
+            vec![OutwardPair {
+                tid: 0,
+                left: 1_000,
+                left_end: 1_150,
+                right: 9_000,
+                right_end: 9_150,
+                frag: 0,
+            }]
+        );
+        assert_eq!(e.outward[0].size(350.0), 350 + 9_000 - 1_150);
+        assert_eq!(e.reads.len(), 2);
+        assert_eq!(e.diagnostics.other_topology_pairs, 0);
+    }
+
+    #[test]
+    fn overlapping_ends_of_a_short_fragment_are_not_outward_pairs() {
+        // The reverse read starts first only because the fragment is shorter than a read.
+        let e = extract(&[
+            outward_record("x", 1_000, 1_020, true),
+            outward_record("x", 1_020, 1_000, false),
+        ]);
+        assert!(e.outward.is_empty());
+        assert!(e.reads.is_empty());
+    }
+
+    #[test]
+    fn a_low_quality_mate_makes_no_outward_pair() {
+        let mut left = outward_record("x", 1_000, 9_000, true);
+        left.mate_mapq = Some(3);
+        assert!(extract(&[left]).outward.is_empty());
+    }
+
+    #[test]
+    fn depth_counts_whole_bins_only() {
+        let mut d = Depth::default();
+        let b = Depth::BIN;
+        for pos in [b, b + 1, 2 * b, 5 * b] {
+            d.add(0, pos);
+        }
+        assert_eq!(d.rate(0, b, 3 * b), Some(1.5));
+        // Part of a bin says nothing.
+        assert_eq!(d.rate(0, b + 1, 2 * b), None);
+        // Beyond anything seen, there were no reads.
+        assert_eq!(d.rate(0, 100 * b, 102 * b), Some(0.0));
+        assert_eq!(d.rate(3, 0, 2 * b), Some(0.0));
     }
 
     fn extract(records: &[Alignment]) -> Evidence {
@@ -977,9 +1153,9 @@ mod tests {
     #[test]
     fn other_orientations_are_counted_not_called() {
         let mut r = pair_read("a", 100, 900, 950, Some(60));
-        r.flags = PAIRED | FIRST | REVERSE;
+        r.flags = PAIRED | FIRST | REVERSE | MATE_REVERSE;
         let e = extract(&[r]);
-        assert!(e.pairs.is_empty());
+        assert!(e.pairs.is_empty() && e.outward.is_empty());
         assert_eq!(e.diagnostics.other_topology_pairs, 1);
     }
 

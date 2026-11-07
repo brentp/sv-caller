@@ -16,6 +16,8 @@ const HEADER: &str = "\
 ##INFO=<ID=AFIT_N,Number=1,Type=Integer,Description=\"Unique fragments credited by the chosen allele fit; advisory and method-dependent\">
 ##INFO=<ID=AFIT_PEN,Number=1,Type=Integer,Description=\"Raw allele-fit penalty sum; mismatch counts for ANCHORED, integer WFA score divided by four per supporting read for WFA methods\">
 ##INFO=<ID=AFIT_METHOD,Number=1,Type=String,Description=\"Allele-fit method: ANCHORED, ALLELE_WFA, or REPEAT_WFA; penalties may include both reads of a fragment\">
+##INFO=<ID=DUPEND,Number=1,Type=Integer,Description=\"Tandem duplication: the reference from POS+1 to this position is present twice in a row\">
+##INFO=<ID=DEPTH_RATIO,Number=1,Type=Float,Description=\"Depth across a long tandem duplication relative to its flanks\">
 ##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints are uncertain\">
 ##INFO=<ID=DV,Number=1,Type=Integer,Description=\"Unique supporting fragments\">
 ##INFO=<ID=SR,Number=1,Type=Integer,Description=\"Split-read observations\">
@@ -31,6 +33,8 @@ const HEADER: &str = "\
 ##FILTER=<ID=UnexplainedReads,Description=\"Nearby reads fit neither this allele, reference, nor supported local alternate hypotheses\">\n\
 ##FILTER=<ID=LowRepeatSpanEvidence,Description=\"Repeat candidate lacks the selected fragment-span evidence threshold\">\n\
 ##FILTER=<ID=TooLong,Description=\"Duplicated sequence is too long to treat as an insertion\">
+##FILTER=<ID=NoOutwardPairs,Description=\"A long tandem duplication has neither outward-facing pairs nor a gain in depth\">
+##FILTER=<ID=FlatDepth,Description=\"Depth across a long tandem duplication is no higher than beside it\">
 ##FILTER=<ID=GenotypeRef,Description=\"The likeliest diploid genotype at this locus is homozygous reference\">
 ##FILTER=<ID=LowGQ,Description=\"Too little confidence that this locus differs from the reference\">
 ##INFO=<ID=ALLELE_GQ,Number=1,Type=Float,Description=\"Phred probability that no haplotype carries this allele\">
@@ -181,6 +185,12 @@ fn record(i: usize, c: &SvCall, reference: &dyn RefSource) -> Result<String> {
     if let Some(l) = svlen {
         let _ = write!(info, ";SVLEN={l}");
     }
+    if let Some((_, to)) = c.duplicated {
+        let _ = write!(info, ";DUPEND={to}");
+    }
+    if let Some(ratio) = c.depth_ratio {
+        let _ = write!(info, ";DEPTH_RATIO={ratio:.3}");
+    }
     if !c.precise {
         info += ";IMPRECISE";
     }
@@ -242,6 +252,8 @@ mod tests {
             repeat_span_log_likelihood: None,
             alt_fit: None,
             genotype: None,
+            duplicated: None,
+            depth_ratio: None,
             filters: Vec::new(),
         };
         call.alt_fit = Some(crate::calling::AltFit {
@@ -284,6 +296,8 @@ mod tests {
             repeat_span_log_likelihood: None,
             alt_fit: None,
             genotype: None,
+            duplicated: None,
+            depth_ratio: None,
             filters: Vec::new(),
         };
         let fields = |c: &SvCall| {
@@ -332,6 +346,8 @@ mod tests {
             repeat_span_log_likelihood: None,
             alt_fit: None,
             genotype: None,
+            duplicated: None,
+            depth_ratio: None,
             filters: Vec::new(),
         };
         let text = record(0, &call, &reference).unwrap();

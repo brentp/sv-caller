@@ -218,19 +218,32 @@ struct Allele<'a> {
     start: i64,
     end: i64,
     seq: &'a [u8],
+    /// A tandem copy of this reference interval, in place of `seq`.
+    tandem: Option<(i64, i64)>,
 }
 
 fn allele_of(c: &Candidate) -> Option<Allele<'_>> {
+    let tandem = c.tandem();
+    if let Some((from, _)) = tandem {
+        return Some(Allele {
+            start: from,
+            end: from,
+            seq: &[],
+            tandem,
+        });
+    }
     match (c.kind, &c.seq) {
         (Kind::Del, None) => Some(Allele {
             start: c.start,
             end: c.end,
             seq: &[],
+            tandem,
         }),
         (Kind::Del | Kind::Ins, Some(s)) => Some(Allele {
             start: c.start,
             end: c.end,
             seq: s,
+            tandem,
         }),
         _ => None,
     }
@@ -253,7 +266,11 @@ impl Pieces {
     ) -> Result<Self> {
         let mut around: Vec<(i64, i64)> = alleles
             .iter()
-            .flat_map(|a| [a.start, a.end])
+            .flat_map(|a| {
+                // A read crossing a tandem copy's junction aligns at either of its ends.
+                let (first, last) = a.tandem.unwrap_or((a.start, a.end));
+                [first, last]
+            })
             .map(|at| ((at - pad).max(0), at + pad))
             .collect();
         around.sort_unstable();
@@ -328,6 +345,13 @@ impl Pieces {
             seq: Vec::new(),
             jumps: Vec::new(),
         };
+        // The reference up to the interval's end, then again from its start: long tandem
+        // copies need no bases of their middle, which no read here can reach.
+        if let Some((from, to)) = allele.tandem {
+            self.emit(i64::MIN, to, &mut hap);
+            self.emit(from, i64::MAX, &mut hap);
+            return hap;
+        }
         self.emit(i64::MIN, allele.start, &mut hap);
         hap.seq.extend_from_slice(allele.seq);
         self.emit(allele.end, i64::MAX, &mut hap);
@@ -841,6 +865,7 @@ mod tests {
             start: 1_000,
             end: 9_000,
             seq: b"",
+            tandem: None,
         };
         let pieces = Pieces::new(&[a], "c", &r, 200, 150).unwrap();
         let reference = pieces.reference();
@@ -856,6 +881,35 @@ mod tests {
         assert!(alternate.jumps.is_empty());
         assert_eq!(alternate.seq[..200], seq[800..1000]);
         assert_eq!(alternate.seq[200..], seq[9000..9200]);
+    }
+
+    #[test]
+    fn a_tandem_haplotype_joins_the_interval_end_to_its_start() {
+        let seq = random(30_000, 14);
+        let r = MemoryRef(HashMap::from([("c".to_owned(), seq.clone())]));
+        let a = Allele {
+            start: 8_000,
+            end: 8_000,
+            seq: b"",
+            tandem: Some((8_000, 20_000)),
+        };
+        let pieces = Pieces::new(&[a], "c", &r, 200, 150).unwrap();
+        assert_eq!(pieces.spans, vec![(7_800, 8_200), (19_800, 20_200)]);
+        let hap = pieces.alternate(&a);
+        // Left flank and interval start, end of the interval, its start again, then its end
+        // and the right flank.
+        assert_eq!(hap.seq.len(), 400 + 150 + 200 + 200 + 150 + 400);
+        assert_eq!(
+            hap.seq[550..950],
+            [&seq[19_800..20_000], &seq[8_000..8_200]].concat()
+        );
+        // A fragment over the junction has its length on this haplotype, with nothing
+        // between its reads, and reads either side of it are the interval's length apart.
+        assert_eq!(hap.distance(800, 900), 100);
+        assert_eq!(hap.distance(100, 800), 700 + 12_000 - 400 - 150);
+        // A fragment whose reads lie on the two ends of the interval only fits here.
+        let reference = pieces.reference();
+        assert_eq!(reference.distance(100, 700), 600 + 12_000 - 400 - 150);
     }
 
     /// Sample both reads of evenly placed fragments from a haplotype.
