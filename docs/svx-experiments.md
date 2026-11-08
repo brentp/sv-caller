@@ -2238,3 +2238,54 @@ the existing global visit budget can still remove true paths. Whole caller times
 were 149.57 s and 115.94 s at roughly 544/563 MiB RSS on the shared machine;
 historical v36 chr19 was about 95 s. Timing is not a controlled overhead estimate,
 but the added CPU cost is material and both full calls remain under three minutes.
+
+## Round of 2026-11-08 (third): four concurrent precision experiments
+
+All experiments started from the same committed v36. Read threading is adopted
+as v37; the other implementations remain on their isolated branches. No combined
+configuration was tested. Each experiment froze its structural rule before the
+held-out aggregate evaluation; no repeated small parameter sweep was performed.
+
+Panel comparison: cells are truth events found / false comparison calls / precision.
+Strict denominators are 566 (chr19 sets 4) and 160 (chr20 wide); location-aware
+denominators are 570 and 161. Precision uses comparison calls, not truth events.
+
+| Experiment | chr19 strict | chr19 location | chr20 strict (held out) | chr20 location (held out) |
+|---|---|---|---|---|
+| v36 baseline | 106 / 10 / 90.29% | 117 / 7 / 93.20% | 33 / 3 / 91.18% | 34 / 3 / 91.18% |
+| Matched-background competition | 105 / 9 / 91.09% | 116 / 6 / 94.06% | 33 / 2 / 93.94% | 34 / 2 / 93.94% |
+| Independent-fragment validation | 96 / 5 / 94.51% | 105 / 2 / 97.80% | 29 / 3 / 90.32% | 30 / 3 / 90.32% |
+| Read threading (adopted) | 117 / 7 / 93.75% | 125 / 6 / 94.64% | 40 / 2 / 95.00% | 42 / 1 / 97.50% |
+| Multi-k pooling only | 98 / 10 / 90.10% | 107 / 7 / 93.07% | 38 / 4 / 90.24% | 39 / 3 / 92.68% |
+| Multi-k with stability filter | 96 / 4 / 95.70% | 102 / 3 / 96.77% | 28 / 1 / 96.55% | 28 / 1 / 96.55% |
+| Manta | 77 / 8 / 90.00% | 104 / 3 / 96.77% | 35 / 1 / 96.77% | 43 / 0 / 100.00% |
+
+- [Matched backgrounds](experiment-ablate.md): adding no-SV haplotypes that retain
+  nearby sample indels removes some false calls. Whole chr19 loses one true event
+  for two fewer strict false calls; chr20 loses two for three fewer false calls.
+  Added competitors can take per-read support from an SV even when its diploid
+  pair still wins unchanged. This inconsistency merits a genotype-coherent
+  support model rather than a stronger threshold. Rejected implementation
+  `8e945a3`, report `3871f8e` on `t3/matched-background-ablation`.
+- [Independent validation](experiment-holdout.md): reciprocal half-fragment
+  assembly rejects weak alleles but also loses true alleles through half-depth
+  graph disconnection and selection instability. Held-out false calls do not
+  decrease. No whole run after the negative panel. Rejected implementation and
+  audit script `f4d78e1` on `t3/holdout-fragment-validation`.
+- [Read threading](experiment-thread.md): preserving ordered repeat entry/exit
+  sequence prevents unsupported competitors and improves search. Whole results,
+  miss funnels, runtime, Manta-only counts and losses are in the v37 section above.
+- [Multi-k](experiment-multik.md): pooling discovers some missing alleles but adds
+  competitors that remove support from true calls. Cross-k recurrence rejects
+  genuine long-k-only rescues. One structural correction made event equivalence
+  consistent; the negative first and final builds are both documented. No whole
+  run after the negative panel. Rejected implementation and audit script
+  `cd3700d` on `t3/multik-allele-pooling`.
+
+The next structural lead is coherent event support under the diploid model:
+multiple experiments expose unchanged winning alleles losing support when
+unselected haplotypes are added. Another is distinguishing true path rejection
+from search-budget starvation in the read-thread losses. Neither follow-up has
+been implemented in this round. Long-repeat expansion sizing and the remaining
+Manta precision gap remain open; v37 is a measured improvement, not completion
+of the broader recall/precision goal.
