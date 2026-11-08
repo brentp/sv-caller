@@ -59,7 +59,6 @@ has 17 windows and 160 truth events, held out.
 | v22 | Visit cap 16 instead of 6 (rejected) | 79 | 8 | 90.0% | | | |
 | v23 | SV events also offered on substitution-only backgrounds (no change) | 83 | 10 | 88.4% | 28 | 3 | 90.0% |
 | v24 | Mismapping rate 0.005 instead of 0.02 | 89 | 13 | 86.2% | 30 | 2 | 93.3% |
-
 | v25 | No per-step cost in path search (rejected: mixed) | 88 | 14 | 85.1% | 31 | 2 | 93.5% |
 | v26 | Support and contradiction counted only across an allele's junctions | 90 | 11 | 88.2% | 30 | 3 | 90.3% |
 | v27 | Read start position term in haplotype likelihood (rejected) | 92 | 13 | 86.6% | 29 | 4 | 87.5% |
@@ -73,6 +72,70 @@ has 17 windows and 160 truth events, held out.
 | t2 | k-mer visit cap scaled to the array's copies (rejected) | 85 | 10 | 88.5% | | | |
 | t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | | | |
 | t4 | `--hap-prior 5` (no change to insertions; one more DEL 50-99 TR) | 91 | 11 | 88.3% | | | |
+| v34 | v33 plus mobile-element calls needing an aligned 5' end and a poly-A 3' end (mei2) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
+| d1 | Alleles read off reads with unique anchors, offered as haplotypes (rejected: no TP, one FP) | 104 | 15 | 85.8% | | | |
+| d2 | Unique-anchor jumps of reads added to direct deletion support (rejected: no TP, 7 FP) | 104 | 21 | 81.3% | | | |
+| d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% | | | |
+
+## Deletions in tandem repeats (d1 to d3, 2026-11-07)
+
+Deletions of 50 to 299 bp inside tandem repeats are 128 truth events on chr19 sets 4 (77
+at 50 to 99 bp, 51 at 100 to 299 bp). svx at v32 finds 33 (26 and 7). Each of the 101
+missed DEL-in-TR positions on sets 4 (95 of them at 50 to 299 bp) was run through
+`SVX_DEBUG` and classified by where it is lost, using the final VCF of the same run and
+the debug log:
+
+| Where the event is lost | Misses (all DEL TR) |
+|---|---:|
+| A call of the right size and place exists, filtered (LowSupport in 25, Small alone in 3, Unbridged alone in 1) | 29 |
+| No assembled window covers the position (no run of clips with three fragments) | 22 |
+| Assembled locus, right-size deletion not among the candidate haplotypes | 27 |
+| Right-size haplotype offered, not in the chosen pair | 7 |
+| Window longer than 3 kb, so skipped | 7 |
+| Window found, no path besides the reference | 4 |
+| Paths found, none with an SV-sized event, or no unique k | 4 |
+| Right-size call passed, not matched (one) | 1 |
+
+By array length (TRF span of the truth event's repeat), the misses are mostly in long
+arrays. For the 95 deletions of 50 to 299 bp: 4 lie in arrays of 151 bp or less, 10 in 152
+to 300 bp, 54 in 301 to 1,000 bp, and 27 in more than 1,000 bp. The matched 33 are 7, 14,
+7 and 5 in the same classes.
+
+What the debug output shows:
+
+- **Long-array deletions have no read-determined copy number.** A 64 bp deletion at
+  3,332,268 lies in an 830 bp CCTT array. A 64 bp jump shows in a 0.9 kb check window
+  (11 reads with unique flanks, from variants inside the array), but the 1 kb locus window
+  yields no 64 bp read allele. At 2,817,871 (57 bp in a 700 bp array) all six paths found
+  are deletions of 658 to 773 bp; raising the expansion limit from 20,000 to 200,000 left
+  the same 1,225 paths, so the search is not budget-limited and the right size is absent
+  from the graph.
+- **At the absent-haplotype loci the only candidates are paths**, which skip copies of
+  the array, as in the insertion analysis above.
+- **Filtered calls at the right place and size** are mostly LowSupport, with fewer
+  fragments than the depth-scaled minimum. Reads that span the junction do not add to
+  them (d2).
+
+Rejected:
+
+- **d1, alleles read off reads.** A read with unique 21-mer anchors on two diagonals of the
+  window gives its own bases between them as an allele, offered as a haplotype when two or
+  more reads carry it. Calls are unchanged except for one FP. At 56,098,636 (77 bp) the
+  allele is read from 16 reads, and the pair is chosen, but no read counts as allele
+  support: a 124 bp haplotype elsewhere in the same periodic array fits the same reads, so
+  the carriers of this event do not beat every non-carrier by one nat.
+- **d2, jump support.** The same jumps added to the fragments of direct deletions whose
+  left junction lies in the repeat and whose size matches within 2 bp. 95 calls change
+  support, mostly by one or two fragments, and none of the truth events converts; seven
+  more false positives pass, in a VNTR at 34.39 Mb and elsewhere (for example a 312 bp
+  deletion at 18,591,346 and a 540 bp deletion at 1,517,049).
+- **d3, smallest k.** Where no k makes all windows' k-mers unique, the smallest k whose
+  two end k-mers are unique, instead of the largest. Loses 6 DEL TR truth events (5 at 50
+  to 99 bp, 1 at 100 to 299 bp) and adds 6 FP.
+
+Not run: chr20 wide and whole chromosomes. No change was carried forward. The change that
+could reach the absent class needs the copy number of a long array, which these reads do
+not give (see the rejected VNTR sizing above).
 
 Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
 Manta's 112 and 9 (91.9%).
@@ -160,6 +223,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr20 | Manta | 136 | 9 | 17.0% | 93.2% | | |
 | chr19 | svx v32 (mobile elements, join) | 175 | 34 | 17.8% | 82.5% | 93 s | 0.5 GB |
 | chr20 | svx v32 | 146 | 24 | 18.2% | 85.5% | 76 s | 0.6 GB |
+| chr19 | svx v34 (depth test, mobile-element 3' end) | 175 | 29 | 17.8% | 84.7% | 119 s | 0.5 GB |
+| chr20 | svx v34 | 145 | 22 | 18.1% | 86.4% | 79 s | 0.6 GB |
 | chr19 | svx v33 (depth test) | 175 | 32 | 17.8% | 83.3% | 127 s | 0.5 GB |
 | chr20 | svx v33 | 146 | 24 | 18.2% | 85.5% | 96 s | 0.6 GB |
 
@@ -488,6 +553,44 @@ was measured as a filter on the whole-chromosome calls:
   above the reference. The class is therefore a candidate-generation problem: the right
   copy number is not among the haplotypes, and reads inside the array do not identify it
   (see t1). Filters on what the chosen allele already has cannot correct that.
+
+## Paralog check on whole chr19 false positives (para, 2026-11-07, rejected)
+
+Hypothesis: confident-looking assembled deletions with no truth nearby (580809, 38065863,
+1499253, 54490655, the 21564730 cluster) come from a paralogous copy whose sequence carries the
+event, so the sample is unchanged here. Tested on the 143 PASS deletions of v32 on whole chr19
+(23 false positives, 109 true positives among them), with no change to the caller.
+
+- **Junction elsewhere.** The 100 bp ALT junction (50 bp each side of the event) was screened
+  for exact 25-mers over all of hs38DH (a single 75 s pass), and diagonal-consistent hits were
+  scored by ungapped identity against the reference window. Away from the locus (2 kb or more,
+  or another contig), identity at least 0.95 occurred for 2 of 23 false positives and 3 of 109
+  true positives; at least 0.90, for 3 of 23 and 8 of 109. Within 2 kb, at least 0.95 occurred
+  for 4 of 23 and 17 of 109. Repeat-derived junctions match elsewhere in true and false calls
+  alike.
+- **The named cases.** 580809: the best far identity is 0.69, so the ALT junction is not
+  elsewhere. Its 24 supporting reads have placement MAPQ mostly 20 to 60, and all 60 reads with
+  an XA tag place their alternatives in the same 10 kb bin, which is the local array. The
+  reference holds two near-identical copies of a 46 bp unit there (two bases apart), and
+  REFR is 0 because no read spans the array. This is a tandem-array case (see Open classes).
+  38065863: best far identity 0.79. 1499253: 0.85, with a 48 bp exact match on chr6 inside a
+  repeat. 54490655: 0.99 to `chr19_GL949752v1_alt`, an alternate scaffold of this region, but
+  0.80 to the primary locus. That is an alternate haplotype in the reference, not a paralog,
+  and it is noted for the truth question rather than as a filter.
+- **Read placement.** Each call's supporting fragments were tagged by their best placement
+  MAPQ (gap observations, assembled alleles). At a cut of 20, the threshold for pairs and
+  splits, no panel call had at least half its support below 20, and on whole chr19 one false
+  positive did (no true positive did). At a cut of 60 (any MAPQ below
+  the maximum), 3 false positives and 3 true positives had at least half their support so
+  placed. Neither cut separates the classes, so no MAPQ rule was added.
+- **XA targets.** Among breakpoint reads with XA tags, the most common alternative 10 kb bin
+  holds most of them for most false and true calls alike, and it is usually the call's own
+  bin (local repeat copies), so XA does not name a distant paralog.
+
+Tools were scratch scripts (k-mer screen over the reference, junction identity, read
+statistics); no production code changed. A genome-wide screen costs about 75 s per pass
+whatever the number of queries, so a paralog check would need a precomputed index to be
+usable inside a call. That is not justified by these numbers.
 
 ## Open classes
 
