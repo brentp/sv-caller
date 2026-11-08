@@ -38,6 +38,8 @@ pub struct AsmParams {
     /// Lowest chance a read comes from somewhere other than the locus. A read's own chance
     /// is its MAPQ's, never below this (see `LocusRead::mismap`).
     pub mismap: f64,
+    /// Preserve read order across a repeat's entry and exit during graph search.
+    pub read_threads: bool,
 }
 
 /// Phred quality given to a base whose BAM record has none (0xFF).
@@ -99,6 +101,8 @@ pub struct AsmCounts {
     pub paths: u64,
     pub joins: u64,
     pub events: u64,
+    pub thread_checks: u64,
+    pub thread_pruned: u64,
 }
 
 /// Loci from signal positions: runs of signals with gaps under `signal_gap`, with enough
@@ -165,8 +169,96 @@ fn spell(nodes: &[Node], mut at: u32, first: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Read occurrences keep their offsets, rather than just contributing k-mer counts.
+/// Only repeat merges are threaded: ordinary SNP bubbles are left to genotyping.
+struct ReadThreads<'a> {
+    reads: &'a [LocusRead],
+    occurrences: FxHashMap<&'a [u8], Vec<(usize, usize)>>,
+    merges: FxHashSet<Vec<u8>>,
+    max_read: usize,
+}
+
+impl<'a> ReadThreads<'a> {
+    fn new(reads: &'a [LocusRead], window: &[u8], k: usize, weight: &impl Fn(&[u8]) -> f64) -> Self {
+        let mut occurrences: FxHashMap<&[u8], Vec<(usize, usize)>> = FxHashMap::default();
+        let mut repeated: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        for w in window.windows(k) {
+            if !seen.insert(w) {
+                repeated.insert(w.to_vec());
+            }
+        }
+        for (r, read) in reads.iter().enumerate() {
+            seen.clear();
+            for (i, w) in read.seq.windows(k).enumerate() {
+                if w.contains(&b'N') {
+                    continue;
+                }
+                occurrences.entry(w).or_default().push((r, i));
+                if !seen.insert(w) {
+                    repeated.insert(w.to_vec());
+                }
+            }
+        }
+        let merges = repeated.into_iter().filter(|w| {
+            let mut prev = w.clone();
+            prev[1..].copy_from_slice(&w[..k - 1]);
+            b"ACGT".iter().filter(|&&b| {
+                prev[0] = b;
+                weight(&prev) > 0.0
+            }).count() > 1
+        }).collect();
+        Self { reads, occurrences, merges, max_read: reads.iter().map(|r| r.seq.len()).max().unwrap_or(0) }
+    }
+
+    /// At a fork, link its choice to each reachable repeat-entry decision. A read must
+    /// contain the entire ordered entry-to-exit sequence, which can be much longer than
+    /// k. If no read reaches an exit from this history, it is uninformative: keep the
+    /// ambiguity rather than imposing a bound on SV length or reference displacement.
+    fn allowed(&self, nodes: &[Node], mut at: u32, source: &[u8], k: usize) -> ([bool; 4], usize) {
+        let mut suffix = Vec::new();
+        while nodes[at as usize].parent != u32::MAX && suffix.len() < self.max_read {
+            suffix.push(nodes[at as usize].base);
+            at = nodes[at as usize].parent;
+        }
+        if suffix.len() < self.max_read {
+            suffix.extend(source.iter().rev().take(self.max_read - suffix.len()));
+        }
+        suffix.reverse();
+        let mut allowed = [true; 4];
+        let mut checks = 0;
+        for (entry, w) in suffix.windows(k).enumerate().skip(1) {
+            if !self.merges.contains(w) {
+                continue;
+            }
+            // Include the base preceding the merge, so entry and exit are linked.
+            let context = &suffix[entry - 1..];
+            let mut bases = [false; 4];
+            if let Some(hits) = self.occurrences.get(&context[..k]) {
+                for &(r, start) in hits {
+                    let seq = &self.reads[r].seq;
+                    let end = start + context.len();
+                    if end < seq.len() && &seq[start..end] == context {
+                        if let Some(b) = b"ACGT".iter().position(|&b| b == seq[end]) {
+                            bases[b] = true;
+                        }
+                    }
+                }
+            }
+            if bases.iter().any(|&b| b) {
+                checks += 1;
+                for b in 0..4 {
+                    allowed[b] &= bases[b];
+                }
+            }
+        }
+        (allowed, checks)
+    }
+}
+
 /// Best-supported paths from the window's first k-mer to its last.
-fn paths(counts: &FxHashMap<&[u8], u32>, window: &[u8], k: usize, p: &AsmParams) -> Vec<Vec<u8>> {
+fn paths(counts: &FxHashMap<&[u8], u32>, window: &[u8], k: usize, p: &AsmParams,
+         reads: &[LocusRead], stats: &mut AsmCounts) -> Vec<Vec<u8>> {
     let source = &window[..k];
     let target = &window[window.len() - k..];
     let reference: FxHashSet<&[u8]> = window.windows(k).collect();
@@ -180,6 +272,7 @@ fn paths(counts: &FxHashMap<&[u8], u32>, window: &[u8], k: usize, p: &AsmParams)
             0.0
         }
     };
+    let threads = p.read_threads.then(|| ReadThreads::new(reads, window, k, &weight));
     let max_len = window.len() + p.max_gain;
     let mut nodes = vec![Node { parent: u32::MAX, base: 0, len: k as u32 }];
     let mut heap: BinaryHeap<(Reverse<u64>, u32, Vec<u8>)> = BinaryHeap::new();
@@ -222,8 +315,19 @@ fn paths(counts: &FxHashMap<&[u8], u32>, window: &[u8], k: usize, p: &AsmParams)
         if total <= 0.0 {
             continue;
         }
-        for (b, w) in next {
+        let allowed = if next.iter().filter(|n| n.1 > 0.0).count() > 1 {
+            threads.as_ref().map(|t| {
+                let (allowed, checks) = t.allowed(&nodes, at, source, k);
+                stats.thread_checks += checks as u64;
+                allowed
+            }).unwrap_or([true; 4])
+        } else { [true; 4] };
+        for (i, (b, w)) in next.into_iter().enumerate() {
             if w <= 0.0 {
+                continue;
+            }
+            if !allowed[i] {
+                stats.thread_pruned += 1;
                 continue;
             }
             buf[k - 1] = b;
@@ -618,7 +722,7 @@ pub fn assemble(
     let mut haps: Vec<Vec<u8>> = vec![window.to_vec()];
     // Overlap of each haplotype that joins clipped sequence, where its bridge is read.
     let mut joins: Vec<Option<(usize, usize)>> = vec![None];
-    for path in paths(&kmers, window, k, p) {
+    for path in paths(&kmers, window, k, p, reads, counts) {
         if !haps.contains(&path) {
             haps.push(path);
             joins.push(None);
@@ -897,6 +1001,7 @@ mod tests {
             hap_prior: 10.0,
             min_read_mapq: 10,
             mismap: 0.02,
+            read_threads: true,
         }
     }
 
@@ -909,6 +1014,62 @@ mod tests {
                 LocusRead { qual: vec![30; seq.len()], mismap: 0.005, seq, frag: frag0 + i as u64, pos: s as i64, clip: None }
             })
             .collect()
+    }
+
+    fn graph_paths(reads: &[LocusRead], window: &[u8], threaded: bool) -> (Vec<Vec<u8>>, AsmCounts) {
+        let k = 25;
+        let mut kmers = FxHashMap::default();
+        for r in reads {
+            for w in r.seq.windows(k) {
+                *kmers.entry(w).or_default() += 1;
+            }
+        }
+        let mut p = params();
+        p.read_threads = threaded;
+        p.max_visits = 32;
+        p.max_paths = 32;
+        let mut stats = AsmCounts::default();
+        (paths(&kmers, window, k, &p, reads, &mut stats), stats)
+    }
+
+    #[test]
+    fn read_threads_reject_repeat_copy_switch_but_keep_spanning_deletion() {
+        let (left, repeat, middle, right) = (random(100, 17), random(50, 23), random(80, 29), random(100, 31));
+        let window = [&left[..], &repeat, &middle, &repeat, &right].concat();
+        let deletion = [&left[..], &repeat, &right].concat();
+        let reads = tile(&window, 2, 0);
+        let (baseline, _) = graph_paths(&reads, &window, false);
+        assert!(baseline.contains(&deletion), "sequence-only graph should permit the chimeric deletion");
+        let (threaded, stats) = graph_paths(&reads, &window, true);
+        assert!(threaded.contains(&window));
+        assert!(!threaded.contains(&deletion));
+        assert!(stats.thread_pruned > 0);
+        // A genuine SV has the same large reference jump, but a read now links the
+        // repeat entrance with the alternate exit. It must remain traversable.
+        let mut mixed = reads;
+        mixed.extend(tile(&deletion, 2, 1000));
+        let (threaded, _) = graph_paths(&mixed, &window, true);
+        assert!(threaded.contains(&window));
+        assert!(threaded.contains(&deletion));
+    }
+
+    #[test]
+    fn read_threads_keep_spanning_insertion_and_unresolved_long_repeat() {
+        let (left, repeat, middle, right) = (random(100, 17), random(50, 23), random(30, 29), random(100, 31));
+        let window = [&left[..], &repeat, &middle, &repeat, &right].concat();
+        let insertion = [&left[..], &repeat, &middle, &repeat, &middle, &repeat, &right].concat();
+        let mut reads = tile(&window, 2, 0);
+        reads.extend(tile(&insertion, 2, 1000));
+        let (threaded, _) = graph_paths(&reads, &window, true);
+        assert!(threaded.contains(&insertion));
+
+        // No read spans this repeat. Lack of a thread is uncertainty, not evidence
+        // against an SV: do not turn the read length into a maximum permitted jump.
+        let repeat = random(140, 41);
+        let window = [&left[..], &repeat, &middle, &repeat, &right].concat();
+        let deletion = [&left[..], &repeat, &right].concat();
+        let (threaded, _) = graph_paths(&tile(&window, 2, 0), &window, true);
+        assert!(threaded.contains(&deletion));
     }
 
     #[test]

@@ -1,0 +1,653 @@
+{
+  "svx-v36.chr19.sets4": {
+    "truth": 570,
+    "strict": {
+      "found": 106,
+      "fp": 10,
+      "recall": 0.18596491228070175,
+      "precision": 0.9029126213592233
+    },
+    "location": {
+      "found": 117,
+      "fp": 7,
+      "recall": 0.20526315789473684,
+      "precision": 0.9320388349514563,
+      "ins_wrong_length_moved": 3,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 96
+    },
+    "strict_bench": {
+      "TP-base": 106,
+      "TP-comp": 93,
+      "FP": 10,
+      "FN": 460,
+      "base cnt": 566,
+      "precision": 0.9029126213592233,
+      "recall": 0.1872791519434629
+    },
+    "categories": {
+      "none": 179,
+      "filtered:LowSupport": 177,
+      "no-allele": 25,
+      "one-end": 44,
+      "filtered:Small": 5,
+      "strict": 106,
+      "filtered:Unbridged": 10,
+      "wrong-length": 5,
+      "wrong-type": 8,
+      "ins-location": 11
+    }
+  },
+  "thread-v1.chr19.sets4": {
+    "truth": 570,
+    "strict": {
+      "found": 117,
+      "fp": 7,
+      "recall": 0.20526315789473684,
+      "precision": 0.9375
+    },
+    "location": {
+      "found": 125,
+      "fp": 6,
+      "recall": 0.21929824561403508,
+      "precision": 0.9464285714285714,
+      "ins_wrong_length_moved": 1,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 106
+    },
+    "strict_bench": {
+      "TP-base": 117,
+      "TP-comp": 105,
+      "FP": 7,
+      "FN": 449,
+      "base cnt": 566,
+      "precision": 0.9375,
+      "recall": 0.2067137809187279
+    },
+    "categories": {
+      "none": 184,
+      "filtered:LowSupport": 160,
+      "no-allele": 26,
+      "one-end": 48,
+      "filtered:Small": 5,
+      "strict": 117,
+      "filtered:Unbridged": 10,
+      "wrong-length": 4,
+      "wrong-type": 7,
+      "ins-location": 8,
+      "filtered:LowAlleleFraction": 1
+    }
+  },
+  "manta.chr19.sets4": {
+    "truth": 570,
+    "strict": {
+      "found": 77,
+      "fp": 8,
+      "recall": 0.13508771929824562,
+      "precision": 0.9
+    },
+    "location": {
+      "found": 104,
+      "fp": 3,
+      "recall": 0.1824561403508772,
+      "precision": 0.967741935483871,
+      "ins_wrong_length_moved": 5,
+      "unknown_ins_tp": 13,
+      "unknown_ins_fp": 0,
+      "TP-comp": 90
+    },
+    "strict_bench": {
+      "TP-base": 77,
+      "TP-comp": 72,
+      "FP": 8,
+      "FN": 489,
+      "base cnt": 566,
+      "precision": 0.9,
+      "recall": 0.13604240282685512
+    },
+    "categories": {
+      "none": 442,
+      "strict": 77,
+      "wrong-length": 2,
+      "filtered:SampleFT": 14,
+      "wrong-type": 4,
+      "ins-location": 27,
+      "filtered:MaxMQ0Frac": 1,
+      "filtered:MaxDepth": 3
+    }
+  },
+  "deltas.chr19.sets4": {
+    "strict": {
+      "gained": 13,
+      "lost": 2,
+      "manta_missed": 13,
+      "v36_manta_missed": 16,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 3
+    },
+    "location": {
+      "gained": 14,
+      "lost": 6,
+      "manta_missed": 33,
+      "v36_manta_missed": 35,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 2
+    }
+  },
+  "call_deltas.chr19.sets4": {
+    "old_records": 4673,
+    "new_records": 4648,
+    "changed_keys": 315,
+    "added": 94,
+    "removed": 119,
+    "changed_pass_keys": 32
+  },
+  "runtime.thread-v1.chr19.sets4": {
+    "windows": 33,
+    "sum_wall_s": 114.5,
+    "max_rss_kib": 75660,
+    "checks": 51482,
+    "pruned": 17118
+  },
+  "runtime.thread-off.chr19.sets4": {
+    "windows": 33,
+    "sum_wall_s": 80.21,
+    "max_rss_kib": 74728,
+    "checks": 0,
+    "pruned": 0
+  },
+  "runtime.svx-v36.chr19.sets4": {
+    "windows": 33,
+    "sum_wall_s": 70.89,
+    "max_rss_kib": 75644,
+    "checks": 0,
+    "pruned": 0
+  },
+  "svx-v36.chr20.wide": {
+    "truth": 161,
+    "strict": {
+      "found": 33,
+      "fp": 3,
+      "recall": 0.20496894409937888,
+      "precision": 0.9117647058823529
+    },
+    "location": {
+      "found": 34,
+      "fp": 3,
+      "recall": 0.2111801242236025,
+      "precision": 0.9117647058823529,
+      "ins_wrong_length_moved": 0,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 31
+    },
+    "strict_bench": {
+      "TP-base": 33,
+      "TP-comp": 31,
+      "FP": 3,
+      "FN": 127,
+      "base cnt": 160,
+      "precision": 0.9117647058823529,
+      "recall": 0.20625
+    },
+    "categories": {
+      "none": 47,
+      "filtered:LowSupport": 40,
+      "wrong-type": 6,
+      "strict": 33,
+      "one-end": 10,
+      "filtered:Small": 3,
+      "no-allele": 9,
+      "filtered:Unbridged": 12,
+      "ins-location": 1
+    }
+  },
+  "thread-v1.chr20.wide": {
+    "truth": 161,
+    "strict": {
+      "found": 40,
+      "fp": 2,
+      "recall": 0.2484472049689441,
+      "precision": 0.95
+    },
+    "location": {
+      "found": 42,
+      "fp": 1,
+      "recall": 0.2608695652173913,
+      "precision": 0.975,
+      "ins_wrong_length_moved": 1,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 39
+    },
+    "strict_bench": {
+      "TP-base": 40,
+      "TP-comp": 38,
+      "FP": 2,
+      "FN": 120,
+      "base cnt": 160,
+      "precision": 0.95,
+      "recall": 0.25
+    },
+    "categories": {
+      "none": 30,
+      "filtered:LowSupport": 31,
+      "wrong-type": 8,
+      "strict": 40,
+      "one-end": 18,
+      "no-allele": 17,
+      "filtered:Small": 3,
+      "filtered:Unbridged": 10,
+      "ins-location": 2,
+      "wrong-length": 2
+    }
+  },
+  "manta.chr20.wide": {
+    "truth": 161,
+    "strict": {
+      "found": 35,
+      "fp": 1,
+      "recall": 0.21739130434782608,
+      "precision": 0.967741935483871
+    },
+    "location": {
+      "found": 43,
+      "fp": 0,
+      "recall": 0.2670807453416149,
+      "precision": 1.0,
+      "ins_wrong_length_moved": 1,
+      "unknown_ins_tp": 6,
+      "unknown_ins_fp": 0,
+      "TP-comp": 37
+    },
+    "strict_bench": {
+      "TP-base": 35,
+      "TP-comp": 30,
+      "FP": 1,
+      "FN": 125,
+      "base cnt": 160,
+      "precision": 0.967741935483871,
+      "recall": 0.21875
+    },
+    "categories": {
+      "none": 107,
+      "wrong-type": 3,
+      "strict": 35,
+      "filtered:SampleFT": 6,
+      "ins-location": 8,
+      "filtered:MaxDepth": 1,
+      "filtered:MinQUAL": 1
+    }
+  },
+  "deltas.chr20.wide": {
+    "strict": {
+      "gained": 8,
+      "lost": 1,
+      "manta_missed": 13,
+      "v36_manta_missed": 15,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 2
+    },
+    "location": {
+      "gained": 10,
+      "lost": 2,
+      "manta_missed": 21,
+      "v36_manta_missed": 23,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 2
+    }
+  },
+  "call_deltas.chr20.wide": {
+    "old_records": 1525,
+    "new_records": 1527,
+    "changed_keys": 123,
+    "added": 49,
+    "removed": 47,
+    "changed_pass_keys": 17
+  },
+  "runtime.thread-v1.chr20.wide": {
+    "windows": 18,
+    "sum_wall_s": 56.23,
+    "max_rss_kib": 71428,
+    "checks": 19196,
+    "pruned": 6321
+  },
+  "runtime.thread-off.chr20.wide": {
+    "windows": 18,
+    "sum_wall_s": 32.76,
+    "max_rss_kib": 70456,
+    "checks": 0,
+    "pruned": 0
+  },
+  "runtime.svx-v36.chr20.wide": {
+    "windows": 18,
+    "sum_wall_s": 31.04,
+    "max_rss_kib": 70584,
+    "checks": 0,
+    "pruned": 0
+  },
+  "svx-v36.whole.chr19": {
+    "truth": 986,
+    "strict": {
+      "found": 177,
+      "fp": 26,
+      "recall": 0.1795131845841785,
+      "precision": 0.8631578947368421
+    },
+    "location": {
+      "found": 195,
+      "fp": 21,
+      "recall": 0.19776876267748478,
+      "precision": 0.8894736842105263,
+      "ins_wrong_length_moved": 5,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 169
+    },
+    "strict_bench": {
+      "TP-base": 177,
+      "TP-comp": 164,
+      "FP": 26,
+      "FN": 805,
+      "base cnt": 982,
+      "precision": 0.8631578947368421,
+      "recall": 0.18024439918533605
+    },
+    "categories": {
+      "strict": 177,
+      "wrong-length": 19,
+      "wrong-type": 26,
+      "no-allele": 42,
+      "filtered:LowSupport": 306,
+      "none": 316,
+      "one-end": 63,
+      "ins-location": 18,
+      "filtered:Small": 8,
+      "filtered:Unbridged": 11
+    }
+  },
+  "thread-v1.whole.chr19": {
+    "truth": 986,
+    "strict": {
+      "found": 197,
+      "fp": 26,
+      "recall": 0.1997971602434077,
+      "precision": 0.875
+    },
+    "location": {
+      "found": 212,
+      "fp": 22,
+      "recall": 0.2150101419878296,
+      "precision": 0.8942307692307693,
+      "ins_wrong_length_moved": 4,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 186
+    },
+    "strict_bench": {
+      "TP-base": 197,
+      "TP-comp": 182,
+      "FP": 26,
+      "FN": 785,
+      "base cnt": 982,
+      "precision": 0.875,
+      "recall": 0.20061099796334012
+    },
+    "categories": {
+      "strict": 197,
+      "wrong-length": 14,
+      "wrong-type": 23,
+      "no-allele": 49,
+      "filtered:LowSupport": 269,
+      "none": 331,
+      "one-end": 66,
+      "ins-location": 15,
+      "filtered:Small": 9,
+      "filtered:Unbridged": 12,
+      "filtered:LowAlleleFraction": 1
+    }
+  },
+  "manta.whole.chr19": {
+    "truth": 986,
+    "strict": {
+      "found": 138,
+      "fp": 16,
+      "recall": 0.13995943204868155,
+      "precision": 0.8904109589041096
+    },
+    "location": {
+      "found": 191,
+      "fp": 9,
+      "recall": 0.19371196754563894,
+      "precision": 0.9447852760736196,
+      "ins_wrong_length_moved": 7,
+      "unknown_ins_tp": 17,
+      "unknown_ins_fp": 0,
+      "TP-comp": 154
+    },
+    "strict_bench": {
+      "TP-base": 138,
+      "TP-comp": 130,
+      "FP": 16,
+      "FN": 844,
+      "base cnt": 982,
+      "precision": 0.8904109589041096,
+      "recall": 0.14052953156822812
+    },
+    "categories": {
+      "wrong-length": 13,
+      "strict": 138,
+      "wrong-type": 15,
+      "none": 734,
+      "filtered:SampleFT": 22,
+      "ins-location": 53,
+      "filtered:MaxDepth": 10,
+      "filtered:MaxMQ0Frac": 1
+    }
+  },
+  "deltas.whole.chr19": {
+    "strict": {
+      "gained": 24,
+      "lost": 4,
+      "manta_missed": 29,
+      "v36_manta_missed": 37,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 8
+    },
+    "location": {
+      "gained": 26,
+      "lost": 9,
+      "manta_missed": 67,
+      "v36_manta_missed": 75,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 8
+    }
+  },
+  "call_deltas.whole.chr19": {
+    "old_records": 7579,
+    "new_records": 7517,
+    "changed_keys": 559,
+    "added": 159,
+    "removed": 221,
+    "changed_pass_keys": 65
+  },
+  "runtime.thread-v1.whole.chr19": {
+    "wall_s": 149.57,
+    "max_rss_kib": 556848,
+    "checks": 82037,
+    "pruned": 28305
+  },
+  "svx-v36.whole.chr20": {
+    "truth": 804,
+    "strict": {
+      "found": 149,
+      "fp": 23,
+      "recall": 0.1853233830845771,
+      "precision": 0.8614457831325302
+    },
+    "location": {
+      "found": 158,
+      "fp": 16,
+      "recall": 0.19651741293532338,
+      "precision": 0.9036144578313253,
+      "ins_wrong_length_moved": 7,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 150
+    },
+    "strict_bench": {
+      "TP-base": 149,
+      "TP-comp": 143,
+      "FP": 23,
+      "FN": 653,
+      "base cnt": 802,
+      "precision": 0.8614457831325302,
+      "recall": 0.185785536159601
+    },
+    "categories": {
+      "none": 245,
+      "wrong-length": 11,
+      "filtered:LowSupport": 249,
+      "strict": 149,
+      "wrong-type": 25,
+      "one-end": 32,
+      "filtered:Small": 20,
+      "ins-location": 9,
+      "filtered:Unbridged": 25,
+      "no-allele": 39
+    }
+  },
+  "thread-v1.whole.chr20": {
+    "truth": 804,
+    "strict": {
+      "found": 168,
+      "fp": 24,
+      "recall": 0.208955223880597,
+      "precision": 0.8702702702702703
+    },
+    "location": {
+      "found": 177,
+      "fp": 17,
+      "recall": 0.22014925373134328,
+      "precision": 0.9081081081081082,
+      "ins_wrong_length_moved": 7,
+      "unknown_ins_tp": 0,
+      "unknown_ins_fp": 0,
+      "TP-comp": 168
+    },
+    "strict_bench": {
+      "TP-base": 168,
+      "TP-comp": 161,
+      "FP": 24,
+      "FN": 634,
+      "base cnt": 802,
+      "precision": 0.8702702702702703,
+      "recall": 0.20947630922693267
+    },
+    "categories": {
+      "none": 214,
+      "wrong-length": 12,
+      "filtered:LowSupport": 222,
+      "strict": 168,
+      "ins-location": 9,
+      "wrong-type": 22,
+      "one-end": 50,
+      "no-allele": 59,
+      "filtered:Small": 25,
+      "filtered:Unbridged": 22,
+      "filtered:LowAlleleFraction": 1
+    }
+  },
+  "manta.whole.chr20": {
+    "truth": 804,
+    "strict": {
+      "found": 136,
+      "fp": 9,
+      "recall": 0.1691542288557214,
+      "precision": 0.9318181818181818
+    },
+    "location": {
+      "found": 170,
+      "fp": 3,
+      "recall": 0.21144278606965175,
+      "precision": 0.9794520547945206,
+      "ins_wrong_length_moved": 6,
+      "unknown_ins_tp": 14,
+      "unknown_ins_fp": 0,
+      "TP-comp": 143
+    },
+    "strict_bench": {
+      "TP-base": 136,
+      "TP-comp": 123,
+      "FP": 9,
+      "FN": 666,
+      "base cnt": 802,
+      "precision": 0.9318181818181818,
+      "recall": 0.16957605985037408
+    },
+    "categories": {
+      "none": 586,
+      "strict": 136,
+      "filtered:MinQUAL": 6,
+      "wrong-type": 8,
+      "ins-location": 34,
+      "filtered:SampleFT": 18,
+      "filtered:MaxDepth": 9,
+      "wrong-length": 7
+    }
+  },
+  "deltas.whole.chr20": {
+    "strict": {
+      "gained": 21,
+      "lost": 2,
+      "manta_missed": 37,
+      "v36_manta_missed": 44,
+      "new_manta_misses": 0,
+      "recovered_manta_misses": 7
+    },
+    "location": {
+      "gained": 24,
+      "lost": 5,
+      "manta_missed": 70,
+      "v36_manta_missed": 75,
+      "new_manta_misses": 2,
+      "recovered_manta_misses": 7
+    }
+  },
+  "call_deltas.whole.chr20": {
+    "old_records": 5682,
+    "new_records": 5640,
+    "changed_keys": 529,
+    "added": 173,
+    "removed": 215,
+    "changed_pass_keys": 66
+  },
+  "runtime.thread-v1.whole.chr20": {
+    "wall_s": 115.94,
+    "max_rss_kib": 576136,
+    "checks": 62795,
+    "pruned": 20792
+  },
+  "commands": {
+    "thread-v1": {
+      "binary": "/home/brentp/.t3/worktrees/sv-caller/t3-46a4d453/target/release/svx",
+      "flags": [],
+      "sha256": "002663a58fc9184943d770332b3c433f838e5e98f48e9e9c2a1f41b7cf6b82cf"
+    },
+    "thread-off": {
+      "binary": "/home/brentp/.t3/worktrees/sv-caller/t3-46a4d453/target/release/svx",
+      "flags": [
+        "--no-read-threads"
+      ],
+      "sha256": "002663a58fc9184943d770332b3c433f838e5e98f48e9e9c2a1f41b7cf6b82cf"
+    },
+    "svx-v36": {
+      "binary": "/home/brentp/src/sv-caller/.sv-harness/realpanel/bin/svx-v36",
+      "flags": [],
+      "sha256": "08431acd16334fed06feee267156fc9e868c63dbf23289eb2c359ea0d34ac481"
+    }
+  },
+  "preserved_binary_sha256": "002663a58fc9184943d770332b3c433f838e5e98f48e9e9c2a1f41b7cf6b82cf"
+}

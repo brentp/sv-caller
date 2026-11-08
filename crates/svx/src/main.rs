@@ -52,6 +52,9 @@ enum Command {
         /// Skip local assembly.
         #[arg(long)]
         no_assembly: bool,
+        /// Disable repeat entry/exit read threading (restore v36 assembly).
+        #[arg(long)]
+        no_read_threads: bool,
         /// Lowest MAPQ of a read used in local assembly.
         #[arg(long, default_value_t = 10)]
         min_read_mapq: u8,
@@ -385,6 +388,7 @@ fn main() -> std::io::Result<()> {
         min_len,
         min_gap,
         no_assembly,
+        no_read_threads,
         min_read_mapq,
         mismap,
         min_allele_fraction,
@@ -450,6 +454,7 @@ fn main() -> std::io::Result<()> {
         hap_prior,
         min_read_mapq,
         mismap,
+        read_threads: !no_read_threads,
     };
     let mut indexed = bam::io::indexed_reader::Builder::default().build_from_path(&bam_path)?;
     let sam_header = indexed.read_header()?;
@@ -524,6 +529,10 @@ fn main() -> std::io::Result<()> {
         asm_counts.joins,
         asm_counts.events,
     );
+    if asm_params.read_threads {
+        eprintln!("read threading: {} coherent entry/exit checks, {} extensions pruned",
+                  asm_counts.thread_checks, asm_counts.thread_pruned);
+    }
     calls.sort_by_key(|c| (c.tid, c.start, c.end));
     breakends.sort_by_key(|b| (b.tid, b.pos));
     let mut w = BufWriter::new(File::create(&out)?);
