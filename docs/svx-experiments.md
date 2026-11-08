@@ -79,6 +79,7 @@ has 17 windows and 160 truth events, held out.
 | cal1 | Calibrated quality (logistic, 15 features, fitted on chr19) as a final filter (rejected, see below) | 64 | 2 | 96.7% | 18 | 0 | 100% |
 | g1 | Read placement by banded gapped alignment (section below; no call changed, rejected) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
 | g2 | g1 with a one-base gap costing one edit (no call changed, rejected) | 104 | 10 | 90.1% | | | |
+| size | Read margin of assembled tandem-repeat sizes against their repeat-unit neighbours as a filter (rejected; code not merged, branch worktree-agent-a6f73e11e698288b3) | 97 | 9 | 90.5% | 32 | 2 | 93.8% |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -748,6 +749,105 @@ pair choice on these panels is not decided by reads with small indels. The false
 come from read-level indel scoring; the open class stays the candidate-generation one
 described above.
 
+## Size identifiability of assembled tandem-repeat events (size, 2026-11-07)
+
+The wrong-allele false positives (trc) are assembled events in tandem repeats whose size
+the reads do not establish: 18 of the 29 whole-chr19 false positives at v34. Earlier
+filters used the chosen allele's own features (SPAN, BRIDGE, depth), which did not separate
+them. This asks whether the reads prefer the chosen size to the sizes next to it.
+
+**Method** (`asm.rs`, `size_neighbours`, `SIZEQ` in the VCF):
+
+- Each assembled event whose reference span lies in a repeat of at least 20 bp has the
+  period `p` of that repeat (`call::repeat_unit`, the widest repeat containing either end).
+- Neighbours are the chosen haplotype with 1 to 4 units of `p` bases copied in or removed
+  beside the event, on the side with more of the repeat. The unit is copied from the
+  adjacent sequence. Periodicity is not required: the first version demanded it and
+  rejected every neighbour of the degenerate VNTR at 6,995,489, leaving only the no-event
+  haplotype.
+- Every read is placed on each neighbour with the existing ungapped placement and
+  mismapping rate, and the chosen pair's read likelihood (no haplotype prior) is compared
+  with the same pair with the event's haplotype replaced. `SIZEQ` is the chosen minus the
+  best neighbour, in nats. Negative means the reads prefer a neighbour.
+- Filter `SizeUnresolved` when `SIZEQ` is below 1 nat per supporting fragment, the per-read
+  margin the support rule uses, applied as an average. This threshold was written down
+  before any whole-chromosome `SIZEQ` was read.
+
+**Deviation: the no-event haplotype is not a size neighbour.** Against no event, the margin
+is the presence evidence that QUAL already reports (6,995,489: 85 nats, QUAL 326). It would
+make the size test pass every strongly supported event. The no-event haplotype is kept in
+the debug output (`SVX_DEBUG`) only.
+
+**Range.** A 16-unit range gave the same margins as 4 units for every whole-chr19 call
+checked (the best neighbour is always within 4 units), so the range is not the limit.
+
+**Whole chr19, record run** (no filter; the 80 assembled tandem-repeat calls with `SIZEQ`:
+62 matched to truth, 18 false). Margin per supporting fragment:
+
+| Margin (nats per fragment) | True | False |
+|---|---:|---:|
+| below 0 | 1 | 1 |
+| exactly 0 | 0 | 2 |
+| 0 to 1 | 4 | 2 |
+| 1 to 2 | 6 | 2 |
+| 2 to 3 | 11 | 4 |
+| 3 and above | 40 | 7 |
+
+The two exact zeros are calls whose reads fit the chosen size and its nearest neighbour
+equally, so the reads do not test the size at all. False calls sit throughout the range,
+including the brief's examples: 816,345 (DEL 93, truth INS 243) at 3.5 per fragment,
+58,258,423 (DEL 60, truth DEL 105) at 2.9, and 6,995,489 (INS 81) at 13.8. Reads inside a
+long array fit every copy number equally (t1). Several true sizes lie beyond a 4-unit range
+(336 bp from 816,345's call), and the 16-unit range gave no different margin. The margin
+tracks how exactly the reads' sequence matches the allele's junction in its repeat, which a
+wrong-size allele can match too.
+
+**Results** (final build; sets 4 and chr20 wide through `real-panel.py`, whole chromosomes
+through truvari with the same settings as the brief):
+
+| Build | chr19 sets 4 TP | FP | Precision | chr20 wide TP | FP | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| v34 | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
+| size, filter off (default) | 104 | 10 | 90.1% | not run | | |
+| size, filter at 1 nat per fragment | 97 | 9 | 90.5% | 32 | 2 | 93.8% |
+
+Whole chromosomes, raw bench lane, GIAB settings as in the brief:
+
+| Build | chr19 TP-base | FP | Precision | Recall | chr20 TP-base | FP | Precision | Recall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| v34 | 175 | 29 | 84.7% | 17.8% | 145 | 22 | 86.4% | 18.1% |
+| size, filter off (default) | 175 | 29 | 84.7% | 17.8% | not run | | | |
+| size, filter at 1 nat per fragment | 168 | 24 | 86.6% | 17.1% | 141 | 18 | 88.3% | 17.6% |
+| Manta | 138 | 16 | 89.0% | | 136 | 9 | 93.2% | |
+
+The filter removes 5 of the 62 true and 5 of the 18 false tandem-repeat calls on chr19
+(8% of true calls). The 5 true calls matched 7 truth records (TP-base 175 to 168), since
+two of them matched two records each. On chr20 it removes 4 true calls, which matched 4
+truth records (TP-base 145 to 141), and 4 false calls. Precision rises about two points on both
+contigs, but recall falls about 3% relative and F1 falls slightly (0.294 to 0.286 on chr19,
+0.299 to 0.293 on chr20). The removed calls are about half false, against 85% precision
+overall, so the filter is a trade rather than a gain. Precision with recall kept, the
+brief's bar, is not met.
+
+**Decision.** Rejected. The filter removes about as many true as false calls, so the code
+(the neighbour scoring, `SIZEQ`, and an opt-in `--min-size-margin`) was not merged; it is on
+branch `worktree-agent-a6f73e11e698288b3`, commit `20a06d6`. With the filter off it gave calls
+identical to v34 (whole chr19 175 TP, 29 FP), at 109 to 126 s for whole chr19 against 117 s.
+
+Measured and not adopted:
+
+- **Margin of 0 or below** (no size preferred, or a neighbour preferred). On whole chr19
+  this would remove 1 true and 3 false calls (two of the false ones at exactly 0). It was
+  not fixed beforehand, and it has not been checked on chr20. It is recorded here, not
+  adopted.
+- **First build** (strict periodicity, and the no-event haplotype as a neighbour, with the
+  same 1-nat rule). On sets 4 its filter gave 98 TP and 9 FP, and its record run gave 104
+  and 10. The design was changed after that run for the two reasons below, not for its
+  calls; the threshold was not changed. Strict periodicity rejected every neighbour of the
+  degenerate VNTR at 6,995,489, so its margin was the no-event comparison (85 nats).
+- **No-event neighbour.** Replaced by presence evidence (see Deviation above).
+- **Wider range** (16 units). Same margins; not kept.
+
 ## Open classes
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
@@ -759,7 +859,9 @@ described above.
   BAMs, so mate-based evidence still waits for a whole-genome BAM.
 - Wrong-sized alleles in VNTRs next to real events, which are most of the remaining false
   positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
-  for most of them, but also for 5 true events.
+  for most of them, but also for 5 true events. Reads do not identify the size against
+  repeat-unit neighbours either (see the size section): a wrong size matches its own
+  junction as well as a right one does.
 - Expansions of perfect short repeats, which a k-mer graph cannot spell.
 - Pair-only deletions sized from the median insert (one at 753 bp against 1,127 bp truth;
   its pairs form two populations, see the depth section).
