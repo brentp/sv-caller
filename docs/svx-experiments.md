@@ -1113,3 +1113,89 @@ with no length at all). svx has breakpoint evidence at 75 missed events that it 
 reports: one end only at 45, both ends without an allele at 30. Another 181 have a
 LowSupport record nearby, mostly single split reads or thinly supported assembled alleles.
 
+
+## Unique k-mers as read evidence (kmer, 2026-11-08, rejected: no change)
+
+Question: do sequences the reference lacks, carried by reads, support a call whatever the
+reads' placement? For each candidate of at least 50 bp on whole chr19 (3,875 deletions and
+insertions of 50 bp to 30 kb; 158 PASS true and 31 PASS false, labelled by truvari with
+`--no-passonly` on the v34 candidate set, as in the calibration section; the pass-only
+summary has 29 false positives, the difference being matching among all candidates), the ALT haplotype
+is the reference with 60 bp of flank each side and the event. Its k-mers that span a junction
+(`ALT_J`), and for insertions the k-mers inside the insert (`ALT_I`), are unique when absent
+from the whole chr19 (count 0, both strands). REF k-mers spanning the reference breakpoints
+and absent from the ALT (`REF_J`) are unique when they occur once in chr19. Fragments (read
+names) in the window of the event plus 1 kb each side carry them, any MAPQ, soft clips and
+unmapped mates included. Counts are from `kcount`, a one-pass canonical k-mer counter over
+the contig, and from `samtools view` SEQ. Scratch scripts are outside the repository.
+
+**Distribution, PASS calls (k = 31; 158 TP, 31 FP).** Classes by unique junction k-mers and
+fragments carrying them (`fAJ`):
+
+| Class | TP | FP |
+|---|---:|---:|
+| No unique junction k-mer (repeat-equivalent junctions) | 27 | 8 |
+| Unique, no fragment | 25 | 6 |
+| 1 to 4 fragments | 0 | 2 |
+| 5 or more fragments | 106 | 15 |
+
+By type. Deletions: TP 119, FP 26; `fAJ` of at least 5 for 70 TP and 11 FP. Insertions: TP
+39, FP 5; `fAJ` of at least 5 for 36 TP and 4 FP. Cutting `fAJ` at 5 keeps 106 of 158 TP
+and 15 of 31 FP (precision 87.6% against 83.6%). Cutting at 15 keeps 73 TP and 7 FP. At
+k = 25 the cut at 5 keeps 96 TP and 12 FP.
+
+**Completeness.** The share of a call's unique junction k-mers seen in at least one read.
+Median 1.00 for TP (131 with unique junction k-mers) against 0.29 for FP (23). The FP
+side separates, but TP with incomplete junctions are not rare: among calls with unique
+junction k-mers, a cut at 0.5 removes 15 FP and 38 TP, and a cut at 0.9 removes 15 FP and 49 TP. Most of those TP have a breakpoint
+a few bases from the reads' junction, in a repeat (for example the 311 bp call at 51,273,153:
+its clipped reads place the right junction at 51,273,448, 16 bp before the call's end).
+Truvari still matches such calls, so an exact-junction test removes true calls that the
+score counts.
+
+**Allele balance** `fAJ / (fAJ + fRJ)` (REF junction-unique fragments as the other side).
+TP and FP both fill the low and high buckets: below 0.1, TP 27 and FP 11; 0.3 to 0.7, TP
+43 and FP 7; 0.9 and above, TP 50 and FP 6.
+
+**Recall test (oracle sequence, not a caller change).** The 803 chr19 truth events of at
+least 50 bp that svx v35 misses (`FN`, matched by position to truvari's FN file), built from
+their own truth sequence, against 175 truth events it finds (`TP-base`), and against 1,500
+random deletions of 50 to 1,000 bp in the confident BED, at least 2 kb from any truth event
+(the null):
+
+| Group | n | Unique junction k-mer | 1+ fragments | 5+ fragments |
+|---|---:|---:|---:|---:|
+| Truth, missed by svx | 803 | 589 | 533 | 467 (58%) |
+| Truth, found by svx | 175 | 141 | 129 | 127 (73%) |
+| Random deletions (null) | 1,500 | 1,500 | 40 | 1 (0.07%) |
+
+Missed truth by type: insertions 412 of 579 at 5+ fragments (480 with unique junction k-mers,
+86% of those); deletions 55 of 224 (109 with unique junction k-mers, 50% of those). Most
+missed deletions have no unique junction k-mer, which is the tandem-repeat class. The truth
+sequences are used here as the oracle; a caller cannot know them, so this shows that the
+reads carry the missed alleles, not that they can be found.
+
+**Why it is not a filter.** With 15 of 31 PASS false calls (48%) carrying 5 or more
+fragments with their own junction k-mers, presence in the reads does not separate true from
+false calls. A false call whose allele is in the sample (a wrong representation of a nearby
+real event, or a truth event matched by size and position) has the same reads as a true call.
+Read placement, which the current support rule uses, catches that distinction no worse than
+these k-mers do. The brief's expectation that wrong-size tandem-repeat calls have few unique
+k-mers holds only weakly: 14 of 31 PASS false calls have no unique junction k-mer or no
+fragment with one, against 52 of 158 true calls.
+
+Rejected (none changed the calls; nothing committed):
+- Replacing read-placement support with `fAJ` at 1, 5 or 15 (precision 86.2%, 87.6%, 91.2%
+  against 83.6%; loses 52, 52 and 85 TP, respectively).
+- Completeness at 0.5 or 0.9 as a PASS filter (loses 38 or 49 TP for 15 FP).
+- k = 25 in place of 31 (cut at 5 keeps 96 TP and 12 FP).
+- A rescue of filtered calls with `fAJ` of at least 5 (39 TP against 69 FP among filtered
+  labelled candidates; precision 36%, too low to add).
+- A rule that requires unique k-mers before a call may pass. That would remove 27 TP for 8
+  FP, and an event with no unique sequence should not pass on k-mers alone.
+
+**Open:** the recall result is an upper bound from oracle sequence. A test that finds the
+junctions without the truth (for example the unexplained clip piles already written as
+`<BRK>` records, using their consensus junction sequence, which is the other lane's
+insertion class) would show how much of this reaches a call. Chr20 and whole-chromosome
+scoring were not run, since no caller change was made.
