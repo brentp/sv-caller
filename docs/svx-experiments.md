@@ -1199,3 +1199,77 @@ junctions without the truth (for example the unexplained clip piles already writ
 `<BRK>` records, using their consensus junction sequence, which is the other lane's
 insertion class) would show how much of this reaches a call. Chr20 and whole-chromosome
 scoring were not run, since no caller change was made.
+
+## Insertions of unknown length from clip piles (uins, 2026-11-08, rejected)
+
+Question: which features separate a real insertion's `<BRK>` pile from noise, and can a pile
+that passes emit a PASS symbolic `<INS>` without SVLEN (counted by the location-aware score,
+ignored by Truvari strict), with the clipped sequence on each side in INFO?
+
+**Piles.** Of the 1,504 `<BRK>` records on chr19 sets 4 (clip piles with at least the
+depth-scaled support, not explained by a call), 72 lie in a truth insertion's window, 11 in
+a deletion's, and 1,421 in neither. Clip sequences were taken from the slices, MAPQ 20 or
+more, clips of 10 bp or more. Per side, agreement is the number of reads sharing the most
+common 12-mer within 30 bp of the clip junction (offset-tolerant, since aligners move a
+junction within repeats). Anchored unmapped mates are unmapped reads whose mate is mapped,
+within 400 bp. Allele fraction at a junction is clipped reads (clip of 10 bp or more, within
+3 bp) over clipped plus reads aligned 10 bp each side through it.
+
+| Feature (per pile) | Truth insertion piles (72) | Other piles (1,421) |
+|---|---:|---:|
+| Median agreement, right / left | 2 / 3 | 1 / 1 |
+| Both sides agree on 3 or more reads | 21% | 6% |
+| 3 or more anchored unmapped mates | 35% | 9% |
+| Allele fraction at 0.25 or more (stronger side) | 64% | 39% |
+| Mean clip quality 26 or more | 58% | 20% |
+| Low-complexity consensus (half or more of 20-mer windows) | 19% | 36% |
+
+Novelty of the consensus against the reference (exact 20-mers, within 1 kb and within 10 kb)
+does not separate them: most piles are novel in both. Of 59 both-sided consensus sequences
+that met a 3-read agreement, 14 matched an ALT, random or unplaced contig of hs38DH, with no
+difference by label. Single rules are weak. Both sides agreeing on 3 or more reads keeps 15
+truth piles and 89 others (14%); 8 or more on both keeps 6 and 4 (60%). No single feature or
+pair reaches the 93% precision that a new call needs: each added false call needs about 13
+true calls on sets 4 to leave location-aware precision unchanged.
+
+**Rule (R1), chosen by search on chr19.** A grid of 4,800 combinations of the features above
+(both sides, stronger side, anchored mates, allele fraction, quality) on the chr19 piles
+found 2,669 with no false pile. R1 was the one with the most truth piles and no false pile
+among simple, round thresholds: both sides at least 2 reads, the stronger side at least 3,
+at least 2 anchored mates, allele fraction at least 0.4, mean clip quality at least 24. It
+keeps 10 truth piles and no others on chr19 sets 4 (Python screen; the Rust build keeps 9).
+Its neighbours are not all clean: 1 anchored mate instead of 2 adds 4 false piles, and quality
+20 adds 2. This is a fitted rule, so it had to meet the held-out contig.
+
+**Build (uins-v1).** The rule is in `call::insertion_piles`, run on the piles that
+`breakends` reports, after the calls are merged. Clips of 10 bp or more and anchored
+unmapped mates are collected in `scan.rs`. Calls are PASS `<INS>` without SVLEN, with
+`LEFT_SVINSSEQ` (clipped sequence of reads aligned up to the breakpoint) and
+`RIGHT_SVINSSEQ` (clipped sequence of reads aligned from it), `SUPPORT`, `REFR`, and genotype
+from clipped against through reads. No filter was changed. Code: branch
+`uins-insertion-piles`, commit fc26671, not merged.
+
+| Build | chr19 sets4 strict | chr19 sets4 location | whole chr19 location | chr20 wide location | whole chr20 location |
+|---|---:|---:|---:|---:|---:|
+| svx v35 | 104 / 10 / 90.1% | 113 / 7 / 93.1% | 190 / 25 / 86.8% | 34 / 3 / 91.2% | 153 / 16 / 90.1% |
+| uins-v1 | 104 / 10 / 90.1% | 128 / 7 / 93.6% | 201 / 26 / 86.8% | 39 / 4 / 89.5% | 169 / 17 / 90.3% |
+
+Cells are found / FP / precision. Strict is unchanged on all four sets (whole chr19 175 / 29,
+whole chr20 145 / 22). Location-aware unknown-length insertions at a truth insertion, against
+those not, were 9 / 0 (sets 4), 7 / 1 (whole chr19), 3 / 1 (chr20 wide) and 12 / 1 (whole
+chr20). On sets 4 the funnel moves one-end 45 to 38, no-allele 30 to 22, and
+insertion-location 9 to 24.
+
+**Decision: not adopted.** The added calls were 9 of 9 true on sets 4 but 3 of 4 on chr20
+wide, and whole-chromosome precision moved by 0.03 points on chr19 and 0.2 points on chr20.
+The rule was selected by search on chr19, and chr20 wide (held out) lost precision, so by
+the rule for held-out contigs this is overfitting until shown otherwise. Whole chr20 gained
+(12 true, 1 false), which is consistent with real gains but too small to choose the rule on.
+The next step would need a pre-registered rule and a new held-out contig, not a tighter
+threshold on these four sets.
+
+Measured and not used: anchored unmapped mates alone (17% precision at 3 or more), allele
+fraction alone (about 7% at 0.25 or more), and the wide-novelty and low-complexity conditions
+added to the both-sided rule, which removed 20 and 8 false piles of 89 and at most one true
+pile.
+
