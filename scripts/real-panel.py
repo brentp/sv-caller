@@ -12,6 +12,9 @@ cores. Slices and Manta results are cached; caller runs are keyed by a label.
     real-panel.py score LABEL         # LABEL may be 'manta'
     real-panel.py compare A B         # per-class TP/FP/FN and events found by only one
     real-panel.py funnel LABEL        # where each truth event was lost; location-aware accuracy
+
+Set SVX_PANEL_REFERENCE to use a different indexed FASTA. Comparisons with cached
+calls require verifying that it reproduces the reference used to create them.
 """
 import argparse
 import concurrent.futures as cf
@@ -25,7 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path("/media/brentp/transcend/workspace/hg002-30x")
-REF = DATA / "hs38DH.fa"
+REF = Path(os.environ.get("SVX_PANEL_REFERENCE", str(DATA / "hs38DH.fa")))
 TRUTH = ROOT / "data/giab/HG002_GRCh38_v5.0q_stvar.vcf.gz"
 BENCH_BED = ROOT / "data/giab/HG002_GRCh38_v5.0q_stvar.benchmark.bed"
 PANEL = ROOT / ".sv-harness/realpanel"
