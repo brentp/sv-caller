@@ -75,7 +75,8 @@ has 17 windows and 160 truth events, held out.
 | v34 | v33 plus mobile-element calls needing an aligned 5' end and a poly-A 3' end (mei2) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
 | d1 | Alleles read off reads with unique anchors, offered as haplotypes (rejected: no TP, one FP) | 104 | 15 | 85.8% | | | |
 | d2 | Unique-anchor jumps of reads added to direct deletion support (rejected: no TP, 7 FP) | 104 | 21 | 81.3% | | | |
-| d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% | | | |
+| d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% |
+| cal1 | Calibrated quality (logistic, 15 features, fitted on chr19) as a final filter (rejected, see below) | 64 | 2 | 96.7% | 18 | 0 | 100% | | | |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -225,6 +226,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr20 | svx v32 | 146 | 24 | 18.2% | 85.5% | 76 s | 0.6 GB |
 | chr19 | svx v34 (depth test, mobile-element 3' end) | 175 | 29 | 17.8% | 84.7% | 119 s | 0.5 GB |
 | chr20 | svx v34 | 145 | 22 | 18.1% | 86.4% | 79 s | 0.6 GB |
+| chr19 (development, in-sample) | svx cal1 (calibrated filter, rejected) | 149 | 6 | 15.2% | 95.8% | 152 s | |
+| chr20 (held out) | svx cal1 (calibrated filter, rejected) | 103 | 9 | 12.8% | 91.8% | 155 s | |
 | chr19 | svx v33 (depth test) | 175 | 32 | 17.8% | 83.3% | 127 s | 0.5 GB |
 | chr20 | svx v33 | 146 | 24 | 18.2% | 85.5% | 96 s | 0.6 GB |
 
@@ -591,6 +594,103 @@ Tools were scratch scripts (k-mer screen over the reference, junction identity, 
 statistics); no production code changed. A genome-wide screen costs about 75 s per pass
 whatever the number of queries, so a paralog check would need a precomputed index to be
 usable inside a call. That is not justified by these numbers.
+
+## Calibrated quality (cal1, 2026-11-07, rejected as a default)
+
+Question: can a small logistic score over features svx already computes replace some of
+the hand cuts (support, allele fraction, bridge, QUAL, depth), reaching precision at or
+above Manta's on whole chromosomes with recall kept? The score was tried as a final filter:
+a call that passes every other filter but scores under the cut gets `LowCalibratedQual`.
+
+Guardrails:
+- Training used whole chr19 only (development). chr20 was not used to choose the features,
+  the model, the regularization, the block size, the cut rule or the cut. chr20 (wide and
+  whole) was run once, after the constants were fixed. Its individual calls were not read.
+- Labels: the v34 candidate set with every record kept (FILTER not applied), from the same
+  binary plus a features dump. Truvari bench with the benchmark settings of
+  `scripts/benchmark-real-svs.sh` but without `--passonly`: `tp-comp` is label 1, `fp` is
+  label 0. Candidates outside the benchmark BED or under 50 bp have no label and are dropped.
+- Population: candidates that pass the basic support and size gates (no `LowSupport`, no
+  `Small`), 284 on whole chr19, 230 labelled (167 matched). Calls passing every other filter
+  are 189 of those (158 matched).
+- Features, fixed before fitting (15): ln(1 + support), ln(1 + reference reads), allele
+  fraction, ln(1 + QUAL), GQ/99, `SPAN` alternate above 0, `BRIDGE` over median depth, depth
+  ratio minus 0.5 (0 where absent), ln(size), deletion flag, assembled flag, mobile-element
+  flag, in-repeat flag, repeat extent over read length (capped at 3), ln(1 + other candidates
+  within 1 kb). No position, contig, window or case identity is a feature. Positions only
+  form the cross-validation blocks.
+- Model: L2 logistic regression, C = 1 on standardized features (scikit-learn). Coefficients
+  are fixed in `calib.rs` on the raw feature scale. Rust and Python scores agree on all 284
+  gated calls to the 3-decimal rounding of CALQ (maximum difference 0.0005), and the filter
+  decisions agree on all of them.
+- Cut rule, written into the fitting script before any evaluation: among calls passing every
+  other filter, walk the cut down from 1.0 in steps of 0.005. The cut is the lowest value
+  at which pooled out-of-fold precision is at least 0.90 at every higher cut.
+
+Cross-validation on chr19 (5 folds, 27 blocks of 2 Mb, no block in both train and test):
+
+| Cut | Calls | Matched | Precision | Share of passing matched kept |
+|---|---:|---:|---:|---:|
+| none (passing other filters) | 189 | 158 | 83.6% | 100% |
+| 0.50 | 170 | 147 | 86.5% | 93% |
+| 0.70 | 149 | 134 | 89.9% | 85% |
+| **0.73 (chosen)** | **144** | **130** | **90.3%** | **82%** |
+| 0.90 | 99 | 92 | 92.9% | 58% |
+
+Per fold at 0.73: precision 0.84, 0.83, 0.97, 0.91, 0.96. The pooled estimate is not stable
+at 144 calls.
+
+Side by side (precision is Truvari's, TP-comp over TP-comp plus FP):
+
+| Set | Role | v34 TP-base / FP / precision | cal1 TP-base / FP / precision | Manta TP / FP / precision |
+|---|---|---:|---:|---:|
+| chr19 whole | training, in-sample | 175 / 29 / 84.7% | 149 / 6 / 95.8% | 138 / 16 / 89.0% |
+| chr19 sets 4 | overlaps training | 104 / 10 / 90.1% | 64 / 2 / 96.7% | 77 / 8 / 90.0% |
+| chr20 wide | held out | 33 / 3 / 91.2% | 18 / 0 / 100% | 35 / 1 / 96.8% |
+| chr20 whole | held out | 145 / 22 / 86.4% | 103 / 9 / 91.8% | 136 / 9 / 93.2% |
+
+Whole-chromosome F1 (benchmark summary): chr19 0.294 (v34) against 0.262 (cal1); chr20
+0.299 against 0.225 (Manta 0.287). Held-out chr20 keeps 71% of v34's matched calls (the
+cross-validation kept 82%), and its precision is still 1.4 points below Manta's.
+
+Coefficients (raw feature scale, as in `calib.rs`; standardized coefficient in brackets):
+
+| Feature | Mean | SD | Raw coefficient | [standardized] |
+|---|---:|---:|---:|---:|
+| ln1p support | 2.542 | 0.512 | -0.7434 | [-0.380] |
+| ln1p reference reads | 1.512 | 1.341 | 0.4614 | [0.619] |
+| allele fraction | 0.677 | 0.299 | 4.1041 | [1.228] |
+| ln1p QUAL | 5.340 | 1.223 | -0.0189 | [-0.023] |
+| GQ / 99 | 0.527 | 0.304 | 2.4510 | [0.745] |
+| SPAN alternate above 0 | 0.478 | 0.500 | 1.4913 | [0.745] |
+| BRIDGE / median depth | 0.236 | 0.239 | 4.7251 | [1.128] |
+| depth ratio minus 0.5 | -0.045 | 0.236 | -5.9335 | [-1.397] |
+| ln size | 5.399 | 1.363 | 0.2038 | [0.278] |
+| deletion | 0.761 | 0.427 | -0.5345 | [-0.228] |
+| assembled | 0.730 | 0.444 | -0.3867 | [-0.172] |
+| mobile element | 0.057 | 0.231 | 0.2132 | [0.049] |
+| in repeat | 0.900 | 0.300 | -0.2112 | [-0.063] |
+| repeat extent / read length | 1.027 | 1.059 | -0.3248 | [-0.344] |
+| ln1p neighbours within 1 kb | 2.892 | 0.871 | 0.3908 | [0.340] |
+| intercept | | | -4.0570 | |
+
+The support, reference-read and allele-fraction terms are collinear, so their individual
+signs say little. The depth-ratio term has a large coefficient because its SD is 0.24.
+
+Why it is rejected:
+- The cut keeps 71% of v34's matched calls on held-out chr20 whole, and 64% on sets 4
+  (58 of 91 matched). F1 falls on both chromosomes.
+- Precision on held-out chr20 whole rose from 86.4% to 91.8%, but stays below Manta's
+  93.2%, so the goal (precision at or above Manta's with recall kept) is not met.
+- Cross-validated precision (90.3%) predicted held-out precision (91.8%) well. The recall
+  cost was larger on held-out data than in cross-validation, and in-sample chr19 precision
+  (95.8%) is optimistic by about 4 points.
+
+The code was not committed. The patch and the new files are kept outside the repository
+in the session scratchpad (`cal/cal-filter-tracked.patch`, `cal/calib.rs`,
+`cal/fit-calibration.py`). A recall-preserving version would need a feature set that does
+not lean on a few collinear terms, and its cut would need a rule that accounts for the
+recall cost on held-out data, stated before any held-out run. Neither was tried.
 
 ## Open classes
 
