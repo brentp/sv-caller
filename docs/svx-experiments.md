@@ -66,6 +66,10 @@ has 17 windows and 160 truth events, held out.
 | v28 | Tandem duplications from split junctions and outward pairs (rejected) | 90 | 15 | 84.5% | 32 | 5 | 85.7% |
 | v29 | v28, filtering junctions inside a reference repeat (rejected) | 90 | 15 | 84.5% | 31 | 4 | 87.9% |
 | v30 | Join clipped halves on a unique overlap; joined alleles need a bridge at every base, not depth | 91 | 11 | 88.3% | 30 | 3 | 90.3% |
+| t1 | Copy-number variants of the window's tandem array offered as haplotypes (rejected: no change in calls, 2.5 times slower) | 90 | 11 | 88.1% | 4 | 5 | |
+| t2 | k-mer visit cap scaled to the array's copies (rejected) | 85 | 10 | 88.5% | 3 | 4 | |
+| t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | 4 | 5 | |
+| t4 | `--hap-prior 5` (no change to insertions; one more DEL 50-99 TR) | 91 | 11 | 88.3% | 4 | 5 | |
 
 Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
 Manta's 112 and 9 (91.9%).
@@ -260,6 +264,68 @@ Misses still open (chr19 sets4, non-tandem insertions of 300 bp and up, 52 truth
 - Insertions next to a near-identical reference element, where the junction clips also
   match reference (3145577, 507 bp).
 - Long elements (SVA, L1) whose consensus interval is not spanned by clips at both ends.
+
+## Insertions in tandem repeats (t1 to t4, 2026-11-07)
+
+Insertions of 50 to 299 bp inside tandem repeats are 152 truth events on chr19 sets 4
+(69 at 50 to 99 bp, 83 at 100 to 299 bp); svx at v26 finds 9. The 143 misses lie at 132
+distinct positions. Each position was run through `SVX_DEBUG` and classified by the first
+stage that lost the event:
+
+| Stage that loses the event | Misses |
+|---|---:|
+| No assembled window covers the position | 8 |
+| Window found, no unique k (search falls back to the largest k) | 6 |
+| Path search finds no path besides the reference | 7 |
+| Paths found, none with an SV-sized event | 14 |
+| Locus assembled, right-size insertion not among the candidate haplotypes | 73 |
+| Right-size candidate offered, not in the chosen pair | 9 |
+| Right-size insertion chosen, then filtered (LowSupport 13, Unbridged 5) | 15 |
+
+Of the 73 absent candidates, 16 have arrays of 300 bp or less in the reference (TRF span),
+and 37 have arrays of more than 600 bp, which are longer than a read pair can bridge.
+
+What the debug output shows:
+
+- **Shortcut paths.** In a 37 bp period array, a 71 bp k-mer recurs once per copy. The
+  path search charges each base at least one unit, so paths that skip copies are cheaper
+  and arrive first. At one locus (a 608 bp array, 185 bp insertion, 105 reads) all 40
+  paths found were deletions of 185 to 481 bp, and the search had run out of states with
+  the visit cap removed (expansions reached their 20,000 limit with 237 states queued).
+  The insertion path is not in the graph at that locus, so it is not a candidate at all.
+- **Copy number is not identifiable from these reads.** Adding one to 32 copies of the
+  array unit as candidate haplotypes (t1) gave the insertion a haplotype with its
+  position within 1 bp of truth. No read at that locus fit it more than 1 nat better
+  than the reference: a read that spans only one end of a copy-rich array fits every
+  copy number equally, and reads inside the array carry no copy-specific sequence. Calls
+  on chr19 were unchanged except for extra filtered records, and runtime rose 2.5 times.
+- **Support for the right-size records is structural.** Many right-size insertions have
+  SUPPORT=0 and REFR=0, because the support rule needs a read to fit the alternate by 1
+  nat more than the reference and to cross a junction. Reads inside a tandem insertion
+  fit reference copies as well, so none passes. Where a read does discriminate (one case
+  at 80 bp), the reads favour the insertion by about 5.3 nats and the 10 nat
+  per-haplotype prior decides.
+
+Rejected:
+
+- **t1, copy-number candidates.** Offered as above. Calls unchanged, runtime 2.5 times
+  slower, so reverted.
+- **t2, visit cap scaled to the array.** Raising the per-k-mer cap for periodic windows
+  to the number of copies that the window could hold made the search admit more shortcut
+  paths, not insertion paths. It lost 5 TP (DEL 50 to 99 TR 26 to 24, INS 50 to 99 TR 4
+  to 3, INS 100 to 299 TR 5 to 4, INS 100 to 299 nonTR 1 to 0) and gained none.
+- **t3, seed hit limit.** Seeds with more than 64 hits are skipped in ungapped placement,
+  which affects reads in longer repeat copies. Removing the limit left every chr19 call
+  unchanged, so this is not what loses these events.
+- **t4, prior 5.** Only one more deletion (DEL 50 to 99 TR). The prior is not the
+  constraint on insertions.
+
+Not run: chr20 wide. No change was carried forward, so there is nothing to confirm on the
+held-out contig.
+
+What remains open for these events is the graph and copy-number problem itself: a
+candidate generator that counts copies from evidence the reads do carry, and a support
+rule that can credit reads inside the insertion. Neither is a threshold change.
 
 ## Open classes
 
