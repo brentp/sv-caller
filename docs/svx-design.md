@@ -37,8 +37,11 @@ flat depth and no stretched pairs.
    primary, MAPQ at least 10, trimmed to their part within 30 bp of the window, plus
    unmapped mates of confidently placed reads. Best-first search over the read k-mer graph
    gives up to 16 paths between the window's end k-mers. Reads choose the likeliest
-   haplotype pair by mismatches at their best seeded ungapped placement, on haplotypes
-   padded with flanking reference, each read possibly mismapped (2%). Events of the chosen
+   haplotype pair by quality-aware mismatch costs at their best seeded ungapped placement,
+   on haplotypes padded with flanking reference. A mismatch costs ln(3(1 - e)/e) for its
+   base's error chance e (capped at Q40). Each read's likelihood mixes that with its own
+   mapping error chance, 10^(-MAPQ/10) and at least 1e-6, so one read favors a haplotype by
+   at most ln(1/chance) nats. Events of the chosen
    pair come from affine alignment to the window. Assembled calls replace direct calls of
    the same event. Where a window has right-clipped reads at one junction and left-clipped
    reads at a later one, a haplotype joining the two clipped sequences on their longest

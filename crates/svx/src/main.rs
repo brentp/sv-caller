@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use noodles_bam as bam;
 use rustc_hash::FxHashSet;
 
-use crate::asm::{AsmCounts, AsmParams, Clip, LocusRead};
+use crate::asm::{AsmCounts, AsmParams, Clip, LocusRead, DEFAULT_QUAL};
 use crate::call::{Call, CallParams};
 
 #[derive(Parser)]
@@ -55,8 +55,10 @@ enum Command {
         /// Lowest MAPQ of a read used in local assembly.
         #[arg(long, default_value_t = 10)]
         min_read_mapq: u8,
-        /// Chance a read comes from somewhere other than its locus.
-        #[arg(long, default_value_t = 0.005)]
+        /// Lowest chance a read comes from somewhere other than its locus. A read's chance is
+        /// its MAPQ's, 10^(-MAPQ/10), where that is higher. The default is the chance at
+        /// MAPQ 60, the highest MAPQ BWA reports.
+        #[arg(long, default_value_t = 0.000001)]
         mismap: f64,
         /// Lowest share of discriminating reads that carry the alternate allele.
         #[arg(long, default_value_t = 0.25)]
@@ -103,6 +105,7 @@ fn locus_reads(
     start: i64,
     end: i64,
     min_mapq: u8,
+    mismap_floor: f64,
 ) -> std::io::Result<Vec<LocusRead>> {
     let region: noodles_core::Region = format!("{contig}:{}-{}", start.max(0) + 1, end)
         .parse()
@@ -116,7 +119,7 @@ fn locus_reads(
         }
         // Reads placed with little confidence may come from a paralog, and then build
         // and support paths through its sequence.
-        let mapq = record.mapping_quality().map_or(255, u8::from);
+        let mut mapq = record.mapping_quality().map_or(255, u8::from);
         if flags & scan::UNMAPPED != 0 {
             let mate_mapq = match record
                 .data()
@@ -129,10 +132,21 @@ fn locus_reads(
             if flags & scan::MATE_UNMAPPED != 0 || mate_mapq < i64::from(min_mapq) {
                 continue;
             }
+            // The placed mate's MAPQ is its own, so the mate's stands for this read's.
+            mapq = u8::try_from(mate_mapq).unwrap_or(255);
         } else if mapq < min_mapq {
             continue;
         }
         let mut seq: Vec<u8> = record.sequence().iter().collect();
+        // Base qualities, which the sequence's trimming and reversal follow. 0xFF is missing.
+        let mut qual: Vec<u8> = record
+            .quality_scores()
+            .iter()
+            .map(|q| if q == 0xff { DEFAULT_QUAL } else { q })
+            .collect();
+        if qual.len() != seq.len() {
+            qual = vec![DEFAULT_QUAL; seq.len()];
+        }
         let mut clip: Option<Clip> = None;
         if flags & scan::UNMAPPED == 0 {
             // Only the part of the read aligned near the window, so that the sample's
@@ -200,17 +214,29 @@ fn locus_reads(
             if q_lo >= q_hi {
                 continue;
             }
+            qual = qual[q_lo.min(qual.len())..q_hi.min(qual.len())].to_vec();
             seq = seq[q_lo..q_hi.min(seq.len())].to_vec();
         } else {
             if flags & scan::MATE_REVERSE == 0 {
                 seq = revcomp(&seq);
+                qual.reverse();
             }
         }
         let name = record.name().map_or(&b""[..], |n| n.as_ref());
         let pos = record.alignment_start().transpose()?.map_or(start, |p| usize::from(p) as i64 - 1);
-        out.push(LocusRead { seq, frag: scan::frag_id(name), pos, clip });
+        out.push(LocusRead { seq, qual, mismap: read_mismap(mapq, mismap_floor), frag: scan::frag_id(name), pos, clip });
     }
     Ok(out)
+}
+
+/// Chance a read at this MAPQ is placed somewhere other than it came from: the mapper's own
+/// estimate, 10^(-MAPQ/10), but never below `floor`. A missing MAPQ (255) takes the floor.
+fn read_mismap(mapq: u8, floor: f64) -> f64 {
+    if mapq == 255 {
+        floor
+    } else {
+        10f64.powf(-f64::from(mapq) / 10.0).max(floor)
+    }
 }
 
 fn revcomp(s: &[u8]) -> Vec<u8> {
@@ -287,7 +313,7 @@ fn assemble_contig(
             continue;
         }
         let window = fasta.fetch(contig, from, to);
-        let reads = locus_reads(reader, header, contig, from, to, ap.min_read_mapq)?;
+        let reads = locus_reads(reader, header, contig, from, to, ap.min_read_mapq, ap.mismap)?;
         let pad = 200;
         let left = fasta.fetch(contig, from - pad, from);
         let right = fasta.fetch(contig, to, to + pad);
@@ -422,7 +448,6 @@ fn main() -> std::io::Result<()> {
         max_gain: 1_000,
         min_event: 20,
         hap_prior,
-        edit_cost: 4.6,
         min_read_mapq,
         mismap,
     };

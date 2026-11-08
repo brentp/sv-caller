@@ -33,17 +33,26 @@ pub struct AsmParams {
     pub min_event: i64,
     /// Log-likelihood cost of each haplotype that is not the reference.
     pub hap_prior: f64,
-    /// Log-likelihood cost of one read base differing from a haplotype.
-    pub edit_cost: f64,
     /// Lowest MAPQ of a read used to assemble and score haplotypes.
     pub min_read_mapq: u8,
-    /// Chance a read comes from somewhere other than the locus.
+    /// Lowest chance a read comes from somewhere other than the locus. A read's own chance
+    /// is its MAPQ's, never below this (see `LocusRead::mismap`).
     pub mismap: f64,
 }
+
+/// Phred quality given to a base whose BAM record has none (0xFF).
+pub const DEFAULT_QUAL: u8 = 30;
+/// Highest phred quality used. Scores much above this are not trusted as calibrated, so a
+/// base scored higher counts as this one (the binned qualities here top out at 37).
+const QUAL_CAP: u8 = 40;
 
 #[derive(Clone)]
 pub struct LocusRead {
     pub seq: Vec<u8>,
+    /// Phred base qualities, one per base of `seq`.
+    pub qual: Vec<u8>,
+    /// Chance this read comes from somewhere other than the locus.
+    pub mismap: f64,
     pub frag: u64,
     /// Reference position of the read, or of its placed mate if unmapped.
     pub pos: i64,
@@ -508,11 +517,31 @@ fn seed_index(hap: &[u8]) -> FxHashMap<&[u8], Vec<u32>> {
     index
 }
 
-/// Fewest mismatches of `read` placed without gaps on `hap`, over the diagonals its seeds
-/// hit, capped at `MAX_MISMATCHES`. Bases off the haplotype count as mismatches.
-fn ungapped_mismatches(read: &[u8], hap: &[u8], index: &FxHashMap<&[u8], Vec<u32>>) -> (u32, i64) {
+/// Log-likelihood cost, against a matching base, of a mismatch at each phred quality:
+/// ln(3 (1 - e) / e), where e is the base's error probability. A sequencing error is equally
+/// likely to be any of the three other bases, so this is the pair-HMM emission ratio.
+fn mismatch_costs() -> [f64; 256] {
+    std::array::from_fn(|q| {
+        let phred = q.min(usize::from(QUAL_CAP)) as f64;
+        // Q0 is no information at all (e = 0.75), so its mismatch costs nothing.
+        let e = 10f64.powf(-phred / 10.0).min(0.75);
+        (3.0 * (1.0 - e) / e).ln()
+    })
+}
+
+/// Placement of `read` on `hap` without gaps: the diagonal, over those its seeds hit, whose
+/// mismatches cost least, with its mismatch count and cost (`costs` per base quality).
+/// A diagonal needs fewer than `MAX_MISMATCHES` mismatches; otherwise the read is unplaced,
+/// with an infinite cost. Bases off the haplotype count as mismatches.
+fn ungapped_mismatches(
+    read: &[u8],
+    quals: &[u8],
+    hap: &[u8],
+    index: &FxHashMap<&[u8], Vec<u32>>,
+    costs: &[f64; 256],
+) -> (u32, i64, f64) {
     if read.len() < SEED {
-        return (MAX_MISMATCHES, i64::MIN);
+        return (MAX_MISMATCHES, i64::MIN, f64::INFINITY);
     }
     let mut votes: FxHashMap<i64, u32> = FxHashMap::default();
     let mut starts: Vec<usize> = (0..=read.len() - SEED).step_by(8).collect();
@@ -528,27 +557,27 @@ fn ungapped_mismatches(read: &[u8], hap: &[u8], index: &FxHashMap<&[u8], Vec<u32
     }
     let mut diagonals: Vec<(u32, i64)> = votes.into_iter().map(|(d, v)| (v, d)).collect();
     diagonals.sort_unstable_by(|a, b| b.cmp(a));
-    let mut best = MAX_MISMATCHES;
-    let mut at_best = i64::MIN;
+    let mut best = (MAX_MISMATCHES, i64::MIN, f64::INFINITY);
     for &(_, d) in diagonals.iter().take(32) {
-        let mut m = 0;
+        let (mut m, mut c) = (0u32, 0f64);
         for (i, &b) in read.iter().enumerate() {
             let at = d + i as i64;
             if at < 0 || at as usize >= hap.len() || hap[at as usize] != b {
                 m += 1;
-                if m >= best {
+                c += costs[usize::from(quals[i])];
+                if m >= MAX_MISMATCHES || c >= best.2 {
                     break;
                 }
             }
         }
-        if m < best {
-            (best, at_best) = (m, d);
+        if m < MAX_MISMATCHES && c < best.2 {
+            best = (m, d, c);
         }
-        if best == 0 {
+        if best.2 == 0.0 {
             break;
         }
     }
-    (best, at_best)
+    best
 }
 
 /// Haplotypes at a locus and the SV-sized events of the likeliest pair.
@@ -654,21 +683,27 @@ pub fn assemble(
         .map(|h| [left, h.as_slice(), right].concat())
         .collect();
     let indexes: Vec<FxHashMap<&[u8], Vec<u32>>> = padded.iter().map(|h| seed_index(h)).collect();
-    let placed: Vec<Vec<(u32, i64)>> = reads
+    let costs = mismatch_costs();
+    let placed: Vec<Vec<(u32, i64, f64)>> = reads
         .iter()
         .filter(|r| r.seq.len() >= k)
-        .map(|r| padded.iter().zip(&indexes).map(|(h, index)| ungapped_mismatches(&r.seq, h, index)).collect())
+        .map(|r| {
+            padded
+                .iter()
+                .zip(&indexes)
+                .map(|(h, index)| ungapped_mismatches(&r.seq, &r.qual, h, index, &costs))
+                .collect()
+        })
         .collect();
     let lens: Vec<i64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.seq.len() as i64).collect();
     // A read may come from elsewhere, whatever it fits, so no one read can establish a
-    // haplotype.
+    // haplotype: its likelihood under each haplotype is at least its mismapping chance, so
+    // the most one read can favor one haplotype over another is ln(1 / mismap).
+    let mismaps: Vec<f64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.mismap).collect();
     let ll: Vec<Vec<f64>> = placed
         .iter()
-        .map(|row| {
-            row.iter()
-                .map(|&(m, _)| ((1.0 - p.mismap) * (-p.edit_cost * f64::from(m)).exp() + p.mismap).ln())
-                .collect()
-        })
+        .zip(&mismaps)
+        .map(|(row, &mu)| row.iter().map(|&(_, _, c)| ((1.0 - mu) * (-c).exp() + mu).ln()).collect())
         .collect();
     let frags: Vec<u64> = reads.iter().filter(|r| r.seq.len() >= k).map(|r| r.frag).collect();
     let rows_reads: Vec<&LocusRead> = reads.iter().filter(|r| r.seq.len() >= k).collect();
@@ -729,7 +764,7 @@ pub fn assemble(
         let (a, b) = (a.min(from) as i64 - 10, b.max(to) as i64 + 10);
         rows.iter()
             .filter(|&&r| {
-                let (m, d) = placed[r][h];
+                let (m, d, _) = placed[r][h];
                 m <= 2 && d != i64::MIN && d <= a && d + lens[r] >= b
             })
             .count() as u32
@@ -756,7 +791,7 @@ pub fn assemble(
             // another, and reads inside a deleted stretch would otherwise all count for the
             // reference, however many fit the deletion's junction.
             let over = |r: usize, hap: usize, from: usize, to: usize| {
-                let (_, d) = placed[r][hap];
+                let (_, d, _) = placed[r][hap];
                 let crosses = |at: usize| {
                     let at = lead + at as i64;
                     d <= at - JUNCTION_ANCHOR && d + lens[r] >= at + JUNCTION_ANCHOR
@@ -784,7 +819,7 @@ pub fn assemble(
                 .iter()
                 .zip(&placed)
                 .filter(|(r, row)| {
-                    (r.pos - start).abs() <= 200 && row.iter().all(|&(m, _)| m >= UNEXPLAINED_MISMATCHES)
+                    (r.pos - start).abs() <= 200 && row.iter().all(|&(m, _, _)| m >= UNEXPLAINED_MISMATCHES)
                 })
                 .count() as u32;
             // Every base of the event's haplotype sequence, and k beyond each end, should
@@ -797,7 +832,7 @@ pub fn assemble(
             let overlap = joins[h].map(|(s, e)| (lead as usize + s, lead as usize + e));
             let mut cover = vec![0u32; to.saturating_sub(from)];
             for (r, row) in placed.iter().enumerate() {
-                let (m, d) = row[h];
+                let (m, d, _) = row[h];
                 if m > 1 || d == i64::MIN {
                     continue;
                 }
@@ -860,7 +895,6 @@ mod tests {
             max_gain: 1000,
             min_event: 20,
             hap_prior: 10.0,
-            edit_cost: 4.6,
             min_read_mapq: 10,
             mismap: 0.02,
         }
@@ -870,7 +904,10 @@ mod tests {
         (0..seq.len().saturating_sub(100))
             .step_by(each)
             .enumerate()
-            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64, pos: s as i64, clip: None })
+            .map(|(i, s)| {
+                let seq = seq[s..(s + 100).min(seq.len())].to_vec();
+                LocusRead { qual: vec![30; seq.len()], mismap: 0.005, seq, frag: frag0 + i as u64, pos: s as i64, clip: None }
+            })
             .collect()
     }
 
@@ -920,16 +957,22 @@ mod tests {
         let (ws, jr) = (1000i64, 150usize);
         let mut reads = Vec::new();
         for (frag, n) in [(1u64, 67usize), (2, 50), (3, 40)] {
+            let seq = [&window[jr - 60..jr], &ins[..n]].concat();
             reads.push(LocusRead {
-                seq: [&window[jr - 60..jr], &ins[..n]].concat(),
+                qual: vec![30; seq.len()],
+                mismap: 0.005,
+                seq,
                 frag,
                 pos: ws + jr as i64 - 60,
                 clip: Some(Clip { right: true, junction: ws + jr as i64, bases: ins[..n].to_vec() }),
             });
         }
         for (frag, s) in [(11u64, 56usize), (12, 70)] {
+            let seq = [&ins[s..], &window[jr..jr + 40]].concat();
             reads.push(LocusRead {
-                seq: [&ins[s..], &window[jr..jr + 40]].concat(),
+                qual: vec![30; seq.len()],
+                mismap: 0.005,
+                seq,
                 frag,
                 pos: ws + jr as i64,
                 clip: Some(Clip { right: false, junction: ws + jr as i64, bases: ins[s..].to_vec() }),

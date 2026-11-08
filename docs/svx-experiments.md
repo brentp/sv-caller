@@ -84,6 +84,8 @@ has 17 windows and 160 truth events, held out.
 | mdep | `MaxDepth`: a breakend deeper than 3 times the contig median depth (Manta's default; section below, kept) | 104 | 9 | 91.0% | 33 | 3 | 91.2% |
 | mq0 | `MaxMQ0Frac`: a small event with over 0.4 of breakend bases from MAPQ 0 reads (Manta's default; rejected, see manta section) | 102 | 9 | 90.8% | not run | | |
 | jsup | Per-breakend evidence: each breakend of a deletion needs evidence of its own (rejected, see manta section; whole chr19 only) | | | | | | |
+| qll-v1 | Quality-aware mismatch costs with a constant mismap, 1e-6 (rejected; section below) | 107 | 12 | 88.9% | | | |
+| qll-v2 | Quality-aware mismatch costs, per-read mismap from MAPQ with floor 1e-6 (adopted; section below) | 106 | 11 | 89.4% | 33 | 3 | 91.2% |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -967,6 +969,114 @@ events are a recall target, not a filter target.
 Files: the comparison and metric scripts are in the session scratchpad
 (`mcmp/step1.py`, `step2.py`, `step5.py`); the branch's binary is `target/svx-manta-final`
 in the worktree.
+
+## Quality-aware read likelihood (qll, 2026-11-08)
+
+Hypothesis. The per-read likelihood `ln((1 - mismap) exp(-4.6 m) + mismap)` counts every
+mismatch alike, and saturates: at mismap 0.005 the values are 0, -4.2 and -5.3 for 0, 1 and
+2 or more edits, so reads 2 to 7 mismatches from a haplotype do not say which one fits
+better. Base qualities were read for nothing (locus reads kept only the bases). A
+mismatch at Q37 is far less likely to be a sequencing error than one at Q11, so its cost
+should follow the quality, as in a pair-HMM. A read's chance of being elsewhere also
+differs by mapping quality.
+
+Changes (`asm.rs`, `main.rs`):
+
+- `locus_reads` keeps the base qualities, trimmed and reversed exactly as the bases
+  (missing qualities, 0xFF, become Q30).
+- A mismatch costs `ln(3 (1 - e) / e)` for its base's error chance `e = 10^(-Q/10)`, with Q
+  capped at 40 (a Q0 base costs 0). Each read's placement on a haplotype is the diagonal of
+  least cost. Its mismatch count is still used unchanged by SPAN, BRIDGE and UNEXP.
+- The likelihood is `ln((1 - mu) exp(-cost) + mu)`. The fixed edit cost is removed.
+- `mu` is per read: `10^(-MAPQ/10)` (the mapper's own chance of a wrong placement), never
+  below `--mismap`, whose default is 1e-6. That is the chance at MAPQ 60, the highest MAPQ
+  BWA reports. So the most one read can favor a haplotype is `ln(1/mu)`, 13.8 nats at
+  MAPQ 60 and 2.3 nats at MAPQ 10, where the old floor was 5.3 for every read.
+
+What the base qualities are. In these BAMs they are binned: Q37 for 94% of bases, then
+Q25, Q11 and Q2. A Q37 mismatch costs 9.6 nats, so two of them (19 nats) exceed `ln(1/mu)`
+for any mu from 1e-4 to 1e-6, and the grading of a read's haplotype choice then covers
+only 0 or 1 high-quality mismatch. The brief's example (2 against 6 mismatches still
+prefers the first) grades only where the mismatches are of lower quality. Grading past two
+high-quality mismatches would need mu near 1e-9, which is not a mapping error rate, so I
+did not use it.
+
+Constant mismap (qll-v1), chr19 sets 4, before the MAPQ floor:
+
+| Build | TP | FP | Precision |
+|---|---:|---:|---:|
+| v35 | 104 | 10 | 90.1% |
+| qll-v1, mismap 0.001 | 105 | 10 | 90.2% |
+| qll-v1, mismap 0.0001 | 105 | 12 | 88.5% |
+| qll-v1, mismap 0.000001 | 107 | 12 | 88.9% |
+| qll-v2, MAPQ floor 0.0001 | 104 | 12 | 88.3% |
+| qll-v2, MAPQ floor 0.000001 (adopted) | 106 | 11 | 89.4% |
+
+The constant-mismap runs changed the calls by one or two events each way; sets 4 is too
+small to read them. The MAPQ floor was adopted for its argument (a per-read chance from the
+mapper's own estimate), not for these counts. The 1e-4 floor was not chosen over 1e-6 by
+sets 4, which favours 1e-6 only by 2 TP and 1 FP.
+
+Results (adopted build, `--mismap` at its default; sets 4 and chr20 wide through
+`real-panel.py`, whole chromosomes through the raw bench lane with GIAB settings):
+
+| Build | chr19 sets 4 TP | FP | Prec. | Location TP | FP | Prec. | chr20 wide TP | FP | Prec. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v35 | 104 | 10 | 90.1% | 113 | 7 | 93.1% | 33 | 3 | 91.2% |
+| qll-v2 | 106 | 11 | 89.4% | 117 | 8 | 92.3% | 33 | 3 | 91.2% |
+
+| Build | chr19 TP | FP | Prec. | Location TP | FP | Prec. | chr20 TP | FP | Prec. | Location TP | FP | Prec. |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v35 | 175 | 29 | 84.7% | 190 | 25 | 86.8% | 145 | 22 | 86.4% | 153 | 16 | 90.1% |
+| qll-v2 | 177 | 27 | 85.9% | 195 | 22 | 88.5% | 149 | 23 | 86.1% | 158 | 16 | 90.4% |
+
+(The whole-chromosome columns are chr19 then chr20, strict then location-aware. chr20 is
+held out: aggregate only, and the chr20 wide panel is identical.)
+
+Funnel changes. On whole chr19, the losses move from `no-allele` 51 to 42 and `none` 309
+to 314; `LowSupport` 308 to 306; `ins-location` 15 to 18. On whole chr20: `none` 251 to 245,
+`LowSupport` 241 to 249, `no-allele` 40 to 39, `one-end` 34 to 32, `Unbridged` 30 to 25,
+`Small` 17 to 20. Sets 4: `LowSupport` 181 to 177, `none` 175 to 177, `one-end` 45 to 44,
+`no-allele` 30 to 25. Most of the movement is a read or so at a support threshold: a
+discordant read that now favours the alternate by a margin of a nat counts, in both
+directions, so a few borderline calls flip. The candidate-generation losses (`none`,
+`LowSupport` at no assembled allele) do not move, which fits the earlier finding that
+read-level scoring is not what loses these events.
+
+Other outputs.
+
+- QUAL is on a larger scale. Each read can now carry up to 13.8 nats, and each mismatch
+  costs up to 10 nats, so the phred-scaled pair likelihood grows. On whole chr19, records
+  at the 999 cap go from 74 to 545 of 5,335, and PASS calls at the cap from 18 of 208 to
+  100 of 212. `LowQual` (min QUAL 20) fires on fewer records (211 to 183 on chr19, 204 to
+  193 on chr20). The threshold was not re-derived, so QUAL no longer ranks the PASS calls
+  above the cap. A rescaling of QUAL, or a threshold re-derived from the new evidence, is a
+  separate change and is not made here.
+- GQ is unchanged in distribution: 39 of 208 PASS calls at GQ 99 in v35 and 39 of 212 in
+  qll-v2 (mean 58.3 to 60.0).
+- `BRIDGE` changed on 13 of about 7,400 matched records on whole chr19, and `SPAN` on about
+  240 (usually by one or two reads), since placement now follows quality.
+- Runtime. Four chr19 panel windows, back to back, same machine: user time 12.3 s for v35
+  and 12.6 s for qll-v2 (about 2%), with the same peak memory. The whole-chromosome wall
+  times differ more than that, but the machine was shared, so they are not a basis for
+  a runtime claim.
+
+Rejected or not tried:
+
+- **Constant mismap** (qll-v1, above). Its per-read cap is the same for every read, so a
+  MAPQ 10 read gets the same weight as a MAPQ 60 read. Within sets 4 it is no better.
+- **Cap relative to each read's best haplotype.** Grading the difference from the best
+  haplotype, so that any two haplotypes differ by at most `ln(1/mu)` on every read, would
+  keep grading past two high-quality mismatches. It also gives the full cap to a read that
+  fits no haplotype (a gapped read, or a read from elsewhere). Those reads contribute
+  nothing now. Not tested for that reason.
+- **Lower mu for high-quality reads only.** Would need a mapping error rate below any that
+  is available here.
+
+Read as a result: a principled, small gain. Recall rises by a few events on each
+whole chromosome (strict +2 on chr19, +4 on chr20; location-aware +5 on each) while
+precision stays within a point (strict chr19 up 1.2 points, chr20 down 0.3). It is not a
+precision gain on its own. The QUAL scale and the LowQual threshold are the open follow-up.
 
 ## Open classes
 
