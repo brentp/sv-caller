@@ -62,6 +62,9 @@ has 17 windows and 160 truth events, held out.
 
 | v25 | No per-step cost in path search (rejected: mixed) | 88 | 14 | 85.1% | 31 | 2 | 93.5% |
 | v26 | Support and contradiction counted only across an allele's junctions | 90 | 11 | 88.2% | 30 | 3 | 90.3% |
+| v27 | Read start position term in haplotype likelihood (rejected) | 92 | 13 | 86.6% | 29 | 4 | 87.5% |
+| v28 | Tandem duplications from split junctions and outward pairs (rejected) | 90 | 15 | 84.5% | 32 | 5 | 85.7% |
+| v29 | v28, filtering junctions inside a reference repeat (rejected) | 90 | 15 | 84.5% | 31 | 4 | 87.9% |
 
 Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
 Manta's 112 and 9 (91.9%).
@@ -72,6 +75,16 @@ Manta's 112 and 9 (91.9%).
   dozen bases: an exact 467 bp deletion with 17 supporting reads was filtered against 66.
   Counting only reads that cross a junction of each allele, with 10 bases each side,
   recovered it and a 142 bp deletion and removed 2 false positives on chr19.
+- **A read-position term** (v27), the log of one over each haplotype's length plus the
+  trim margin, should offset the half depth inside a heterozygous deletion. It favored
+  short haplotypes generally and added false positives on both chromosomes.
+- **Tandem duplications** (v28, v29). Manta matches some insertions as `DUP:TANDEM`
+  (Truvari's `--dup-to-ins`), such as a 1,092 bp insertion at chr19:37,789,442. Calling
+  duplications from split reads whose second part maps before the first, with outward
+  pairs, found none of chr19's and added 4 false positives there: undersized copies inside
+  VNTR expansions (82 bp where truth has 328, 619 where it has 1,054, and pieces of a
+  16.9 kb expansion). Requiring the copied segment to lie outside a reference repeat did
+  not catch them, since the reference arrays are shorter than the sample's.
 
 TP counts truth events matched (TP-base); precision is Truvari's, from matched calls
 (TP-comp), which can be fewer when one call matches several truth records.
