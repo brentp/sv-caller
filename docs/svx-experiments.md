@@ -450,6 +450,45 @@ Measured and not adopted:
 Remaining direct false positives at v33 on whole chr19: 15212255, 21567923, 21575773,
 23466452, 23466763, 34391539.
 
+## Wrong alleles of assembled tandem-repeat events (trc, 2026-11-07)
+
+On whole chr19 (v32, 34 false positives), 18 are assembled calls inside a tandem repeat
+whose allele is wrong, against 60 true calls of the same kind (SPAN alt 0: 14 false, 28
+true; SPAN alt above 0: 4 false, 32 true). "Inside a tandem repeat" means the repeat extent
+(`repeat_extent`, as in `finish`) runs at least 40 bp beyond a deletion, or spans at least 20 bp for an
+insertion. Those 60 include real deletions in arrays with
+no spanning read, so the class is 23% precise. No change was committed. Each candidate
+was measured as a filter on the whole-chromosome calls:
+
+| Candidate | chr19 FP removed | chr19 TP removed | chr20 FP removed | chr20 TP removed |
+|---|---:|---:|---:|---:|
+| Array depth excess over the depth a deletion implies, deletions in arrays of at least 151 bp, excess above 0.2 (MAPQ 0 reads counted) | 3 of 16 | 3 of 32 | 5 of 9 | 3 of 26 |
+| Same, genotype-aware prediction (hom 1 - D/L, het 1 - D/2L), above 0.2 | 5 of 16 | 4 of 32 | | |
+| SPAN 0 and BRIDGE at most 5 | 7 of 14 | 12 of 28 | 6 of 12 | 7 of 26 |
+
+- **Array depth.** Whole-array depth with all primary reads (MAPQ 0 included), relative to
+  flanks at MAPQ 20 or more, does follow deletions: many true deletions of 1 kb or more
+  fall near the hom or het prediction, though not all. Of the 16 false assembled deletions
+  in arrays of 151 bp or more, 10 lie above the het prediction. Two direct deletions
+  outside this class, inside the 16.9 kb expansion, sit at 4.6 to 5.1 times flank depth.
+  True deletions scatter over the same range. Arrays shorter than a read cannot hold
+  the extra copies, and depth noise at 30 times is about 0.1 to 0.2, so the effect of
+  a 50 to 150 bp event in a 150 to 400 bp array is about the size of the noise. The
+  threshold of 0.2 was chosen from chr19, and chr20 agrees only in aggregate. Not adopted.
+- **Repeat-continuing clips.** Clipped reads ending inside an array whose clipped bases
+  occur in the array (15-mers) were almost absent for both classes, so this test cannot
+  separate them. Not adopted.
+- **Several events in one array.** Only two overlapping assembled groups exist on chr19
+  (one false pair with one true, one false pair). Too few to act on, and the true
+  member would be lost. Not adopted.
+- **Genotype.** Homozygous calls are not more often false in arrays (6 of 39 on chr19,
+  against 12 of 39 heterozygous), so genotype does not separate them either.
+- **Why the allele is wrong.** At chr19:816345 (DEL 93, truth INS 243 heterozygous), the
+  nine haplotypes offered have no insertion, and the chosen deletion pair scores 60 nats
+  above the reference. The class is therefore a candidate-generation problem: the right
+  copy number is not among the haplotypes, and reads inside the array do not identify it
+  (see t1). Filters on what the chosen allele already has cannot correct that.
+
 ## Open classes
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
