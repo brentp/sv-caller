@@ -3,7 +3,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fasta::Fasta;
-use crate::scan::{ContigEvidence, Gap, Pair, Split};
+use crate::scan::{ContigEvidence, Gap, Pair, Split, BIN};
 
 #[derive(Debug, Clone)]
 pub struct CallParams {
@@ -22,10 +22,10 @@ pub struct CallParams {
     /// Bases a read must extend past a breakpoint, or a repeat around it, to count as
     /// reference support.
     pub anchor: i64,
-    /// Deletions at least this long need depth to fall.
+    /// Deletions at least this long are long for pair-only support: they need depth.
     pub depth_min_len: i64,
-    /// Depth inside over beside at or above which a long deletion is unsupported.
-    pub max_depth_ratio: f64,
+    /// Deletions at least this long have their depth ratio tested against heterozygosity.
+    pub depth_test_min_len: i64,
     pub min_pair_only: usize,
     /// Lowest QUAL, the phred-scaled probability of no alternate allele, to pass.
     pub min_qual: f64,
@@ -377,6 +377,70 @@ pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
     calls
 }
 
+/// Standard deviations above the heterozygous depth ratio at which a deletion is unsupported.
+const HET_SIGMAS: f64 = 3.0;
+
+/// Spread of mean depth over blocks of a given length, from this contig's own depth. A
+/// depth ratio of a block against its flanks carries this spread beyond the true change.
+struct DepthNoise {
+    /// (log length in bp, coefficient of variation), for a grid of block lengths.
+    grid: Vec<(f64, f64)>,
+}
+
+impl DepthNoise {
+    fn new(ev: &ContigEvidence) -> Self {
+        const LENGTHS: [i64; 8] = [200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
+        let grid = LENGTHS
+            .iter()
+            .filter_map(|&len| {
+                let bins = (len / BIN) as usize;
+                // Blocks with any uncovered bin, such as at a gap, are not counted: their
+                // mean is low for reasons that are not noise.
+                let sums: Vec<f64> = ev
+                    .depth
+                    .chunks_exact(bins)
+                    .filter(|b| b.iter().all(|&x| x > 0))
+                    .map(|b| b.iter().map(|&x| f64::from(x)).sum::<f64>())
+                    .collect();
+                if sums.len() < 10 {
+                    return None;
+                }
+                let n = sums.len() as f64;
+                let mean = sums.iter().sum::<f64>() / n;
+                let sd = (sums.iter().map(|s| (s - mean) * (s - mean)).sum::<f64>() / n).sqrt();
+                Some(((len as f64).ln(), sd / mean))
+            })
+            .collect();
+        Self { grid }
+    }
+
+    /// Coefficient of variation over blocks of `len` bp, interpolated on log length.
+    fn cv(&self, len: i64) -> Option<f64> {
+        let x = (len as f64).ln();
+        let (first, last) = (self.grid.first()?, self.grid.last()?);
+        if x <= first.0 {
+            return Some(first.1);
+        }
+        for w in self.grid.windows(2) {
+            if x <= w[1].0 {
+                let t = (x - w[0].0) / (w[1].0 - w[0].0);
+                return Some(w[0].1 + t * (w[1].1 - w[0].1));
+            }
+        }
+        Some(last.1)
+    }
+
+    /// Depth ratio above which a deletion of `len` bp, with flanks of `flank` bp, is not
+    /// heterozygous: half the depth, plus HET_SIGMAS times the ratio's spread. The ratio is
+    /// `inside / mean(flanks)`, whose relative spread is that of the inside block plus half
+    /// the variance of the two flanks.
+    fn het_limit(&self, len: i64, flank: i64) -> Option<f64> {
+        let (cv_in, cv_fl) = (self.cv(len)?, self.cv(flank)?);
+        let sigma = 0.5 * (cv_in * cv_in + cv_fl * cv_fl / 2.0).sqrt();
+        Some(0.5 + HET_SIGMAS * sigma)
+    }
+}
+
 /// Reference support and genotypes for calls not from assembly, then filters for all.
 pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &Fasta, p: &CallParams) {
     // Support needed grows with coverage: a real heterozygous event has about half the
@@ -386,6 +450,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
     // several closely fitting reads over every base. A path joining two pieces of a longer
     // allele does not.
     let min_bridge = (p.min_bridge_fraction * ev.median_depth()).round() as u32;
+    let noise = DepthNoise::new(ev);
     for c in calls.iter_mut() {
         if !c.assembled {
             // Reads must reach past any tandem repeat around the event to show which allele
@@ -404,7 +469,8 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             let (gt, gq, qual) = genotype(c.frags.len() as u32, c.ref_reads);
             (c.gt, c.gq, c.qual) = (gt, gq, qual);
         }
-        if c.kind == Kind::Del && -c.svlen >= p.depth_min_len {
+        let mut depth_limit = None;
+        if c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len {
             let len = c.end - c.start;
             let flank = len.min(5_000);
             if let (Some(inside), Some(left), Some(right)) = (
@@ -414,6 +480,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             ) && left + right > 0.0
             {
                 c.depth_ratio = Some(inside / (0.5 * (left + right)));
+                depth_limit = noise.het_limit(len, flank);
             }
         }
         if c.frags.len() < min_support {
@@ -437,7 +504,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         if c.bridge.is_some_and(|b| b < needed) {
             c.filters.push("Unbridged");
         }
-        if c.depth_ratio.is_some_and(|r| r >= p.max_depth_ratio) {
+        if c.depth_ratio.zip(depth_limit).is_some_and(|(r, limit)| r >= limit) {
             c.filters.push("FlatDepth");
         }
         // Pairs give no breakpoint, so a pair-only deletion needs depth to agree. A long
@@ -455,6 +522,16 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn het_depth_limit_is_above_half_and_tightens_with_length() {
+        let noise = DepthNoise {
+            grid: vec![(200f64.ln(), 0.2), (5_000f64.ln(), 0.09), (50_000f64.ln(), 0.07)],
+        };
+        let short = noise.het_limit(400, 400).expect("grid");
+        let long = noise.het_limit(20_000, 5_000).expect("grid");
+        assert!(0.5 < long && long < short && short < 1.0, "{long} {short}");
+    }
 
     #[test]
     fn genotypes_follow_allele_balance() {

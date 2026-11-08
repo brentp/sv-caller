@@ -32,7 +32,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=LowQual,Description=\"Alternate allele not established\">",
         "##FILTER=<ID=LowAlleleFraction,Description=\"Too few discriminating reads carry the alternate allele\">",
         "##FILTER=<ID=Unbridged,Description=\"Some base of the assembled allele lies in too few closely fitting reads\">",
-        "##FILTER=<ID=FlatDepth,Description=\"Long deletion without a depth drop\">",
+        "##FILTER=<ID=FlatDepth,Description=\"Deletion whose depth ratio is above the heterozygous expectation\">",
         "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
         "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">",

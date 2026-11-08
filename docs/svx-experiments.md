@@ -68,6 +68,7 @@ has 17 windows and 160 truth events, held out.
 | v30 | Join clipped halves on a unique overlap; joined alleles need a bridge at every base, not depth | 91 | 11 | 88.3% | 30 | 3 | 90.3% |
 | v31 | v30 plus mobile-element insertions from clip piles (m5, section below) | 104 | 14 | 86.7% | 34 | 4 | 88.9% |
 | v32 | Human mobile-element library built in and used by default (`--no-mei` turns it off) | 104 | 14 | 86.7% | 34 | 4 | 88.9% |
+| v33 | Deletions from 200 bp get a depth test against heterozygosity, with the spread of the contig's own depth (section below) | 104 | 12 | 88.4% | 34 | 4 | 88.9% |
 | t1 | Copy-number variants of the window's tandem array offered as haplotypes (rejected: no change in calls, 2.5 times slower) | 90 | 11 | 88.1% | | | |
 | t2 | k-mer visit cap scaled to the array's copies (rejected) | 85 | 10 | 88.5% | | | |
 | t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | | | |
@@ -159,6 +160,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr20 | Manta | 136 | 9 | 17.0% | 93.2% | | |
 | chr19 | svx v32 (mobile elements, join) | 175 | 34 | 17.8% | 82.5% | 93 s | 0.5 GB |
 | chr20 | svx v32 | 146 | 24 | 18.2% | 85.5% | 76 s | 0.6 GB |
+| chr19 | svx v33 (depth test) | 175 | 32 | 17.8% | 83.3% | 127 s | 0.5 GB |
+| chr20 | svx v33 | 146 | 24 | 18.2% | 85.5% | 96 s | 0.6 GB |
 
 svx runs on one thread. The old sv-caller took about 17 minutes per Mb, about 16 hours
 for chr19.
@@ -337,6 +340,84 @@ What remains open for these events is the graph and copy-number problem itself: 
 candidate generator that counts copies from evidence the reads do carry, and a support
 rule that can credit reads inside the insertion. Neither is a threshold change.
 
+## Direct deletions: depth test (v33, 2026-11-07)
+
+Eight of the 34 whole-chr19 false positives at v32 are direct deletions, with no
+assembled allele (no `SPAN`). Those direct deletions are 25 true positives (no `GAPR`,
+no `SPAN`) and 8 false positives, all with `GAPR=0`. The eight false positives:
+
+| Locus | Length | Evidence | Depth ratio | Note |
+|---|---:|---|---:|---|
+| 15212255 | 753 | 9 pairs | none (under 1 kb) | size against a 1,127 bp truth |
+| 21567923 | 969 | 1 split read, 7 pairs | none (under 1 kb) | 200 bp test: 0.74 |
+| 21575773 | 324 | 13 split reads, 1 pair | none (under 1 kb) | 200 bp test: 0.75; no truth nearby |
+| 23466452 | 66 | 8 split reads, 1 pair | none | in a complex tandem repeat |
+| 23466763 | 505 | 10 pairs | 0.83 | next to the same repeat |
+| 34391539 | 399 | 6 split, 10 pairs | 0.48 | inside a 16.9 kb expansion |
+| 34391882 | 597 | 4 split, 4 pairs | 2.18 | inside the same expansion |
+| 54219974 | 19,658 | 11 pairs | 0.73 | no truth nearby |
+
+Depth ratios of the 25 true direct deletions measured at 1 kb or more are 0.00 to 0.58
+(homozygous near 0, heterozygous near 0.5). Below 1 kb, the ratio was not measured at
+v32, so it was measured here with flanks as long as the deletion (`dr200`):
+true deletions gave 0.02 to 0.53, and the false ones 0.48 to 2.18. Two false ones (0.48
+and 0.52) are as consistent with heterozygosity as the true ones, so this is not a
+separation.
+
+**Change (v33).** A deletion of 200 bp or more has its depth ratio tested against a
+heterozygous expectation of 0.5. The unsupported limit is 0.5 plus three standard
+deviations of the ratio. The ratio is `inside / mean(flanks)`, so its relative spread is
+the spread of the inside block plus half the variance of the two flanks. That spread is
+measured on the contig itself: the coefficient of variation of mean depth over blocks of
+each length (200 bp to 50 kb, interpolated on log length), counting only blocks with no
+uncovered bin, so that gaps do not inflate it. On whole chr19 this gives limits from about
+0.67 (19.7 kb) to 0.89 (505 bp), against the 0.8 cut at 1 kb and above that was used
+before. The constant (3) was chosen before the results and not changed.
+
+| Version | Change | chr19 sets4 TP | FP | Precision | chr20 wide TP | FP | Precision |
+|---|---|---:|---:|---:|---:|---:|---:|
+| v32 | | 104 | 14 | 86.7% | 34 | 4 | 88.9% |
+| v33 | Depth test above | 104 | 12 | 88.4% | 34 | 4 | 88.9% |
+
+Whole chromosomes: chr19 TP-base 175 (unchanged), FP 34 to 32, precision 82.5% to 83.3%.
+chr20 TP-base 146 and FP 24 (unchanged; there is no false positive of this kind on
+chr20, so the held-out contig confirms no loss, not a gain). The two removed calls are
+19,658 bp at 0.73 and 597 bp at 2.18. The 505 bp deletion at 0.83 stays, since its limit
+is 0.89.
+
+Measured and not adopted:
+
+- **Assembly contradicting a direct deletion.** Where the window of a direct deletion was
+  assembled, and no assembled event overlapped it, there were 3 false positives (15212255,
+  21567923, 21575773) and 7 true positives (1156, 1700, 3030, 4056, 4168, 4721, 5143).
+  The pair choice can prefer a background haplotype carrying the sample's own SNPs over
+  a heterozygous deletion, because each read pays ln 2 for a 50:50 mixture. At 15212255 the
+  deletion haplotype was uniquely best for 16 reads, but the chosen pair was a background.
+  So a missing overlap is not evidence against an event.
+- **Pairs with an end in a tandem repeat as evidence against.** Pairs whose end lies in a
+  repeat (at least 20 bp of tandem extent within 150 bp) were 10 of 10 for 23466763,
+  7 of 10 for 34391539, and 3 of 4 for 34391882, but also 11 of 11 for two true
+  deletions (519 and 520, 2.5 kb, depth near 0), and 9 of 9 for a true 802 bp deletion.
+  Not separable by this fraction.
+- **A 2 SD limit.** By the same noise model it would reject 21567923 (0.74, limit 0.73 at
+  2 SD against 0.84 at 3 SD) and probably 21575773 (0.75). It was not run and is not
+  adopted: the 3 SD constant was fixed beforehand, and 2 SD would be chosen by looking at
+  these cases.
+- **Pair-only sizing at 15212255.** Its pairs form two populations: about 800 bp of
+  template with right reads at 15213009 to 15213233, and about 1,500 bp with right reads at
+  15213400 to 15213700. The size is the median template length less the insert median,
+  bounded by the span of the pairs' inner gaps; one outlier right read at 15213009 limits
+  that span to 753 bp. A robust bound would still follow the shorter population. Not
+  changed.
+- **Junction inside a tandem repeat** (23466452). The 66 bp call and a homozygous 97 bp
+  deletion (truth) start at the same base, inside a repeat whose copies make the junction
+  ambiguous. No change; it needs a left-shift and a copy-count test.
+- **One split read** (21567923). Dropping the junction leaves seven pairs, which still meet
+  the six needed below 1 kb, so no change.
+
+Remaining direct false positives at v33 on whole chr19: 15212255, 21567923, 21575773,
+23466452, 23466763, 34391539.
+
 ## Open classes
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
@@ -350,4 +431,5 @@ rule that can credit reads inside the insertion. Neither is a threshold change.
   positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
   for most of them, but also for 5 true events.
 - Expansions of perfect short repeats, which a k-mer graph cannot spell.
-- Pair-only deletions sized from the median insert (one at 753 bp against 1,127 bp truth).
+- Pair-only deletions sized from the median insert (one at 753 bp against 1,127 bp truth;
+  its pairs form two populations, see the depth section).

@@ -46,8 +46,12 @@ flat depth and no stretched pairs.
    shorter than k. Such an allele is checked for gaps rather than for depth.
 4. Genotypes for direct calls from supporting fragments against reads spanning the
    breakpoints, or the repeat around them, unchanged.
-5. Filters: support, size, genotype, QUAL at least 20, depth for deletions of 1 kb or more,
-   and pair-only deletions without depth.
+5. Filters: support, size, genotype, QUAL at least 20, depth for deletions of 200 bp or
+   more, and pair-only deletions without depth (1 kb or more). A deletion is unsupported
+   when its depth ratio (inside over the mean of the flanks) is above the heterozygous 0.5
+   by three standard deviations of the ratio, the spread measured from the contig's own
+   depth at the block lengths involved (see the depth section of
+   [svx-experiments.md](svx-experiments.md)).
 6. Soft clips of at least 20 bp are aligned to a consensus library of
    mobile elements (`mei.rs`). Piles with clips on both sides of one family and strand give
    insertions of at least 250 bp, sequence-resolved from the library interval. They join the

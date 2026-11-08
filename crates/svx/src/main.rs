@@ -400,7 +400,7 @@ fn main() -> std::io::Result<()> {
         min_len,
         anchor: 20,
         depth_min_len: 1_000,
-        max_depth_ratio: 0.8,
+        depth_test_min_len: 200,
         min_pair_only: 3,
         min_qual: 20.0,
         min_allele_fraction,
