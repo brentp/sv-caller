@@ -71,9 +71,13 @@ enum Command {
         /// Log-likelihood cost of each haplotype that is not the reference.
         #[arg(long, default_value_t = 10.0)]
         hap_prior: f64,
-        /// FASTA of mobile-element consensus sequences; enables insertion calls from clips.
+        /// FASTA of mobile-element consensus sequences for insertion calls from clips; by
+        /// default the built-in human library (Alu, L1, SVA, HERVK from Dfam).
         #[arg(long)]
         mei_library: Option<PathBuf>,
+        /// No mobile-element insertion calls, as for a non-human genome without a library.
+        #[arg(long)]
+        no_mei: bool,
         /// Write mobile-element insertions symbolically, as <INS> with SVLEN.
         #[arg(long)]
         mei_symbolic: bool,
@@ -362,11 +366,16 @@ fn main() -> std::io::Result<()> {
         min_bridge_fraction,
         hap_prior,
         mei_library,
+        no_mei,
         mei_symbolic,
     } = Cli::parse().command;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
-    let library = mei_library.as_deref().map(mei::Library::load).transpose()?;
+    let library = match (no_mei, mei_library.as_deref()) {
+        (true, _) => None,
+        (false, Some(path)) => Some(mei::Library::load(path)?),
+        (false, None) => Some(mei::Library::human()),
+    };
     let mei_debug = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok());
     let scan_params = scan::ScanParams {
         min_gap,

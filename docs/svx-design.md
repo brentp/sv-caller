@@ -48,10 +48,13 @@ flat depth and no stretched pairs.
    breakpoints, or the repeat around them, unchanged.
 5. Filters: support, size, genotype, QUAL at least 20, depth for deletions of 1 kb or more,
    and pair-only deletions without depth.
-6. With `--mei-library`, soft clips of at least 20 bp are aligned to a consensus library of
+6. Soft clips of at least 20 bp are aligned to a consensus library of
    mobile elements (`mei.rs`). Piles with clips on both sides of one family and strand give
    insertions of at least 250 bp, sequence-resolved from the library interval. They join the
    direct candidates before genotyping and filters. See the mobile-element section of
    [svx-experiments.md](svx-experiments.md).
+   The human library (`resources/mei/human_mei.fa`, Dfam consensus sequences, rebuilt by
+   `scripts/fetch-mei-library.sh`) is built in; `--mei-library` replaces it and `--no-mei`
+   turns these calls off.
 
 See [svx-experiments.md](svx-experiments.md) for the iteration log and current numbers.

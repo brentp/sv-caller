@@ -66,10 +66,12 @@ has 17 windows and 160 truth events, held out.
 | v28 | Tandem duplications from split junctions and outward pairs (rejected) | 90 | 15 | 84.5% | 32 | 5 | 85.7% |
 | v29 | v28, filtering junctions inside a reference repeat (rejected) | 90 | 15 | 84.5% | 31 | 4 | 87.9% |
 | v30 | Join clipped halves on a unique overlap; joined alleles need a bridge at every base, not depth | 91 | 11 | 88.3% | 30 | 3 | 90.3% |
-| t1 | Copy-number variants of the window's tandem array offered as haplotypes (rejected: no change in calls, 2.5 times slower) | 90 | 11 | 88.1% | 4 | 5 | |
-| t2 | k-mer visit cap scaled to the array's copies (rejected) | 85 | 10 | 88.5% | 3 | 4 | |
-| t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | 4 | 5 | |
-| t4 | `--hap-prior 5` (no change to insertions; one more DEL 50-99 TR) | 91 | 11 | 88.3% | 4 | 5 | |
+| v31 | v30 plus mobile-element insertions from clip piles (m5, section below) | 104 | 14 | 86.7% | 34 | 4 | 88.9% |
+| v32 | Human mobile-element library built in and used by default (`--no-mei` turns it off) | 104 | 14 | 86.7% | 34 | 4 | 88.9% |
+| t1 | Copy-number variants of the window's tandem array offered as haplotypes (rejected: no change in calls, 2.5 times slower) | 90 | 11 | 88.1% | | | |
+| t2 | k-mer visit cap scaled to the array's copies (rejected) | 85 | 10 | 88.5% | | | |
+| t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | | | |
+| t4 | `--hap-prior 5` (no change to insertions; one more DEL 50-99 TR) | 91 | 11 | 88.3% | | | |
 
 Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
 Manta's 112 and 9 (91.9%).
@@ -200,7 +202,7 @@ arrays longer than a read or a read pair (117 of 139, by TRF extent plus event s
 
 Clipped reads at an insertion point carry the inserted element's bases. `mei.rs` aligns
 each soft clip of at least 20 bp (MAPQ at least 20) to a consensus library of mobile
-elements (`data/mei/human_mei.fa`, Dfam: AluY subfamilies, SVA_A-F, L1 5' and 3' pieces,
+elements (`resources/mei/human_mei.fa`, Dfam: AluY subfamilies, SVA_A-F, L1 5' and 3' pieces,
 HERVK), on both strands, by 11-mer seeds and a local alignment at least 20 bp long and 80%
 identical. Clips are grouped by junction (30 bp apart, at most 60 bp across). A pile is
 called when clips on both sides agree on one family and strand, and the library interval
@@ -255,6 +257,12 @@ true, and two-sided calls at 9 against 9 before the length change.
 - **Symbolic output** gives the same Truvari matches as the consensus sequence, so
   sequence fill is not limiting here; the sequence is kept as the default.
 - **Cost**: about 0.25 s per 1 Mb window with the library (2.37 s against 2.12 s).
+- **One library entry per family** (rejected). Requiring a pile's clips to agree on one
+  entry splits votes between near-identical Alu subfamilies and keeps the two junctions of
+  an L1 on different pieces. A library of one sequence per family (AluY; L1 5' end, ORF2
+  and 3' end joined; SVA_F; HERVK) found the same chr19 insertions with 2 more false
+  positives (16), and chr20 with 1 more (5): the extra calls were L1-like. The Dfam entries
+  stay as they are, with the family name first in each header so that `MEI=` is readable.
 
 Misses still open (chr19 sets4, non-tandem insertions of 300 bp and up, 52 truth, 9 found):
 - Junctions about 100 bp apart, with reference missing between them (6318734, 680 bp):

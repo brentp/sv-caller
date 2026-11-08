@@ -79,7 +79,16 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
 impl Library {
     /// Consensus sequences from a FASTA file, with a `K`-mer index over them.
     pub fn load(path: &Path) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
+        Self::parse(&std::fs::read_to_string(path)?, &path.display().to_string())
+    }
+
+    /// The human library built into the binary (resources/mei/human_mei.fa, from Dfam).
+    pub fn human() -> Self {
+        Self::parse(include_str!("../../../resources/mei/human_mei.fa"), "built-in library")
+            .expect("the built-in library has sequences")
+    }
+
+    fn parse(text: &str, source: &str) -> std::io::Result<Self> {
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         for line in text.lines() {
             if let Some(name) = line.strip_prefix('>') {
@@ -90,10 +99,7 @@ impl Library {
             }
         }
         if entries.is_empty() {
-            return Err(std::io::Error::other(format!(
-                "no sequences in {}",
-                path.display()
-            )));
+            return Err(std::io::Error::other(format!("no sequences in {source}")));
         }
         let mut index: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
         for (e, (_, seq)) in entries.iter().enumerate() {
