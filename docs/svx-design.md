@@ -40,7 +40,10 @@ flat depth and no stretched pairs.
    haplotype pair by mismatches at their best seeded ungapped placement, on haplotypes
    padded with flanking reference, each read possibly mismapped (2%). Events of the chosen
    pair come from affine alignment to the window. Assembled calls replace direct calls of
-   the same event.
+   the same event. Where a window has right-clipped reads at one junction and left-clipped
+   reads at a later one, a haplotype joining the two clipped sequences on their longest
+   unique exact overlap is also offered; the k-mer graph cannot find it when the overlap is
+   shorter than k. Such an allele is checked for gaps rather than for depth.
 4. Genotypes for direct calls from supporting fragments against reads spanning the
    breakpoints, or the repeat around them, unchanged.
 5. Filters: support, size, genotype, QUAL at least 20, depth for deletions of 1 kb or more,

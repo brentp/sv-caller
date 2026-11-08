@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 use noodles_bam as bam;
 use rustc_hash::FxHashSet;
 
-use crate::asm::{AsmCounts, AsmParams, LocusRead};
+use crate::asm::{AsmCounts, AsmParams, Clip, LocusRead};
 use crate::call::{Call, CallParams};
 
 #[derive(Parser)]
@@ -85,6 +85,8 @@ const MEI_MIN_CLIP: u32 = 20;
 
 /// Bases of a read kept beyond its locus window.
 const TRIM_MARGIN: i64 = 30;
+/// Shortest soft clip at a locus end that is kept as a junction sequence.
+const MIN_CLIP: usize = 10;
 
 type Indexed = bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>;
 
@@ -127,12 +129,14 @@ fn locus_reads(
             continue;
         }
         let mut seq: Vec<u8> = record.sequence().iter().collect();
+        let mut clip: Option<Clip> = None;
         if flags & scan::UNMAPPED == 0 {
             // Only the part of the read aligned near the window, so that the sample's
             // variants beyond it neither build paths nor favor a haplotype.
             let Some(pos) = record.alignment_start().transpose()? else { continue };
             let (lo, hi) = (start - TRIM_MARGIN, end + TRIM_MARGIN);
             let mut r = usize::from(pos) as i64 - 1;
+            let r0 = r;
             let mut q = 0usize;
             let (mut q_lo, mut q_hi) = (usize::MAX, 0usize);
             let ops: Vec<(u8, usize)> = record
@@ -174,6 +178,21 @@ fn locus_reads(
                     _ => {}
                 }
             }
+            // Soft clips at the locus ends, in reference orientation, from the full sequence.
+            clip = match (ops.first(), ops.last()) {
+                (Some(&(b'S', n)), Some(&(op, _))) if n >= MIN_CLIP && op != b'S' => Some(Clip {
+                    right: false,
+                    junction: r0,
+                    bases: seq[..n].to_vec(),
+                }),
+                (Some(&(op, _)), Some(&(b'S', n))) if n >= MIN_CLIP && op != b'S' => Some(Clip {
+                    right: true,
+                    junction: r,
+                    bases: seq[seq.len() - n..].to_vec(),
+                }),
+                _ => None,
+            }
+            .filter(|c| (start..=end).contains(&c.junction));
             if q_lo >= q_hi {
                 continue;
             }
@@ -185,7 +204,7 @@ fn locus_reads(
         }
         let name = record.name().map_or(&b""[..], |n| n.as_ref());
         let pos = record.alignment_start().transpose()?.map_or(start, |p| usize::from(p) as i64 - 1);
-        out.push(LocusRead { seq, frag: scan::frag_id(name), pos });
+        out.push(LocusRead { seq, frag: scan::frag_id(name), pos, clip });
     }
     Ok(out)
 }
@@ -277,6 +296,7 @@ fn assemble_contig(
             c.span = Some(f.span);
             c.unexplained = Some(f.unexplained);
             c.bridge = Some(f.bridge);
+            c.joined = f.joined;
             // The haplotype pair says the event exists; its own reads say how many copies.
             let (gt, gq, _) = call::genotype(c.frags.len() as u32, c.ref_reads);
             (c.gt, c.gq, c.qual) = (if gt == (0, 0) { f.gt } else { gt }, gq, f.qual);
@@ -456,13 +476,14 @@ fn main() -> std::io::Result<()> {
         evidence_counts.3,
     );
     eprintln!(
-        "[{:>7.1}s] assembly {asm_seconds:.1}s: {} loci, {} assembled, {} without unique k, {} windows too long, {} paths, {} events",
+        "[{:>7.1}s] assembly {asm_seconds:.1}s: {} loci, {} assembled, {} without unique k, {} windows too long, {} paths, {} junction joins, {} events",
         started.elapsed().as_secs_f64(),
         asm_counts.loci,
         asm_counts.assembled,
         asm_counts.no_unique_k,
         skipped,
         asm_counts.paths,
+        asm_counts.joins,
         asm_counts.events,
     );
     calls.sort_by_key(|c| (c.tid, c.start, c.end));

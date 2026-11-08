@@ -73,6 +73,8 @@ pub struct Call {
     pub assembled: bool,
     /// Library family of a mobile-element insertion.
     pub family: Option<String>,
+    /// Assembled from a join of clipped sequences, whose bridge is checked for gaps only.
+    pub joined: bool,
 }
 
 impl Call {
@@ -99,6 +101,7 @@ impl Call {
             filters: Vec::new(),
             assembled: false,
             family: None,
+            joined: false,
         }
     }
 
@@ -430,7 +433,8 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         if alt + f64::from(c.ref_reads) > 0.0 && alt / (alt + f64::from(c.ref_reads)) < p.min_allele_fraction {
             c.filters.push("LowAlleleFraction");
         }
-        if c.bridge.is_some_and(|b| b < min_bridge) {
+        let needed = if c.joined { 1 } else { min_bridge };
+        if c.bridge.is_some_and(|b| b < needed) {
             c.filters.push("Unbridged");
         }
         if c.depth_ratio.is_some_and(|r| r >= p.max_depth_ratio) {

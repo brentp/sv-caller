@@ -65,6 +65,7 @@ has 17 windows and 160 truth events, held out.
 | v27 | Read start position term in haplotype likelihood (rejected) | 92 | 13 | 86.6% | 29 | 4 | 87.5% |
 | v28 | Tandem duplications from split junctions and outward pairs (rejected) | 90 | 15 | 84.5% | 32 | 5 | 85.7% |
 | v29 | v28, filtering junctions inside a reference repeat (rejected) | 90 | 15 | 84.5% | 31 | 4 | 87.9% |
+| v30 | Join clipped halves on a unique overlap; joined alleles need a bridge at every base, not depth | 91 | 11 | 88.3% | 30 | 3 | 90.3% |
 
 Combined, v24 is 119 TP and 15 FP (87.9%) and v26 is 120 TP and 14 FP (88.7%), against
 Manta's 112 and 9 (91.9%).
@@ -107,6 +108,31 @@ TP counts truth events matched (TP-base); precision is Truvari's, from matched c
   sequence and k beyond, is low for these: 3 of 10 false positives had 0, against 2 of
   51 true events. `UNEXP` (reads near the event that fit no haplotype) did not separate
   them, because ungapped placement leaves reads with small indels unexplained too.
+- **Joined clipped halves** (v30). At a two-sided pile, the right-clipped reads carry the
+  insertion's start and the left-clipped reads its end. The k-mer graph needs a shared k-mer
+  of at least 25 bases, so it cannot connect them when they overlap by less. The join takes
+  the longest right clip and longest left clip at their best-supported junctions (two
+  fragments each, agreeing with each other), and joins them on the longest exact overlap
+  that is unique in the reference around the locus and occurs once in each clip. The minimum
+  overlap is the least length whose chance recurrence is under 1% (9 bases here). The
+  haplotype is offered to read scoring like any path. The chr19 insertion at 15,630,047
+  (119 bp) joins on a 10-base overlap, and its reads choose it. Its `BRIDGE` is 1. The
+  overlap is covered by one right-clipped read and two left-clipped reads, and the bases
+  just before it are covered with the 10-base margin by one read, so the depth threshold
+  (3) cannot be met. Joined alleles are therefore checked for a gap only, meaning no base
+  with no closely fitting read, which is the failure a truncated join has. The depth
+  threshold stays for all other alleles. Two of 33 chr19 windows formed a join: this one,
+  and a 44 bp call that the `Small` filter removes. Joins are limited to about the sum of
+  the two longest clips less the overlap, here about 120 bp, since no clip longer than 67
+  or 64 bases occurred at this site. Joins recovered nothing in the 300 to 999 class. There
+  the middle of the insertion has no read within 1 kb for 8 of 14 truth insertions checked,
+  and the reads carrying it elsewhere were not unmapped (one unmapped read at one site).
+- **No symbolic call for halves that do not meet.** Where the two clips leave a gap, their
+  sum is a lower bound on the size. Of the 19 chr19 100 to 299 bp sites with piles on both
+  sides, 14 have a gap, and in 9 of those the sum is below 70% of the truth size (for
+  example 167 bp of 295 bp), so Truvari would score the call as a size mismatch. Writing
+  that bound as `SVLEN` would present it as a measured length, so such insertions stay
+  unreported.
 - **Calls under 50 bp.** Passing assembled events from 45 bp gained 3 TP and no FP on wide
   chr19, because GIAB's method neither matches nor penalizes unmatched calls under 50 bp.
   That exploits the scoring rather than improving calls, so the minimum stays at 50, as
@@ -156,6 +182,9 @@ for chr19.
   expansion of a 33 bp VNTR showed the expected 3.8 times depth), but GA-rich motifs were
   under-covered by half, and arrays shorter than a read cannot hold reads from the extra
   copies. Diagnostic: `crates/sv-caller/examples/tr_profile.rs`.
+- **Near-exact join overlaps** (v30 variant). Allowing one mismatch per ten overlap bases,
+  for sequencing errors at clip ends, found no further join on chr19 sets 4, so the overlap
+  stays exact.
 
 ## Reach of short reads here
 
@@ -236,9 +265,11 @@ Misses still open (chr19 sets4, non-tandem insertions of 300 bp and up, 52 truth
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
   Partly addressed by clip-based mobile-element calls (`--mei-library`, section above),
-  which need no mates. Still open: insertions whose junctions are offset or thinly clipped,
-  and insertions beside near-identical reference copies. Mates on other chromosomes are not
-  in these chr19-only BAMs, so mate-based evidence still waits for a whole-genome BAM.
+  which need no mates, and by joining the two clips on a unique overlap (v30), which
+  recovers insertions up to about the sum of the two longest clips (about 120 bp here).
+  Still open: insertions whose junctions are offset or thinly clipped, and insertions beside
+  near-identical reference copies. Mates on other chromosomes are not in these chr19-only
+  BAMs, so mate-based evidence still waits for a whole-genome BAM.
 - Wrong-sized alleles in VNTRs next to real events, which are most of the remaining false
   positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
   for most of them, but also for 5 true events.

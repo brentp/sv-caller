@@ -41,11 +41,24 @@ pub struct AsmParams {
     pub mismap: f64,
 }
 
+#[derive(Clone)]
 pub struct LocusRead {
     pub seq: Vec<u8>,
     pub frag: u64,
     /// Reference position of the read, or of its placed mate if unmapped.
     pub pos: i64,
+    /// Soft clip at a locus end, if any.
+    pub clip: Option<Clip>,
+}
+
+/// Soft-clipped bases of a read at one side of its alignment, in reference orientation.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    /// Clipped on the right, so the bases follow the alignment's end.
+    pub right: bool,
+    /// Reference position where the alignment ends (right) or starts (left).
+    pub junction: i64,
+    pub bases: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +78,8 @@ pub struct Found {
     pub gt: (u8, u8),
     pub gq: f64,
     pub qual: f64,
+    /// Built on a join of clipped sequences.
+    pub joined: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -73,6 +88,7 @@ pub struct AsmCounts {
     pub assembled: u64,
     pub no_unique_k: u64,
     pub paths: u64,
+    pub joins: u64,
     pub events: u64,
 }
 
@@ -395,6 +411,84 @@ fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
     joined
 }
 
+/// Fragments needed at one junction, on each side, for its clipped sequence to count.
+const MIN_JUNCTION_FRAGS: usize = 2;
+
+/// Smallest overlap a join may use: the least `o` with `2 n 4^-o` under 1%, where `n` is the
+/// search space and the factor 2 covers both strands.
+fn min_overlap(n: usize) -> usize {
+    ((200.0 * n as f64).ln() / 4f64.ln()).ceil() as usize
+}
+
+fn occurrences(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// The clipped sequence at one side of the locus: the junction with the most fragments
+/// (at least `MIN_JUNCTION_FRAGS`), and the longest clip there if the others agree with it.
+/// Right clips all start at the junction, so they agree as prefixes; left clips all end at
+/// it, so they agree as suffixes.
+fn clip_consensus(reads: &[LocusRead], right: bool) -> Option<(i64, Vec<u8>)> {
+    let mut by_junction: FxHashMap<i64, Vec<(&LocusRead, &Clip)>> = FxHashMap::default();
+    for r in reads {
+        if let Some(c) = r.clip.as_ref().filter(|c| c.right == right) {
+            by_junction.entry(c.junction).or_default().push((r, c));
+        }
+    }
+    let frags_of = |v: &[(&LocusRead, &Clip)]| -> usize {
+        v.iter().map(|(r, _)| r.frag).collect::<FxHashSet<u64>>().len()
+    };
+    let (junction, clips) = by_junction
+        .iter()
+        .filter(|(_, v)| frags_of(v) >= MIN_JUNCTION_FRAGS)
+        .max_by_key(|(j, v)| (frags_of(v), Reverse(**j)))?;
+    let longest = clips.iter().map(|(_, c)| &c.bases).max_by_key(|b| b.len())?;
+    let agree = |b: &[u8]| {
+        let n = b.len().min(longest.len());
+        let (a, z) = if right {
+            (&b[..n], &longest[..n])
+        } else {
+            (&b[b.len() - n..], &longest[longest.len() - n..])
+        };
+        a.iter().zip(z).filter(|(x, y)| x != y).count() <= 1 + n / 20
+    };
+    let frags: FxHashSet<u64> = clips.iter().filter(|(_, c)| agree(&c.bases)).map(|(r, _)| r.frag).collect();
+    (frags.len() >= MIN_JUNCTION_FRAGS).then(|| (*junction, longest.clone()))
+}
+
+/// A haplotype joining the right-clipped sequence of one junction to the left-clipped
+/// sequence of a later junction, through their longest unique exact overlap. The insertion's
+/// middle lies in neither clip alone. Returns the haplotype and the overlap's position in it.
+fn junction_haplotype(
+    reads: &[LocusRead],
+    window: &[u8],
+    window_start: i64,
+    left: &[u8],
+    right: &[u8],
+) -> Option<(Vec<u8>, (usize, usize))> {
+    let (jr, r) = clip_consensus(reads, true)?;
+    let (jl, l) = clip_consensus(reads, false)?;
+    let ws = window_start;
+    let we = window_start + window.len() as i64;
+    if jr < ws || jl > we || jl < jr {
+        return None;
+    }
+    let search: Vec<u8> = [left, window, right].concat();
+    let max_o = r.len().min(l.len()).checked_sub(1)?;
+    // The overlap must be the longest that is unique in the reference around the locus and
+    // occurs once in each clip, so that it places the join rather than a repeat copy.
+    let o = (min_overlap(search.len())..=max_o).rev().find(|&o| {
+        let end = &r[r.len() - o..];
+        end == &l[..o] && occurrences(&search, end) == 0 && occurrences(&r, end) == 1 && occurrences(&l, end) == 1
+    })?;
+    let mut hap = window[..(jr - ws) as usize].to_vec();
+    let start = hap.len() + r.len() - o;
+    hap.extend_from_slice(&r);
+    hap.extend_from_slice(&l[o..]);
+    hap.extend_from_slice(&window[(jl - ws) as usize..]);
+    Some((hap, (start, start + o)))
+}
+
 /// Mismatches on every haplotype at which a read is unexplained.
 const UNEXPLAINED_MISMATCHES: u32 = 4;
 /// Bases a read must have on each side of a junction to support or contradict it.
@@ -493,12 +587,22 @@ pub fn assemble(
         }
     }
     let mut haps: Vec<Vec<u8>> = vec![window.to_vec()];
+    // Overlap of each haplotype that joins clipped sequence, where its bridge is read.
+    let mut joins: Vec<Option<(usize, usize)>> = vec![None];
     for path in paths(&kmers, window, k, p) {
         if !haps.contains(&path) {
             haps.push(path);
+            joins.push(None);
         }
     }
     counts.paths += (haps.len() - 1) as u64;
+    if let Some((hap, span)) = junction_haplotype(reads, window, window_start, left, right)
+        && !haps.contains(&hap)
+    {
+        haps.push(hap);
+        joins.push(Some(span));
+        counts.joins += 1;
+    }
     if haps.len() == 1 {
         if debug {
             eprintln!("reason: no path besides the reference (k={k}, {} reads)", reads.len());
@@ -535,6 +639,7 @@ pub fn assemble(
     for h in combined.into_iter().take(MAX_HAPLOTYPES.saturating_sub(haps.len())) {
         hap_events.push(events(&h, window, p.min_event));
         haps.push(h);
+        joins.push(None);
     }
     if hap_events.iter().all(Vec::is_empty) {
         if debug {
@@ -686,16 +791,23 @@ pub fn assemble(
             // lie inside some read that fits the haplotype closely. A path joining two
             // pieces of a longer allele at a k-mer they share has a gap here.
             let (from, to) = ((lead as usize + ev.hs).saturating_sub(k), lead as usize + ev.he + k);
+            // Clipped reads end inside a join's overlap, so the overlap cannot have a margin
+            // beyond the clip; its bases count reads that contain them. Elsewhere a read must
+            // reach 10 bases past the base on each side.
+            let overlap = joins[h].map(|(s, e)| (lead as usize + s, lead as usize + e));
             let mut cover = vec![0u32; to.saturating_sub(from)];
             for (r, row) in placed.iter().enumerate() {
                 let (m, d) = row[h];
                 if m > 1 || d == i64::MIN {
                     continue;
                 }
-                let (a, b) = (d + 10, d + lens[r] - 10);
+                let margin = |at: i64| -> bool {
+                    let in_overlap = overlap.is_some_and(|(s, e)| s as i64 <= at && at < e as i64);
+                    let (a, b) = if in_overlap { (d, d + lens[r]) } else { (d + 10, d + lens[r] - 10) };
+                    a <= at && at < b
+                };
                 for (i, c) in cover.iter_mut().enumerate() {
-                    let at = (from + i) as i64;
-                    if a <= at && at < b {
+                    if margin((from + i) as i64) {
                         *c += 1;
                     }
                 }
@@ -711,6 +823,7 @@ pub fn assemble(
                 span: (span_alt, span_ref),
                 unexplained,
                 bridge,
+                joined: joins[h].is_some(),
                 gt,
                 gq: ((best - other) * 10.0 / std::f64::consts::LN_10).min(99.0),
                 qual: ((best - reference) * 10.0 / std::f64::consts::LN_10).min(999.0),
@@ -757,7 +870,7 @@ mod tests {
         (0..seq.len().saturating_sub(100))
             .step_by(each)
             .enumerate()
-            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64, pos: s as i64 })
+            .map(|(i, s)| LocusRead { seq: seq[s..(s + 100).min(seq.len())].to_vec(), frag: frag0 + i as u64, pos: s as i64, clip: None })
             .collect()
     }
 
@@ -796,6 +909,39 @@ mod tests {
         let found = assemble(&reads, &window, 0, &[], &[], &params(), &mut c);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].alt.len() as i64 - (found[0].end - found[0].start), 40);
+    }
+
+    #[test]
+    fn clipped_halves_join_on_their_overlap() {
+        // Right clips carry the insertion's start, left clips its end; they overlap by 11 bp,
+        // and no read holds the whole insertion.
+        let window = random(300, 21);
+        let ins = random(120, 77);
+        let (ws, jr) = (1000i64, 150usize);
+        let mut reads = Vec::new();
+        for (frag, n) in [(1u64, 67usize), (2, 50), (3, 40)] {
+            reads.push(LocusRead {
+                seq: [&window[jr - 60..jr], &ins[..n]].concat(),
+                frag,
+                pos: ws + jr as i64 - 60,
+                clip: Some(Clip { right: true, junction: ws + jr as i64, bases: ins[..n].to_vec() }),
+            });
+        }
+        for (frag, s) in [(11u64, 56usize), (12, 70)] {
+            reads.push(LocusRead {
+                seq: [&ins[s..], &window[jr..jr + 40]].concat(),
+                frag,
+                pos: ws + jr as i64,
+                clip: Some(Clip { right: false, junction: ws + jr as i64, bases: ins[s..].to_vec() }),
+            });
+        }
+        let (hap, span) = junction_haplotype(&reads, &window, ws, &[], &[]).expect("join");
+        assert_eq!(hap, [&window[..jr], &ins[..], &window[jr..]].concat());
+        assert_eq!(span, (jr + 67 - 11, jr + 67));
+        // A join needs clipped sequence from both sides.
+        let mut one_side = reads.clone();
+        one_side.retain(|r| r.clip.as_ref().is_some_and(|c| c.right));
+        assert!(junction_haplotype(&one_side, &window, ws, &[], &[]).is_none());
     }
 
     #[test]
