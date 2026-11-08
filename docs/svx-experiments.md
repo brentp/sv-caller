@@ -2289,3 +2289,142 @@ from search-budget starvation in the read-thread losses. Neither follow-up has
 been implemented in this round. Long-repeat expansion sizing and the remaining
 Manta precision gap remain open; v37 is a measured improvement, not completion
 of the broader recall/precision goal.
+
+## Round of 2026-11-08 (fourth): four precision challenges
+
+Four independently evaluated experiments started at v37 (`6d08cc8`). None is
+adopted. The same NovaSeq chr19 development panel (33 slices) and chr20 panel
+(18 slices) were scored against the cached v37 and Manta calls. Strict uses raw
+GIAB Truvari; location-aware allows insertions of any length within the truth
+repeat plus 100 bp (or 100 bp without a repeat), with strict deletion matching.
+Recall is truth matches / truth; precision is TP-comp / (TP-comp + FP).
+
+| Panel / caller | Strict recall / precision | Location recall / precision |
+|---|---:|---:|
+| chr19 v37 | 117/566, 20.67% / 93.75% | 125/570, 21.93% / 94.64% |
+| chr19 posterior v2 | 125/566, 22.08% / 88.28% | 135/570, 23.68% / 90.62% |
+| chr19 Manta | 77/566, 13.60% / 90.00% | 104/570, 18.25% / 96.77% |
+| chr20 v37 | 40/160, 25.00% / 95.00% | 42/161, 26.09% / 97.50% |
+| chr20 posterior v2 | 38/160, 23.75% / 92.31% | 42/161, 26.09% / 97.44% |
+| chr20 Manta | 35/160, 21.88% / 96.77% | 43/161, 26.71% / 100.00% |
+
+Slippage, three-haplotype and erasure experiments matched v37's scored calls on
+both panels, so their scores are the v37 rows above. Manta-found truth events
+missed by v37 and these three experiments were 13 strict / 33 location on chr19
+and 13 / 21 on chr20. Posterior v2 missed 12 / 30 and 13 / 21, respectively.
+
+- **Posterior fragment support** (`t3/genotype-coherent-support`, `aeac8ec`):
+  coherent diploid and fragment responsibilities recover chr19 truth, but strict
+  false calls rise from 7 to 15 and chr20 strict recall and precision fall. A
+  false deletion attained high posterior under the existing read model. The v1
+  chr20 aggregate was inspected before the v2 correction, so v2 chr20 is not a
+  completely untouched holdout. See `docs/experiment-post.md` on the branch.
+- **Repeat-slippage error channel** (`t3/repeat-slippage-channel`, `80e9d6f`):
+  the independent-error null won none of 134 tests. A truth-free scan found
+  residual repeat-length observations but could not establish PCR stutter or an
+  SV-length error tail. The restricted short-perfect-repeat result does not rule
+  out correlated errors or degenerate VNTRs. See `docs/experiment-slip.md`.
+- **Three-haplotype challenge** (`t3/tri-haplotype-mixture`, `d472e42`): no
+  calls met the frozen veto; only three chr19 and zero chr20 eligible events had
+  a testable event-free triple. Local candidate availability and the bounded
+  search limit its power. See `docs/experiment-tri.md`.
+- **Synthetic allele erasure** (`t3/erased-haplotype-null-assay`, `27b6fd4`):
+  no event recurred in all three null controls while also passing all positive
+  controls. The fitted-source simulation omits mapping and copy-origin artifacts,
+  so this is not a calibrated false-call probability. See `docs/experiment-erase.md`.
+
+Each disabled experimental path matched the full v37 VCFs, headers included, on
+all 51 slices. The experiments passed 21, 20, 21 and 22 unit tests respectively.
+No whole-chromosome or gnomAD harness evaluation was run for this negative round;
+the panel results do not justify adoption. Full per-filter and miss funnels,
+Manta-only allele inventories, binary hashes, and timing are in each branch's
+report and `docs/experiment-{post,slip,tri,erase}/` audit directories. These
+branches retain research implementations and are not merged into the caller.
+
+## Round of 2026-11-08 (fifth): cycle, dosage and fragment-influence studies
+
+Visualization of the v37 miss funnel and false-call classes motivated three
+separate precision challenges. The panel false positives were chiefly 50-99 and
+300-999 bp deletions. A later audit found that the earlier Manta-only plot pooled
+overlapping panel and whole-chromosome scopes, so its pooled counts must not be
+interpreted as distinct whole-chromosome events. The per-scope whole-chromosome
+location-aware inventory in `docs/experiment-thread/manta-missed.tsv` contains
+67 chr19 and 70 chr20 Manta-found events missed by v37; their largest categories
+are `none` (26 and 23) and `LowSupport` (21 and 16), respectively.
+
+| Panel / build | Strict recall / precision | Location-aware recall / precision |
+|---|---:|---:|
+| chr19 v37 / cyc / dos / inf | 117/566, 20.67% / 93.75% | 125/570, 21.93% / 94.64% |
+| chr19 Manta | 77/566, 13.60% / 90.00% | 104/570, 18.25% / 96.77% |
+| chr20 v37 / cyc / dos / inf | 40/160, 25.00% / 95.00% | 42/161, 26.09% / 97.50% |
+| chr20 Manta | 35/160, 21.88% / 96.77% | 43/161, 26.71% / 100.00% |
+
+All three callers matched v37 on both panels. Manta-found events missed by each
+were 13 strict / 33 location-aware chr19 events and 13 / 21 chr20 events.
+
+- **Cycle/strand null** (`t3/59b5a631`, `9e68d5e`): only 3 of 94 passing chr19
+  deletions and 2 of 34 chr20 deletions had both ALT and reference proxy
+  evidence; its structural-error prior is uncalibrated and the proxy does not
+  represent assembled-allele support. Calls were unchanged. See the branch's
+  `docs/experiment-cyc.md`.
+- **Repeat-copy signature dosage** (`t3/bec9cd66`, `b5a92ad`): a bounded
+  truth-free diagnostic ranked 10 of 94 chr19 deletions and none of 34 chr20
+  deletions. Most lacked retained or deleted signatures. A deletion plus a
+  modeled expansion can reproduce reference dosage, so the ranking provides no
+  calibrated veto. See `docs/experiment-dos.md`.
+- **Fragment influence** (`t3/c05a7d4d`, `a1368b0`): across 54 assays, five
+  chr19 false positives and one chr20 false positive produced no veto; TP calls
+  showed equal-or-more control noise, and held-out chr20 had no firing.
+  `--no-inf` matched v37 byte-for-byte on all 51 slices. See
+  `docs/experiment-inf.md`.
+
+Thus no caller change is adopted from this fifth round. Whole-chromosome runs
+were not warranted. This visualization exercise is also archived as images in
+`/tmp/kilo/svx_visuals/funnel.png`, `false-classes.png`, `features.png`, and
+`manta-misses.png`; the feature histogram label recovery was incomplete, so
+those plots are diagnostic only and not used as quantitative evidence.
+
+## Round of 2026-11-08 (sixth): graph stability, copy bridges and a local noise null
+
+Three ideas from the v37 funnel and false-call visualization, each in its own
+checkout, scored on the chr19 sets 4 and chr20 wide panels with the verified
+cached chr19/chr20 reference (`e1e38e0`; v37 reproduces all 51 cached slice VCFs
+with it). None is adopted; the caller stays at v37.
+
+| Panel / build | Strict found / FP / precision | Location found / FP / precision |
+|---|---|---|
+| chr19 v37 | 117/566 / 7 / 93.75% | 125/570 / 6 / 94.64% |
+| chr19 graph stability | 115/566 / 7 / 93.69% | 123/570 / 6 / 94.59% |
+| chr19 graph pool | 119/566 / 9 / 92.31% | 126/570 / 8 / 93.16% |
+| chr19 copybridge, localnull | identical to v37 | identical to v37 |
+| chr19 Manta | 77/566 / 8 / 90.00% | 104/570 / 3 / 96.77% |
+| chr20 v37 | 40/160 / 2 / 95.00% | 42/161 / 1 / 97.50% |
+| chr20 graph stability | 40/160 / 2 / 94.87% | 42/161 / 1 / 97.44% |
+| chr20 graph pool | 40/160 / 2 / 95.00% | 42/161 / 1 / 97.50% |
+| chr20 copybridge, localnull | identical to v37 | identical to v37 |
+| chr20 Manta | 35/160 / 1 / 96.77% | 43/161 / 0 / 100.00% |
+
+- **Graph construction stability** (`t3/graph-evidence-stability`, `f9a7bab`;
+  `docs/experiment-graphstab.md`): requiring an allele to survive several graph
+  construction levels lost two chr19 truth events and no false calls; pooling
+  alleles across levels gained two chr19 strict truth events for two false calls
+  and nothing on chr20.
+- **Two-flank copy bridges** (`t3/repeat-copy-bridge`, `d16daf4`;
+  `docs/experiment-copybridge.md`): fragments carrying a deletion junction and a
+  copy-specific 17-mer on each flank were to veto deletions that join
+  incompatible repeat copies. Only 34 of 408 checked chr19 deletions (7 of 148 on
+  chr20) had identifiable markers, and none conflicted. No call changed.
+- **Local breakpoint-noise null** (`t3/local-fragment-null`, `6a95d86`;
+  `docs/experiment-localnull.md`): an assembled call was to be vetoed when its
+  allele-specific support did not stand out from breakpoint-signal piles at
+  matched positions within 5 kb. 37 of 107 eligible chr19 calls (14 of 44 on
+  chr20) had enough controls, and every one ranked above them. No call changed.
+
+Enabled and disabled copybridge and localnull builds matched v37's record bodies
+on all 51 slices. Whole chromosomes were not run for this round.
+
+Across rounds four to six, ten vetoes and support models have either never fired
+on real calls or removed true calls along with false ones. The remaining false
+calls in these panels carry real, allele-specific read support. What separates
+them from true calls is which allele the evidence implies (tandem-repeat copy
+number, the full length of an insertion), not whether evidence exists.
