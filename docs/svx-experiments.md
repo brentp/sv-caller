@@ -86,6 +86,7 @@ has 17 windows and 160 truth events, held out.
 | jsup | Per-breakend evidence: each breakend of a deletion needs evidence of its own (rejected, see manta section; whole chr19 only) | | | | | | |
 | qll-v1 | Quality-aware mismatch costs with a constant mismap, 1e-6 (rejected; section below) | 107 | 12 | 88.9% | | | |
 | qll-v2 | Quality-aware mismatch costs, per-read mismap from MAPQ with floor 1e-6 (adopted; section below) | 106 | 11 | 89.4% | 33 | 3 | 91.2% |
+| ph1 | Read-backed phasing: PHASE annotation only, calls identical; the het and hom filters that would use it are rejected (section below) | 106 | 10 | 90.3% | 33 | 3 | 91.2% |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -1080,6 +1081,77 @@ whole chromosome (strict +2 on chr19, +4 on chr20; location-aware +5 on each) wh
 precision stays within a point (strict chr19 up 1.2 points, chr20 down 0.3). It is not a
 precision gain on its own. The QUAL scale and the LowQual threshold are the open follow-up.
 
+## Read-backed phasing (ph1, 2026-11-07, rejected as a filter)
+
+Idea: a heterozygous SV lies on one haplotype, so its ALT fragments should carry one allele
+at each nearby heterozygous SNP, and its unchanged REF fragments the other. A mixed or
+paralog-driven artifact should draw ALT support from both alleles. A homozygous SV should
+show ALT on both alleles.
+
+What was built (commits 231ff1e, then reverted in 095b9b8, so the code is in history only):
+for each call that passes the other filters, the SNPs in its window (two alleles, each
+0.25 to 0.75 of fragments, depth at least 8, base quality at least 20, outside the call's
+tandem repeat and 20 bp of each breakpoint) are tallied over the fragments that support the
+call (ALT) and over unchanged-REF fragments (reads that cross a breakpoint with at least
+20 bp of gap-free alignment on each side). Reads are streamed per call from the BAM index,
+within the fragment reach (insert median plus 4 sigma). The statistic is the binomial tail
+of contradictions (ALT fragments off the majority ALT allele, plus REF fragments on it) out
+of all observations. It was written as INFO `PHASE` and `PHASEP` and, behind a flag, as a
+`PhaseMismatch` filter on hets.
+
+Coverage (whole chr19, PASS calls of v36 calls, matched by Truvari):
+
+| Call | Matched TP | with informative SNP | FP | with informative SNP |
+|---|---:|---:|---:|---:|
+| het | 83 | 61 | 16 | 11 |
+| hom | 81 | 29 | 10 | 8 |
+
+So about half the calls have no usable SNP. Among SNP-bearing calls, pooled fragments:
+
+| Calls | ALT fragments, minority allele | REF fragments, on the ALT allele |
+|---|---:|---:|
+| TP het | 615, 19 (3.1%) | 573, 53 (9.2%) |
+| FP het | 246, 14 (5.7%) | 334, 60 (18.0%) |
+| TP hom | 404, 90 (22%) | 192, 77 (40%) |
+| FP hom | 50, 6 (12%) | 40, 16 (40%) |
+
+Per call, the ALT minority fraction of TP het calls is zero for 54 of 61. The haplotype model
+holds for most true hets, but REF fragments carry the ALT allele at about 9% of observations
+in true hets, against 18% in false ones. The 1% base-error rate that the binomial test
+assumes is therefore far too tight, and the excess is not caused by alignment at the
+breakpoint: excluding SNPs within 20 bp of each breakpoint (v2 to v3) left the REF rate at
+8.6% to 9.2%. The source of the remaining contradictions was not identified (candidates are
+duplicated sequence at the SNP and unchanged fragments that partly come from the SV
+haplotype). Homozygous TP calls are split across the two alleles only in part (22% minority
+pooled), which is not the balanced split the model predicts.
+
+Effect of each rule on whole chr19 PASS calls, computed from the INFO counts (matched TP
+164, FP 26 before any rule; precision 86.3%):
+
+| Rule | TP removed | FP removed | Precision after |
+|---|---:|---:|---:|
+| Het, binomial at error 0.01, alpha 0.01 | 13 | 3 | 86.8% |
+| Het, binomial at error 0.01, alpha 0.001 | 11 | 3 | 86.9% |
+| Het, binomial at error 0.05, alpha 0.01 | 6 | 2 | 86.8% |
+| Het, binomial at error 0.1, alpha 0.01 | 4 | 2 | 87.0% |
+| Hom, ALT split from 0.5, alpha 0.001 | 6 | 0 | 85.9% |
+
+Every rule removes more true calls than false ones, and the precision gain is at most
+0.7 points for a recall loss of 2 to 8%. None is adopted. The one false call with a clearly
+mixed pattern (DEL 396 bp at chr19:4511363, 18 of 79 ALT fragments on the minority allele,
+49 of 95 REF fragments on the ALT allele) is the only class the statistic isolates here,
+which is one call on chr19.
+
+Checks: the annotation changes no call. The whole chr19 records (7,580, with CHROM, POS,
+REF, ALT, FILTER, SVLEN, SUPPORT and GT) and the whole chr20 records (5,684) are identical to
+v36. On the panel, chr19 sets 4 gives TP 106, FP 10 (strict) and location 117 and 7, the
+same funnel as v36 (`funnel phase-v1 --sets 4`), and chr20 wide gives 33 and 3.
+
+Runtime: whole chr19 took 104 to 110 s against 92 s for v36 on a loaded machine (about
+15% more), and peak RSS stayed near 0.5 GB. An earlier build annotated every candidate and
+took about 5 s per 1 Mb window against 2 s; annotating only calls that pass the other
+filters removed most of that.
+
 ## Open classes
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
@@ -1291,3 +1363,324 @@ filtered 325 (LowSupport 306, Unbridged 11, Small 8), one-end 63, no-allele 42, 
 On the location-aware score Manta leads on whole chromosomes, from insertions placed at
 clip piles without a usable length.
 
+
+## Read-pair evidence in genotyping and filtering (pe, 2026-11-07)
+
+Question: do concordant fragments whose two reads both lie outside an event, the way
+Manta's diploid model and DELLY/LUMPY's paired-end evidence use them, contradict calls that
+the split-read and spanning-read evidence supports?
+
+**Model.** For each call, the concordant fragments (inward pairs, MAPQ at least 20 on both
+reads, span within the discordant limit of 1,038 bp) whose reads both end outside the
+event's repeat-extended extent, plus the anchor, are informative. A fragment with reference
+span `s` has density `p(s + n)` under an allele of net size `n` and `p(s)` under the
+reference. The fragment starts that can show the event number `s - offset`, with `offset`
+the footprint plus room for both reads and the anchor, the same for every allele. Starts are
+Poisson at the contig's median depth over `2 * read length`. Observed fragment density within
+20 kb of the calls was within about 5% of that rate for the calls checked in one window, so
+the rate is not the weak point. The log likelihood at alternate fraction `f` is
+`sum ln((1 - f) p(s_i) + f p(s_i + n)) - rate * ((1 - f) Z_ref + f Z_alt)`, with `Z` the
+integral of density times room up to the discordant limit, plus a 0.1% outlier share per
+fragment. The fractions are those of the genotypes (0.03, 0.5, 0.97).
+
+A consequence limits every use: a fragment of span `s` shows a `L`-bp event only when
+`s >= L + 2 (read + anchor)`, about 680 bp for a 300 bp event with 151 bp reads and the 20 bp
+anchor, which is 1.8 insert sigmas above the median. Most fragments of a typical call are
+therefore uninformative.
+
+**Modes** (`svx call --pair-test`, default `off`):
+
+- `off`: diagnostics only (`PN`, the informative fragment count, and `PLR`, the natural log
+  likelihood ratio of the reference over the best alternate genotype, in INFO). Its records
+  are identical to v36 on all chr19 sets-4 windows and on whole chr19.
+- `filter`: `PairRef` when the reference beats the best alternate genotype by a likelihood
+  ratio of at least 10, with at least 3 informative fragments.
+- `joint`: the pair log likelihoods are added to the binomial read genotype before GT, GQ
+  and QUAL are called, as Manta combines its evidence. No filter is added.
+
+The thresholds (likelihood ratio 10, three fragments) were written here before any pair-based
+run was scored in this round. An earlier attempt (killed, untracked scratch outputs, one
+unscored panel label) had the same thresholds and no scores; its code was reviewed and
+rebuilt here.
+
+**Scores.** Strict is Truvari with GIAB settings, location-aware as in AGENTS.md. Cells are
+found / FP / precision. The `off` build equals v36 on every set.
+
+| Build | chr19 sets 4 strict | chr19 sets 4 location | chr20 wide strict (held out) | chr20 wide location |
+|---|---|---|---|---|
+| svx v36 (= off) | 106 / 10 / 90.3% | 117 / 7 / 93.2% | 33 / 3 / 91.2% | 34 / 3 / 91.2% |
+| filter (PairRef, LR 10) | 106 / 10 / 90.3% | 117 / 7 / 93.2% | 33 / 3 / 91.2% | 34 / 3 / 91.2% |
+| joint | 106 / 10 / 90.3% | 117 / 7 / 93.2% | 33 / 3 / 91.2% | 34 / 3 / 91.2% |
+| size, footprint shared with the alternate (rejected) | 93 / 10 / 89.1% | 104 / 7 / 92.4% | not run | not run |
+| size, alternates within the footprint (rejected) | 101 / 10 / 90.0% | 112 / 7 / 93.0% | not run | not run |
+| Manta | 77 / 8 / 90.0% | 104 / 3 / 96.8% | 35 / 1 / 96.8% | 43 / 0 / 100% |
+
+| Build | whole chr19 (986 truth) strict | whole chr19 location | whole chr20 (804 truth, held out) strict | whole chr20 location |
+|---|---|---|---|---|
+| svx v36 (= off) | 177 / 26 / 86.3% | 195 / 21 / 88.9% | 149 / 23 / 86.1% | 158 / 16 / 90.4% |
+| filter | 176 / 25 / 86.7% | 194 / 20 / 89.4% | 148 / 22 / 86.6% | 157 / 15 / 90.9% |
+| joint | 177 / 26 / 86.3% | 195 / 21 / 88.9% | 149 / 23 / 86.1% | 158 / 16 / 90.4% |
+| Manta | 138 / 16 / 89.0% | 191 / 9 / 94.5% | 136 / 9 / 93.2% | 170 / 3 / 98.0% |
+
+The filter's funnel differs from v36's only by one truth event on each chromosome, moved from
+`strict` to `filtered:PairRef` (whole chr19: strict 177 to 176, PairRef 1; whole chr20:
+149 to 148, PairRef 1). The joint build changed genotypes on 868 of 5,123 sets-4 records
+(for example 0/0 to 0/1 at a few sites, and LowQual and RefGenotype flags), and no
+Truvari outcome changed on any set.
+
+**Informative fragments and the truth (whole chr19, PASS calls, Truvari labels).** Calls
+matched by Truvari (`tp-comp`) against false calls (`fp`), by informative fragment count:
+
+| Informative fragments | True | False |
+|---|---:|---:|
+| 0 | 44 | 10 |
+| 1 to 2 | 17 | 5 |
+| 3 to 4 | 24 | 4 |
+| 5 to 9 | 48 | 5 |
+| 10 or more | 31 | 2 |
+
+Among calls with at least 3 fragments, `PLR` has median -3.4 for true calls and -0.8 for
+false ones. The likelihood ratio of 10 fires on one true and one false call on whole chr19,
+and on one true and one false call on whole chr20 (aggregate counts only). A looser
+cut, `PLR` at least 0, would reject 22 true calls to catch 3 false ones on chr19, and 23 true
+calls to catch 3 false ones on chr20, so it is not a usable rule.
+
+Homozygous calls with no reference reads: 86 PASS `1/1` calls with `REFR` 0 on whole chr19
+(74 true, 9 false, 3 neither matched nor counted as false), and 58 of them have at least 3 informative
+fragments. Deletions where truth is an expansion: 26 wrong-type truth events on whole chr19
+(22 insertions, 4 deletions); PASS deletions lie within 150 bp of them, 6 false calls and 4 true.
+Of the six false calls, three have no informative fragment and three have 1 to 5, with `PLR`
+from -9.8 to +0.2. None is contradicted by its fragments at a likelihood ratio of 10, so the
+pair evidence does not separate these calls here. Four true deletions lie in the same windows.
+
+**Cost.** On one 1 Mb window (chr19_02.8M, shared machine, three runs each): v36 about 2.3 s, `off`
+about 2.3 s, `joint` about 2.4 s, `filter` about 2.5 s. Only the `filter` mode, which adds nothing to the
+genotypes, is a visible cost.
+
+**Rejected and limits.**
+
+- **Size test (PairSize).** The first version compared alternative sizes by the same
+  likelihood, with the footprint of the largest alternative, and removed 13 true calls on
+  sets 4 and no false ones (93 / 10). A second version kept alternatives within the called
+  footprint, so every allele saw the same fragments, and removed 5 true calls with no false
+  one removed (101 / 10). Short deletions were the ones lost. The size test stays out of the
+  code. Both versions lose true short deletions. The likely reason is that the size comparison
+  rests on the far tail of the insert distribution, whose shape the library estimate does not fix.
+- **An earlier size grid bug.** The first size grid kept the called footprint for every
+  alternative size, so alternatives were scored on fragments chosen for another allele.
+  Review found it; the size code was then rebuilt as above.
+- **Joint genotypes.** Genotypes move, and no scored outcome does. Manta-style joint scoring
+  needs a pair signal that is both present and separable, which these events mostly lack.
+- **Filter as a default.** The filter changes one call on each chromosome (precision +0.4 and
+  +0.5 points, recall -1 event each, on whole chr19 and held-out chr20). That is within what
+  one call can move, and it is below the 2% step that AGENTS.md asks for. It stays opt-in
+  (`--pair-test filter`) and is not the default.
+
+The `off` default keeps the diagnostics (`PN`, `PLR`) in the VCF. The filter could be made
+the default only with a rule chosen before results on a new held-out contig.
+
+## Unknown-length insertions in tandem repeats (lenh, 2026-11-08, rejected as default)
+
+Question: should an assembled insertion whose reads do not establish its length be written
+as `<INS>` without SVLEN, so that Truvari neither matches nor penalizes it while the
+location-aware score counts it where it lies? The three truncated false positives named in
+the brief (6995489, 29010245, 18442158) are the motivating cases.
+
+**When the length is established.** A read fixes an insertion's length in two ways. (a) A
+read that carries the whole event with unique anchors on both sides (`SPAN` alt at least
+1, on the alternate haplotype) states the length directly. (b) Outside a tandem repeat, reads
+that fit the haplotype at every base (`BRIDGE`, enforced by the Unbridged filter) determine
+the sequence, and so its length; a chain of overlapping reads through a unique insertion
+cannot be shifted by a different length without mismatches at the overlap. Inside a tandem
+repeat, neither suffices for copy number: an interior read fits every copy count, so
+`BRIDGE` is satisfied by a wrong count, and only (a) fixes the count. Hence the rule: an
+assembled insertion is unknown-length when its reference event lies in a tandem repeat
+and no alternate read spans it (`SPAN` alt 0). Gap, split and mobile-element calls carry
+their own sequence or consensus, so they are not affected. `TANDEM` marks a reference event
+in a tandem repeat of at least two copies (periods up to 100, the `repeat_extent` used
+elsewhere); it is broad, covering 197 of 242 assembled insertions on sets 4 (81%).
+
+**Build (lenh-v3, opt-in `--unknown-length-ins`, default off).** `TANDEM` is always written
+to INFO (no call changes; the default output matches v36 on all 33 chr19 windows of sets 4
+apart from that flag). With the flag, an assembled insertion that is unknown-length is
+written as `<INS>` with `END`, `MINLEN` (the assembled net size, a lower bound), `INSSEQ` (the
+assembled inserted sequence, up to 10 kb) and `IMPRECISE`, and no SVLEN. Assembled insertions
+have no separate left and right clip sequences, so the assembled sequence stands for the
+inserted-sequence evidence. Code: `Call::length_established`, `vcf::record`, `main.rs`
+(`Call.tandem` from `asm::Found.tandem`).
+
+**Why the location-aware score cannot move.** An unknown-length PASS insertion counts as
+found at a truth insertion and as false elsewhere. A wrong-length PASS insertion counts the
+same way (it is moved from strict false positives), so only strict Truvari results change.
+The change can raise strict precision only by dropping calls out of the strict comparison,
+and it cannot raise location-aware precision.
+
+**Cross-tab (sets 4, PASS assembled insertions, v36 calls with TANDEM).**
+
+| Tandem | SPAN alt | Strict TP | Location only | Other FP |
+|---|---|---:|---:|---:|
+| no | 0 | 2 | 0 | 0 |
+| no | 1 or more | 0 | 0 | 0 |
+| yes | 0 | 8 | 1 | 1 |
+| yes | 1 or more | 4 | 1 | 0 |
+
+The rule's unknown set is the yes/0 row: 8 strict TP and 1 location-only (6995489, the
+truncated call). The other two named cases have SPAN 1 (29010245) or 2 (18442158), so the
+rule does not reach them. Among the 8 strict TP, the call length equals the truth size in
+most cases (64 vs 64TR, 52 vs 52TR, 55 vs 55, 114 vs 114TR, 224 vs 224TR), so the rule
+removes correct calls.
+
+Alternatives looked at, not run. UNEXP does not separate them (the 8 strict TP sit at 2 to 88, the truncated call at 38, the other false call at 31): the two named truncated cases with SPAN 1 or 2 have UNEXP 124 and 153, but
+a threshold on UNEXP would be chosen on those cases, so it is not tested. Requiring SPAN 1
+or more for every assembled insertion, not only in repeats, would also drop the 2 non-tandem
+strict TP (an upper bound on the loss, from the same table). Deletions: the same condition
+(tandem, SPAN 0) selects 7 strict TP and 4 FP among PASS assembled deletions on sets 4. A
+deletion's length is fixed by its reference breakpoints, not by sequence the reference lacks,
+but copy number in a repeat is ambiguous in the same way, so the argument is symmetric and
+the count is not in favor. Deletions are not changed.
+
+**Results.** Cells are found / FP / precision. Location-aware found and FP are identical on
+all four sets. The opt-in run is `--unknown-length-ins`.
+
+| Set | Build | Strict | Location-aware |
+|---|---|---:|---:|
+| chr19 sets 4 | svx v36 | 106 / 10 / 90.3% | 117 / 7 / 93.2% |
+| chr19 sets 4 | opt-in (lenh-v3u) | 95 / 9 / 90.4% | 117 / 7 / 93.2% |
+| whole chr19 | svx v36 | 177 / 26 / 86.3% | 195 / 21 / 88.9% |
+| whole chr19 | opt-in | 156 / 25 / 85.6% | 195 / 21 / 88.9% |
+| chr20 wide (held out) | svx v36 | 33 / 3 / 91.2% | 34 / 3 / 91.2% |
+| chr20 wide (held out) | opt-in | 25 / 3 / 88.9% | 34 / 3 / 91.2% |
+| whole chr20 (held out) | svx v36 | 149 / 23 / 86.1% | 158 / 16 / 90.4% |
+| whole chr20 (held out) | opt-in | 124 / 18 / 87.0% | 158 / 16 / 90.4% |
+
+Funnel changes (opt-in against v36). On sets 4, strict 106 to 95 and ins-location 11 to 22; on
+whole chr19, strict 177 to 156 and ins-location 18 to 39; on chr20 wide, strict 33 to 25 and
+ins-location 1 to 9; on whole chr20, strict 149 to 124 and ins-location 9 to 34. Every other
+category is unchanged.
+
+Whole chromosomes give mixed strict precision: down 0.7 points on chr19 (development) and up
+0.9 on chr20 (held out), with strict recall down 10 to 24% (relative) in the four sets. The strict
+false positives removed are few (1 on sets 4, 1 on whole chr19, 5 on whole chr20), against 11,
+21 and 25 strict true positives lost.
+
+**Decision: not adopted as the default.** The rule is principled (it follows where reads
+establish copy number), but in these data it removes correct calls, not truncated ones, and
+it cannot move the location-aware score. The flag stays opt-in so the numbers reproduce. The
+open question is a separator for truncated calls in repeats: SPAN and BRIDGE do not provide
+one, and a UNEXP rule would need a pre-registered threshold tested on chr20 before any use.
+
+## Population SV catalog as a prior (pop, 2026-11-08, neutral; opt-in)
+
+`--population-sv VCF` (default off) reads gnomAD-SV v4.1 sites for the contig being scanned
+(chr19: 36,334 PASS DEL/INS/DUP records; chr20: 27,399; only one contig is held in memory).
+A call matches a catalog allele when a breakpoint lies within the tandem repeat around the
+event plus 100 bp (the repeat extent at either breakpoint), with size ratio at least 0.7
+(`similar`, as in Truvari). DEL matches on both breakpoints; INS on its position; DUP as an
+insertion at either junction of the duplicated segment. The highest matching AF is used.
+
+The prior was fixed before running. A matched allele's haplotype costs
+`--hap-prior - bonus` in the pair choice, with `bonus = min(ln(AF / 1e-3), 5)` nats: zero
+below AF 1e-3 (fewer than about 126 carriers of about 126,000 alleles, too little to tell a
+population allele from a private one), and capped at 5 nats, half of `--hap-prior`, which
+reaches AF about 0.15. Reads still decide; the prior cannot create an allele the reads do
+not favor. `--population-no-prior` keeps only the `POPAF` annotation.
+
+**Circularity.** Whether HG002 (NA24385) or its parents are in gnomAD-SV v4.1 is not
+established. The gnomAD v4 SV announcement (https://gnomad.broadinstitute.org/news/2023-11-v4-structural-variants)
+describes 63,046 unrelated genome-sequenced samples, cites 15 HGSVC samples for long-read
+precision checks (without saying they are in the callset), and names neither HG002 nor its
+family, nor GIAB. The bound: a site enters the prior only at AF of at least 1e-3, about 126
+alleles. One carrier changes such an AF by under 1%, so the bonus by under 0.01 nats. An
+allele carried only by HG002 falls below the floor and earns nothing. The GIAB truth was
+built from the HG002 reads and not from gnomAD, so no label leaks through the catalog.
+
+Chr19 sets 4 (PASS calls, strict and location-aware; Manta and v36 from the tables above):
+
+| Variant | Strict found | FP | Precision | Location found | FP | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| v36 (baseline) | 106 | 10 | 90.3% | 117 | 7 | 93.2% |
+| pop-p1: prior and POPAF | 106 | 10 | 90.3% | 117 | 7 | 93.2% |
+| pop-f0: NovelRepeat filter only | 96 | 7 | 92.2% | 103 | 5 | 94.4% |
+| pop-f1: prior and NovelRepeat filter | 96 | 7 | 92.2% | 103 | 5 | 94.4% |
+| pop-s1: prior, support floor 2 for matched (rejected) | 107 | 12 | 88.7% | | | |
+
+Whole chr19 (986 truth; v36 strict 177/26, location 195/21):
+
+| Variant | Strict found | FP | Precision | Location found | FP | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| v36 | 177 | 26 | 86.3% | 195 | 21 | 88.9% |
+| pop-p1 | 177 | 26 | 86.3% | 195 | 21 | 88.9% |
+| pop-f0 | 161 | 21 | 87.6% | 174 | 17 | 89.9% |
+
+Chr20 held out, wide (161 truth; v36 33/3, location 34/3) and whole chr20 (804 truth; v36
+strict 149/23, location 158/16), aggregate:
+
+| Variant | Chr20 wide strict | FP | Whole strict | FP | Whole location | FP |
+|---|---:|---:|---:|---:|---:|---:|
+| v36 | 33 | 3 | 149 | 23 | 158 | 16 |
+| pop-p1 | 33 | 3 | 149 | 23 | 158 | 16 |
+| pop-f0 | 30 | 2 | 138 | 17 | 144 | 12 |
+
+The funnel shows what the prior does. On chr19 sets 4 it moves 7 truth events from
+`no-allele` to `filtered:LowSupport` (25 to 18), and it leaves the strict set unchanged. On
+whole chr19 `no-allele` falls from 42 to 35 and `LowSupport` rises from 306 to 314. The
+prior reaches the right allele, but reads do not support it enough.
+
+What catalog matches say about truth (chr19 sets 4, all records scored with filters
+ignored, so this includes the filtered ones; `pop-p1`):
+
+| Records | Matched TP | Unmatched TP | Matched FP | Unmatched FP |
+|---|---:|---:|---:|---:|
+| PASS | 49 | 44 | 5 | 5 |
+| LowSupport (alone or with other filters) | 18 | 19 | 38 | 143 |
+
+Matching is informative: 51% of truth-scored records match a catalog allele, against 22%
+of false ones. Among PASS calls, though, it does not discriminate (91% against 90%),
+because the filters already remove most false calls. Among LowSupport records, a match
+gives about 1 TP to 2 FP (18 TP, 38 FP). So a rescue rule is not justified: a support relaxation for
+matched alleles would have to pass records that are about one-third true, and the
+measurement agrees (pop-s1: +1 TP, +2 FP on sets 4).
+
+Rejected variants:
+- **Support floor for matched alleles (pop-s1).** The depth fraction of `LowSupport` is
+  dropped for matched alleles (absolute floor 2). +1 TP, +2 FP on sets 4; not run further.
+  Code removed.
+- **NovelRepeat filter (pop-f0, pop-f1).** Assembled calls inside a tandem repeat (extent of
+  at least 20 bp at a breakpoint) that no alternate read spans, and that match no catalog
+  allele, are marked `NovelRepeat`. Sets 4 loses 10 TP and removes 3 FP; the 10 lost TP are
+  all true tandem-repeat events of 50 to 299 bp. A true event in a repeat longer than a read
+  is seldom spanned, so spanning is not a class signal. Whole chr19 loses 16 TP for 5 FP,
+  chr20 aggregate 11 TP for 6 FP. Code removed.
+
+Costs and limits. The whole-genome gnomAD VCF is 1.7 GB, and the catalog reader scans the
+whole file once for each contig it is given, so use the per-chromosome files. Whole chr19
+took 102 s to call with the prior (run concurrently with other agents, so not a timing
+comparison). The change to default output is nil: the default run matches v36 byte for byte
+on the chr19_01M window, and the prior-only run differs only in the POPAF annotation.
+
+Verdict: opt-in, neutral on every score, kept for the POPAF annotation and as a place to
+test a better prior. It is not a caller improvement, and it should not be defaulted.
+
+## Round of 2026-11-08: four precision ideas, none adopted
+
+Read-pair evidence (pe), length-honest insertions (lenh), read-backed SNP phasing (ph1)
+and a population SV catalog prior (pop) were each tested on v36 (sections above). None
+improved precision without a recall cost large enough to reject it, so the caller is
+unchanged at v36. The opt-in flags named in those sections (`--pair-test`,
+`--unknown-length-ins`, `--population-sv`) were not merged; their code is on the branches
+worktree-agent-a0d18673b9d0b5cce (pe, 957375e), worktree-agent-a16e75ce9039e5883 (lenh,
+df51565) and worktree-agent-a844080ae09672f65 (pop, 379d074). Phasing code was reverted on
+its own branch (worktree-agent-a6d218087eb5e1169).
+
+What the round showed:
+- Spanning read pairs are uninformative for most events at this library (a fragment must
+  exceed the event plus two reads and anchors), and the contradiction test fired on one
+  true and one false call per chromosome.
+- Writing tandem-repeat insertions without spanning reads as unknown-length cannot change
+  the location-aware score (a call at a truth insertion counts either way) and cost strict
+  recall, mostly correct-length calls.
+- SNP phase holds for true heterozygous calls, but reference reads carry the ALT-side
+  allele about 9% of the time in true calls, and every rule removed more true than false.
+- gnomAD-SV matches separate true from false records overall (51% against 22%) but not
+  among PASS calls (91% against 90%), so a prior changes nothing that reaches PASS; HG002 is
+  not named in gnomAD-SV v4.1's sample description.
