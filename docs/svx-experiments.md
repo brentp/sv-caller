@@ -235,6 +235,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr20 | svx v32 | 146 | 24 | 18.2% | 85.5% | 76 s | 0.6 GB |
 | chr19 | svx v34 (depth test, mobile-element 3' end) | 175 | 29 | 17.8% | 84.7% | 119 s | 0.5 GB |
 | chr20 | svx v34 | 145 | 22 | 18.1% | 86.4% | 79 s | 0.6 GB |
+| chr19 | svx v36 (quality-aware likelihood, MaxDepth) | 177 | 26 | 17.9% | 86.3% | 92 s | |
+| chr20 | svx v36 | 149 | 23 | 18.5% | 86.1% | 75 s | |
 | chr19 (development, in-sample) | svx cal1 (calibrated filter, rejected) | 149 | 6 | 15.2% | 95.8% | 152 s | |
 | chr20 (held out) | svx cal1 (calibrated filter, rejected) | 103 | 9 | 12.8% | 91.8% | 155 s | |
 | chr19 | svx v33 (depth test) | 175 | 32 | 17.8% | 83.3% | 127 s | 0.5 GB |
@@ -1272,4 +1274,20 @@ Measured and not used: anchored unmapped mates alone (17% precision at 3 or more
 fraction alone (about 7% at 0.25 or more), and the wide-novelty and low-complexity conditions
 added to the both-sided rule, which removed 20 and 8 false piles of 89 and at most one true
 pile.
+
+### v36 on whole chromosomes, both scores (2026-11-08)
+
+| Chromosome | Caller | Strict found | FP | Precision | Location found | FP | Precision |
+|---|---|---:|---:|---:|---:|---:|---:|
+| chr19 | svx v35 | 175 | 29 | 84.7% | 190 | 25 | 86.8% |
+| chr19 | svx v36 | 177 | 26 | 86.3% | 195 | 21 | 88.9% |
+| chr19 | Manta | 138 | 16 | 89.0% | 191 | 9 | 94.5% |
+| chr20 (held out) | svx v35 | 145 | 22 | 86.4% | 153 | 16 | 90.1% |
+| chr20 (held out) | svx v36 | 149 | 23 | 86.1% | 158 | 16 | 90.4% |
+| chr20 (held out) | Manta | 136 | 9 | 93.2% | 170 | 3 | 98.0% |
+
+Whole chr19 funnel for v36: strict 177, ins-location 18, wrong-length 19, wrong-type 26,
+filtered 325 (LowSupport 306, Unbridged 11, Small 8), one-end 63, no-allele 42, none 316.
+On the location-aware score Manta leads on whole chromosomes, from insertions placed at
+clip piles without a usable length.
 
