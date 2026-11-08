@@ -26,6 +26,11 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##INFO=<ID=BRIDGE,Number=1,Type=Integer,Description=\"Fewest closely fitting reads over any base of an assembled event\">",
         "##INFO=<ID=DEPTHR,Number=1,Type=Float,Description=\"Depth inside over beside a deletion\">",
         "##INFO=<ID=MEI,Number=1,Type=String,Description=\"Mobile-element family of an insertion called from clips\">",
+        "##ALT=<ID=BRK,Description=\"Clipped breakpoint evidence that no call explains\">",
+        "##INFO=<ID=LEFT,Number=1,Type=Integer,Description=\"Fragments clipped before the breakpoint\">",
+        "##INFO=<ID=RIGHT,Number=1,Type=Integer,Description=\"Fragments clipped after the breakpoint\">",
+        "##FILTER=<ID=OneEnd,Description=\"Breakpoint evidence at one end only, no call\">",
+        "##FILTER=<ID=NoAllele,Description=\"Clips at both ends, but no allele was assembled\">",
         "##FILTER=<ID=LowSupport,Description=\"Too few supporting fragments\">",
         "##FILTER=<ID=Small,Description=\"Net change below the minimum size\">",
         "##FILTER=<ID=RefGenotype,Description=\"Reads favor the reference genotype\">",
@@ -45,6 +50,22 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
 
 /// Longest REF or ALT written as sequence.
 const MAX_SEQUENCE: i64 = 10_000;
+
+/// A breakpoint no call explains: `OneEnd` if clips face one way only, `NoAllele` otherwise.
+pub fn breakend(out: &mut impl Write, b: &crate::call::Breakend, contig: &str, fasta: &Fasta) -> std::io::Result<()> {
+    let base = fasta.fetch(contig, b.pos - 1, b.pos);
+    let base = String::from_utf8_lossy(&base).into_owned();
+    let filter = if b.left.min(b.right) < 2 { "OneEnd" } else { "NoAllele" };
+    writeln!(
+        out,
+        "{contig}\t{}\t.\t{base}\t<BRK>\t.\t{filter}\tSVTYPE=BRK;END={};LEFT={};RIGHT={};SUPPORT={}\tGT\t./.",
+        b.pos,
+        b.pos,
+        b.left,
+        b.right,
+        b.left + b.right
+    )
+}
 
 pub fn record(
     out: &mut impl Write,

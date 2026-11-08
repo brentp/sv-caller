@@ -64,3 +64,13 @@ flat depth and no stretched pairs.
    turns these calls off.
 
 See [svx-experiments.md](svx-experiments.md) for the iteration log and current numbers.
+
+## Reporting misses
+
+Clip piles with enough fragments that no call explains are written as non-PASS `<BRK>`
+records (`OneEnd` when clips face one way only, `NoAllele` when both sides are clipped but
+no allele was assembled), with `LEFT` and `RIGHT` fragment counts. `scripts/sv-funnel.py`
+(or `real-panel.py funnel`) uses them, with filtered calls, to say where each missed truth
+event was lost, and reports a location-aware score in which an insertion at the right
+place counts whatever its length (see AGENTS.md).
+

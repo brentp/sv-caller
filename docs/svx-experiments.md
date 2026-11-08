@@ -73,6 +73,7 @@ has 17 windows and 160 truth events, held out.
 | t3 | Seed hit limit 64 to 4096 in ungapped placement (rejected: identical calls) | 90 | 11 | 88.1% | | | |
 | t4 | `--hap-prior 5` (no change to insertions; one more DEL 50-99 TR) | 91 | 11 | 88.3% | | | |
 | v34 | v33 plus mobile-element calls needing an aligned 5' end and a poly-A 3' end (mei2) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
+| v35 | v34 plus non-PASS `<BRK>` records for unexplained clip piles (calls identical) | 104 | 10 | 90.1% | | | |
 | d1 | Alleles read off reads with unique anchors, offered as haplotypes (rejected: no TP, one FP) | 104 | 15 | 85.8% | | | |
 | d2 | Unique-anchor jumps of reads added to direct deletion support (rejected: no TP, 7 FP) | 104 | 21 | 81.3% | | | |
 | d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% | | | |
@@ -865,3 +866,21 @@ Measured and not adopted:
 - Expansions of perfect short repeats, which a k-mer graph cannot spell.
 - Pair-only deletions sized from the median insert (one at 753 bp against 1,127 bp truth;
   its pairs form two populations, see the depth section).
+
+## Location-aware accuracy and the miss funnel (v35, 2026-11-08)
+
+For insertions, the right location matters more than the full length, so results now also
+carry a location-aware score (`scripts/sv-funnel.py`, rules in AGENTS.md), and a funnel of
+where each missed truth event was lost. chr19 sets 4 (570 truth events by the funnel's
+count; Truvari counts 566):
+
+| Caller | Strict found | FP | Precision | Location found | FP | Precision |
+|---|---:|---:|---:|---:|---:|---:|
+| svx v35 | 104 | 10 | 90.1% | 113 | 7 | 93.1% |
+| Manta | 77 | 8 | 90.0% | 104 | 3 | 96.8% |
+
+Manta gains 27 events from insertions at the right place with no usable length (13 of them
+with no length at all). svx has breakpoint evidence at 75 missed events that it never
+reports: one end only at 45, both ends without an allele at 30. Another 181 have a
+LowSupport record nearby, mostly single split reads or thinly supported assembled alleles.
+

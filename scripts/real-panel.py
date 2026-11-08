@@ -11,6 +11,7 @@ cores. Slices and Manta results are cached; caller runs are keyed by a label.
     real-panel.py call LABEL BINARY [-- caller flags]
     real-panel.py score LABEL         # LABEL may be 'manta'
     real-panel.py compare A B         # per-class TP/FP/FN and events found by only one
+    real-panel.py funnel LABEL        # where each truth event was lost; location-aware accuracy
 """
 import argparse
 import concurrent.futures as cf
@@ -302,9 +303,27 @@ def cmd_misses(label, contigs, radius=300, fps=False):
               ("; ".join(f"{c[0] - pos:+d} {c[2]} {c[3]} {c[1]} {c[4]} {c[5]}" for c in near[:4]) or "none"))
 
 
+def cmd_funnel(label, contigs):
+    """Where each truth event was lost, and location-aware accuracy (scripts/sv-funnel.py)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sv_funnel", ROOT / "scripts/sv-funnel.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = score(label, contigs)
+    tmp = PANEL / "scores" / f".{label}.{scope(contigs)}"
+    rows, summary = mod.funnel(out / "bench", out / "truth.no-star.vcf.gz", out / "confident.bed",
+                               tmp / "calls.vcf.gz")
+    print(f"== {label} {scope(contigs)}")
+    mod.report(rows, summary)
+    (out / "funnel.json").write_text(json.dumps(summary, indent=2) + "\n")
+    with open(out / "funnel.tsv", "w") as fh:
+        for t, cat in rows:
+            fh.write(f"{t['chrom']}\t{t['pos']}\t{t['type']}\t{t['size']}\t{t['cls']}\t{cat}\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["windows", "prepare", "manta", "call", "score", "compare", "misses", "fps"])
+    ap.add_argument("action", choices=["windows", "prepare", "manta", "call", "score", "compare", "misses", "fps", "funnel"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--contigs", default="chr19", help="comma-separated: chr19 (development) or chr20 (held out)")
     ap.add_argument("--workers", type=int, default=4)
@@ -338,6 +357,8 @@ def main():
         out, s, unknown = summarize(ns.args[0], contigs)
         print(json.dumps({k: s[k] for k in ("TP-base", "TP-comp", "FP", "FN", "precision", "recall", "f1")}),
               "unknown_INS", unknown)
+    elif ns.action == "funnel":
+        cmd_funnel(ns.args[0], contigs)
     elif ns.action == "misses":
         cmd_misses(ns.args[0], contigs)
     elif ns.action == "fps":

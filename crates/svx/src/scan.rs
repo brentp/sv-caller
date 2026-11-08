@@ -107,6 +107,9 @@ pub struct ContigEvidence {
     pub signals: Vec<(i64, u64)>,
     /// Soft clips at read ends, with sequence, for mobile-element calling.
     pub clips: Vec<Clip>,
+    /// Quality soft clips from confidently placed reads, as (position, clip on the read's
+    /// left, fragment), for reporting breakpoints that no call explains.
+    pub clip_sides: Vec<(i64, bool, u64)>,
 }
 
 impl ContigEvidence {
@@ -404,6 +407,9 @@ pub fn scan<R: Read>(
                     if mean >= p.min_clip_quality {
                         e.signals.push((at, frag));
                         counts.signals += 1;
+                        if mapq >= p.min_mapq {
+                            e.clip_sides.push((at, from == 0, frag));
+                        }
                     }
                 }
             }

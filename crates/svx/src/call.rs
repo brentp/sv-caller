@@ -336,6 +336,52 @@ pub fn genotype(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     (gt, gq, qual)
 }
 
+/// Clipped breakpoint evidence that no call explains, reported so that misses can be
+/// traced to evidence seen at one end only, or at both ends without an allele.
+#[derive(Debug, Clone)]
+pub struct Breakend {
+    pub tid: usize,
+    pub pos: i64,
+    /// Fragments clipped on the read's left (sequence missing before the breakpoint) and right.
+    pub left: u32,
+    pub right: u32,
+}
+
+/// Runs of clips with at least `min_support` fragments, more than `clear` bases from any call.
+pub fn breakends(ev: &ContigEvidence, calls: &[Call], min_support: usize, clear: i64) -> Vec<Breakend> {
+    let mut clips = ev.clip_sides.clone();
+    clips.sort_unstable();
+    let mut spans: Vec<(i64, i64)> = calls.iter().map(|c| (c.start - clear, c.end + clear)).collect();
+    spans.sort_unstable();
+    let explained = |at: i64| {
+        let i = spans.partition_point(|s| s.0 <= at);
+        spans[..i].iter().rev().take(64).any(|s| s.1 >= at)
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < clips.len() {
+        let mut j = i + 1;
+        while j < clips.len() && clips[j].0 - clips[j - 1].0 <= 20 {
+            j += 1;
+        }
+        let run = &clips[i..j];
+        let left: FxHashSet<u64> = run.iter().filter(|c| c.1).map(|c| c.2).collect();
+        let right: FxHashSet<u64> = run.iter().filter(|c| !c.1).map(|c| c.2).collect();
+        let all: FxHashSet<u64> = left.union(&right).copied().collect();
+        let pos = run[run.len() / 2].0;
+        if all.len() >= min_support && !explained(pos) {
+            out.push(Breakend { tid: ev.tid, pos, left: left.len() as u32, right: right.len() as u32 });
+        }
+        i = j;
+    }
+    out
+}
+
+/// Support needed on this contig: the configured minimum, or the depth-scaled one.
+pub fn min_support(ev: &ContigEvidence, p: &CallParams) -> usize {
+    p.min_support.max((p.min_support_fraction * ev.median_depth()).round() as usize)
+}
+
 /// Unfinished calls from gaps, splits and pairs on one contig.
 pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
     let mut calls = gap_calls(ev.tid, &ev.gaps, p);

@@ -428,6 +428,7 @@ fn main() -> std::io::Result<()> {
     let sam_header = indexed.read_header()?;
     let names: Vec<String> = sam_header.reference_sequences().keys().map(|k| k.to_string()).collect();
     let mut calls = Vec::new();
+    let mut breakends: Vec<call::Breakend> = Vec::new();
     let mut evidence_counts = (0usize, 0usize, 0usize, 0usize);
     let mut asm_counts = AsmCounts::default();
     let mut skipped = 0u64;
@@ -467,6 +468,7 @@ fn main() -> std::io::Result<()> {
             call::finish(&mut assembled, &ev, name, &fasta, &call_params);
             let mut merged = merge(direct, assembled, &call_params);
             merged.sort_by_key(|c| (c.start, c.end, c.svlen));
+            breakends.extend(call::breakends(&ev, &merged, call::min_support(&ev, &call_params), 150));
             calls.extend(merged);
         },
     )?;
@@ -496,16 +498,26 @@ fn main() -> std::io::Result<()> {
         asm_counts.events,
     );
     calls.sort_by_key(|c| (c.tid, c.start, c.end));
+    breakends.sort_by_key(|b| (b.tid, b.pos));
     let mut w = BufWriter::new(File::create(&out)?);
     vcf::header(&mut w, &header.contigs, &sample)?;
+    // Calls and unexplained breakpoints, merged in coordinate order.
+    let mut next = breakends.iter().peekable();
     for (i, c) in calls.iter().enumerate() {
+        while let Some(b) = next.next_if(|b| (b.tid, b.pos) < (c.tid, c.start)) {
+            vcf::breakend(&mut w, b, &header.contigs[b.tid].0, &fasta)?;
+        }
         vcf::record(&mut w, c, &header.contigs[c.tid].0, &fasta, i)?;
+    }
+    for b in next {
+        vcf::breakend(&mut w, b, &header.contigs[b.tid].0, &fasta)?;
     }
     let pass = calls.iter().filter(|c| c.filters.is_empty()).count();
     eprintln!(
-        "[{:>7.1}s] wrote {} calls, {pass} PASS",
+        "[{:>7.1}s] wrote {} calls, {pass} PASS, and {} unexplained breakpoints",
         started.elapsed().as_secs_f64(),
-        calls.len()
+        calls.len(),
+        breakends.len()
     );
     Ok(())
 }
