@@ -1684,3 +1684,517 @@ What the round showed:
 - gnomAD-SV matches separate true from false records overall (51% against 22%) but not
   among PASS calls (91% against 90%), so a prior changes nothing that reaches PASS; HG002 is
   not named in gnomAD-SV v4.1's sample description.
+
+## Novel 31-mer discovery (nkd, 2026-11-08, rejected as a default)
+
+Hypothesis. Missed events in the `none` and `one-end` classes never get an assembly window,
+because no run of clip or gap signal from three fragments marks them. Their reads still carry
+31-mers absent from the reference (the oracle in the kmer section), so a trigger built on
+sample-novel 31-mers, as NovoBreak and SVDSS use them, might open windows where assembly then
+finds the allele.
+
+**Trigger as built** (`novel.rs`, `scan.rs`, `main.rs`; on by default, `--no-novel-trigger`
+turns it off). The reference set is the contig's canonical 31-mers (chr19: 48.5 million,
+sorted, deduplicated, bucketed on the top 24 bits; about 0.5 GB), built once per contig. A
+read's 31-mer is a candidate when it is not wholly inside an aligned block with at most one
+mismatch: it overlaps a soft clip of 10 bp or more, an insertion or deletion of any size, or
+two or more mismatches (a clip under 10 bp counts as a mismatch), or the read is of MAPQ below
+10 or is an unmapped mate placed at its anchor (all its 31-mers). Reads are decoded only when
+they can carry a candidate (low MAPQ, a non-M CIGAR, or an edit distance of 2 or more).
+A candidate absent from the reference set is novel. A novel 31-mer is solid where three
+distinct fragments carry it within 300 bp, tracked in a sliding window over the coordinate-sorted
+reads (no contig-wide table). Solid fragments are grouped by anchor, and a group of three
+fragments is a locus. A locus gets a window only where no signal window already overlaps it,
+with the existing repeat extension, flank and 3 kb cap. The existing filters are unchanged.
+Diagnostics: `SVX_NOVEL_DUMP=PREFIX` writes the windows (with source) and solid entries (with
+candidate kind).
+
+**Step 1: measurements on whole chr19 (development, no truth in the caller).** The trigger
+ran once with the dumps; the truth events are joined to the funnel categories.
+
+| Funnel category (v36) | events | signal window covers | novel window only | no window |
+|---|---:|---:|---:|---:|
+| none | 316 | 278 | 12 | 26 |
+| one-end | 63 | 63 | 0 | 0 |
+| filtered:LowSupport | 306 | 269 | 16 | 21 |
+
+Most `none` events already have a window, so window opening is not what loses them. The
+trigger could open at most 38 more for `none` (26 uncovered and 12 novel-only), before the
+assembly would still have to build the allele. The assembly already fails there (see the
+tandem-repeat sections), so this ceiling is small.
+
+Cluster precision (a window overlaps a truth event's nearby region: TR extent plus 200 bp, or
+500 bp outside a TR). A random 1 kb window in the confident BED is near a truth event 4.15% of
+the time, so these shares are at or below chance:
+
+| Windows | count | near truth | share |
+|---|---:|---:|---:|
+| signal (clip and gap piles, v36) | 22,033 | 814 | 3.7% |
+| novel (trigger) | 10,459 | 140 | 1.3% |
+
+Novel windows by the candidate kind that dominates their solid entries: unexplained (clip of
+10 bp or more, indel) 7,145 windows, 0.9% near truth; mismatch cluster 2,703, 1.7%; all-31-mers
+of low MAPQ or unmapped reads 611, 5.1%. The solid entries (11.7 million, about 200 per kb)
+are of the same kinds (6.5 million, 2.8 million and 2.5 million).
+
+Why it is noisy. Solid novel 31-mers are almost everywhere. Of 1,500 random 1 kb positions
+(more than 2 kb from truth), 49% have three or more distinct fragments with solid novel
+31-mers within 500 bp (median 1), against 95% of truth events (median 36). The three-fragment
+rule therefore flags about half of random 1 kb positions, and the truth events differ only in
+their higher counts. The source of the background was not separated further (two-mismatch clusters from the
+sample's own sequence, and diverged repeat copies in low-MAPQ reads are the likely ones). A
+stricter solidity rule, or one that uses only the unexplained kind, would be a parameter change
+on chr19 without a new reason, and none of the kinds is above chance, so none was tried.
+
+**Step 2: panel and whole-chromosome results.** Build `nkd-v2` (the trigger on, as the brief
+asked), against svx-v36 and Manta. Cells are found / FP / precision.
+
+| Set | svx v36 strict | nkd-v2 strict | Manta strict | svx v36 location | nkd-v2 location | Manta location |
+|---|---|---|---|---|---|---|
+| chr19 sets 4 (development, 570 truth) | 106 / 10 / 90.3% | 106 / 11 / 89.4% | 77 / 8 / 90.0% | 117 / 7 / 93.2% | 117 / 8 / 92.3% | 104 / 3 / 96.8% |
+| chr19 whole (development, 986 truth) | 177 / 26 / 86.3% | 179 / 27 / 86.0% | 138 / 16 / 89.0% | 195 / 21 / 88.9% | 197 / 22 / 88.6% | 191 / 9 / 94.5% |
+| chr20 wide (held out, 161 truth, aggregate) | 33 / 3 / 91.2% | 33 / 3 / 91.2% | 35 / 1 / 96.8% | 34 / 3 / 91.2% | 34 / 3 / 91.2% | 43 / 0 / 100% |
+
+Whole chr20 was not run: the panel did not look promising, as the brief's rule requires.
+The trigger-off build (`--no-novel-trigger`) reproduces v36 exactly: identical records on whole
+chr19 and identical panel scores on sets 4.
+
+Funnel changes (strict categories).
+
+| Set | none | one-end | LowSupport | no-allele | wrong-type |
+|---|---:|---:|---:|---:|---:|
+| sets 4, v36 to nkd-v2 | 179 to 176 | 44 to 46 | 177 to 177 | 25 to 25 | 8 to 9 |
+| whole chr19, v36 to nkd-v2 | 316 to 311 | 63 to 65 | 306 to 305 | 42 to 43 | 26 to 27 |
+| chr20 wide, v36 to nkd-v2 | 47 to 46 | 10 to 10 | 40 to 41 | 9 to 9 | 6 to 6 |
+
+Added calls. The trigger adds 3 PASS calls on whole chr19 (none removed), and each lies in a
+novel-only window: chr19:468804 (80 bp deletion, true), chr19:9548945 (135 bp deletion, true),
+and chr19:36728738 (224 bp deletion, false). That is 2 true to 1 false, against the bar of 10
+true to 1 false, so the precision bar is not met. On sets 4 the change is one more false call and
+no truth event gained or lost.
+
+Runtime and memory (same machine, under the shared lock).
+
+| Run | Caller time | Peak RSS |
+|---|---:|---:|
+| Whole chr19, `--no-novel-trigger` (= v36) | 98 s | 0.54 GB |
+| Whole chr19, trigger on | 232 s | 1.36 GB |
+| Panel sets 4 (33 windows), trigger off | 64 s (2 s per window) | |
+| Panel sets 4 (33 windows), trigger on | 191 s (about 6 s per window) | |
+
+The added time is the chromosome-wide reference set (about 3 to 4 s, paid again by each
+1 Mb panel window, since each slice is its own process), and about 120 million candidate
+31-mers, 85 million of them novel, handled on the scan. The trigger added about 130 s to the
+whole-chromosome run.
+
+Verdict: rejected as a default. The trigger's windows are near truth 1.3% of the time, against
+3.7% for clip piles and a chance rate of 4.2%, and it adds calls at 2 true to 1 false, far
+below the 10 to 1 bar. The window-opening ceiling is small (38 `none` events at most). The branch keeps the code
+on by default, as the brief asked; `--no-novel-trigger` gives v36 exactly. Unit tests (18)
+pass. Not done: a stricter solidity rule, an unexplained-only trigger, and any test of the
+background source; these were not justified by the step-1 numbers.
+
+Scripts for the measurements are kept in the session scratchpad (not in the repository):
+`nkd_measure.py` (window coverage, fragment counts), `nkd_measure2.py` (cluster precision and
+candidate kinds) and `nkd_added.py` (added calls with their Truvari status).
+
+## Unexplained novel k-mers (unx, 2026-11-08, rejected as a filter; metrics kept as INFO)
+
+Question: do the reads at a locus carry solid 31-mers that the reference lacks and that a
+call's chosen haplotypes do not contain? A complete allele should explain nearly all of
+them, so the count separates a complete call from a wrong or partial representation. This
+is the converse of the kmer section above, which tested the call's own junction k-mers.
+
+**Build.** `novel.rs`. The reference is the canonical 31-mers of the whole contig, sorted
+and deduplicated (`ContigKmers`, built once per contig; about 0.5 GB for chr19). Locus
+reads are those `assemble` already uses (primary reads trimmed to the window plus 30 bp,
+and unmapped mates placed there). A read k-mer is novel when the contig lacks it. A novel
+k-mer is ignored when its read occurrence lies in one aligned block of the read with at most
+one mismatch against the reference (a sample SNP); `LocusRead.ref_pos` carries the
+alignment. Unaligned reads skip that test. A novel k-mer is solid in 3 or more fragments. It
+is explained when the chosen haplotype pair (padded with 200 bp of flank) holds it. INFO
+fields: `UNX` (solid and unexplained), `EXP` (solid and explained), `UFRAG` (fragments with
+an unexplained k-mer). Assembled calls take their window's values. Direct calls are measured
+on reads over the event plus 150 bp, against the reference with the event applied (spans
+above 10 kb and imprecise insertions have none).
+
+**Calls unchanged.** The metrics-only build reproduces v36's calls: identical records in
+all 33 chr19 sets-4 windows, and whole chr19 177 TP, 26 FP. Peak RSS is 1.04 GB against
+545 MB for v36 (whole chr19); the contig k-mer set is most of the difference. Novelty costs
+about 25 s of a 122 s call. It is INFO-only, so it could be made opt-in.
+
+**Distribution (whole chr19, labelled by the GIAB whole-chromosome benchmark; PASS calls
+only).** Labels: TP is in `tp-comp`, FP in `fp`; 164 TP and 26 FP are labelled.
+
+| Group | n | UNX 0 | UNX 5+ | UNX 20+ | median UNX | median UNX / (UNX + EXP) |
+|---|---:|---:|---:|---:|---:|---:|
+| TP, all | 164 | 51% | 41% | 28% | 0 | 0.02 |
+| FP, all | 26 | 23% | 77% | 62% | 43.5 | 0.92 |
+| TP assembled | 132 | 59% | 32% | 18% | 0 | 0.00 |
+| FP assembled | 19 | 32% | 68% | 53% | 25 | 0.75 |
+| TP direct, precise | 20 | 20% | 75% | 70% | 25 | 0.56 |
+| FP direct, precise | 5 | 0% | 100% | 100% | 166 | 0.95 |
+| TP direct, pair-only | 12 | 17% | 83% | 67% | 34.5 | 1.00 |
+| FP direct, pair-only | 2 | 0% | 100% | 50% | 425 | 1.00 |
+| TP deletion, TR | 109 | 55% | 36% | 24% | 0 | 0.00 |
+| FP deletion, TR | 19 | 32% | 68% | 53% | 25 | 0.92 |
+| TP insertion, TR | 34 | 41% | 56% | 41% | 7.5 | 0.05 |
+| FP insertion, TR | 5 | 0% | 100% | 100% | 157 | 0.62 |
+
+Tandem-repeat status is a port of `repeat_extent` at each breakpoint. The direct-call
+rows are not a clean test: a breakpoint a few bases off, or a sample small indel the
+haplotype lacks, makes its junction k-mers unexplained even for a true call. In the chr19:30.8M
+window, the unexplained k-mers of a true deletion at 30,796,449 (unexplained 91, explained
+0) lie 1 to 4 kb from it, at 30,797,000 to 30,801,000, in neighbouring sequence that its
+own window does not reach. Unaligned mates were not the source there: all 832 unexplained
+solid k-mers over its 20 loci were supported by aligned reads.
+
+**Rescue of filtered calls.** Among non-PASS calls of at least 50 bp, 95 lie near a truth
+event of the same type and size (approximate: 500 bp and 0.7 size similarity, not Truvari).
+Of these, 33 have UNX of 20 or more, against 951 of 3,577 other filtered calls. A rule
+that rescues high-UNX filtered calls would add about 30 true calls for about 950 false ones.
+Not pursued.
+
+**Rules tried.** Each was built and measured on the chr19 sets-4 panel and on whole chr19.
+
+- (b) Pair choice: among pairs within `hap_prior` nats of the best, the pair that explains
+  the most solid novel k-mers. No change in PASS calls on chr19 sets 4 (125 and 125) or on
+  whole chr19 (211 and 211, identical scores). Not committed; code reverted.
+- (a) Window retry. A locus whose chosen pair leaves UNX of 20 or more, with UNX at least
+  EXP, is assembled again over a window that reaches its unexplained k-mers within 1 kb
+  beyond the window (at most `max_window`). The wider result is kept when it leaves fewer
+  unexplained. Retried 60 loci and kept 21 on sets 4, changing three PASS calls, all deletions
+  of 50 bp or less (not scored). Whole chr19: 177 TP and 27 FP (v36: 26). Against v36's
+  PASS records, one deletion at 950 kb changed size, one at 38.86 Mb was lost, and two
+  deletions at 6.70 Mb were added (55 and 122 bp, so the extra FP). Rejected. Commit d48da98.
+- (c) Bare filter, `Unexplained` (non-PASS), for assembled calls with UNX of 20 or more and
+  UNX at least EXP. Pre-registered before any chr20 run: the rule and its origin (chr19
+  distributions only) were written to a note with a timestamp at 15:54Z, 2026-11-08, and the
+  threshold was chosen from those chr19 numbers, so chr20 is the only held-out check.
+  Results below. Rejected; commit 3cb45b4 (the code is removed in 4078b22).
+
+**Scores.** Strict Truvari (GIAB settings) and location-aware, found / FP / precision.
+
+| Set | svx v36 | unx-c1 (c) | Manta |
+|---|---|---|---|
+| chr19 sets 4, strict | 106 / 10 / 90.3% | 102 / 8 / 91.8% | 77 / 8 / 90.0% |
+| chr19 sets 4, location | 117 / 7 / 93.2% | 111 / 6 / 93.9% | 104 / 3 / 96.8% |
+| chr20 wide (held out), strict | 33 / 3 / 91.2% | 31 / 1 / 96.7% | 35 / 1 / 96.8% |
+| chr20 wide (held out), location | 34 / 3 / 91.2% | 32 / 1 / 96.7% | 43 / 0 / 100% |
+| whole chr19, strict | 177 / 26 / 86.3% | 169 / 18 / 89.7% | 138 / 16 / 89.0% |
+| whole chr19, location | 195 / 21 / 88.9% | 179 / 16 / 90.9% | 191 / 9 / 94.5% |
+| whole chr20 (held out), strict | 149 / 23 / 86.1% | 143 / 16 / 89.6% | 136 / 9 / 93.2% |
+| whole chr20 (held out), location | 158 / 16 / 90.4% | 150 / 10 / 93.5% | 170 / 3 / 98.0% |
+
+Precision rises on all four score sets on both chromosomes, but the recall cost is not
+little: whole chr19 loses 8 strict and 16 location-aware found events (4.5% and 8.2%); whole
+chr20 loses 6 and 8 (4.0% and 5.1%). About half of the calls it removes are true (chr19
+strict: 8 true, 8 false), so it trades recall for precision one for one. The sets-4 losses
+were all tandem-repeat deletions of 50 to 299 bp. Whole chr19 funnel for c1 (v36 in
+brackets): strict 169 (177), ins-location 10 (18), wrong-length 14 (19), wrong-type 13 (26),
+filtered 323 LowSupport, 11 Unbridged, 10 Small, 5 Unexplained (v36: 306 LowSupport, 11
+Unbridged, 8 Small, no Unexplained), one-end 63 (63), no-allele 42 (42), none 326 (316).
+
+**Runtime and memory** (whole chr19 call alone, `/usr/bin/time -v`, shared machine). v36:
+1 min 38 s, 545 MB. Metrics build: 2 min 01 s, 1.04 GB, of which novelty 25 s. Filter build
+(same work): 2 min 23 s, 1.04 GB. Pair-choice build: 2 min 11 s, 1.04 GB.
+
+**Why it is not a filter.** The unexplained count does separate calls, which is the
+useful result: 82% of true assembled calls leave fewer than 20 unexplained k-mers, against
+47% of false ones. But the separation is not clean enough to remove calls without
+recall cost. True calls in neighbouring unrepresented sequence (the unexplained k-mers
+lie beyond their own window) and direct or pair-only calls with imprecise breakpoints both
+carry high counts. Retrying the window found no better allele there, and the pair choice
+never changed a call.
+
+**Open:** the explanatory k-mers may need a locus for the neighbouring sequence, that is an
+assembly seeded at the cluster of unexplained k-mers rather than an extended window. A
+test that scores breakpoint error for direct calls would separate imprecise representation
+from missing alleles. The threshold of 20 is not calibrated against a null (complete calls
+at random loci), which would be the next step before any filter.
+
+Branch `worktree-agent-a058d220d6937c7a8` (not pushed). Commits: 9d103cc (metrics, WIP),
+d48da98 (window retry, WIP, rejected), 3cb45b4 (bare filter, WIP, rejected), 4078b22
+(metrics kept, filter removed; the code the default calls come from). The final tree equals
+9d103cc in `crates/svx`, so calls match v36.
+
+## Joint genotyping of candidate alleles (jgt, 2026-11-08, rejected as a default)
+
+Question: do the candidate alleles of a locus compete for the same reads? Each assembly
+window chooses its own pair, and direct calls are genotyped alone, so a right allele from
+another source or window is never offered against a wrong one. A joint choice over every
+candidate at a locus (Paragraph, GraphTyper, Octopus style) might recover LowSupport
+tandem-repeat deletions and demote VNTR false positives.
+
+**Step 1: bound from existing candidates (whole chr19, v36, 986 truth; 306 LowSupport).**
+Candidates are every svx record of type DEL or INS in `svx-v36.chr19.vcf.gz`, filtered or
+not. A candidate matches a truth event when its type agrees, sizes are within 70%, and both
+breakpoints lie within 500 bp (or, for a tandem-repeat truth event, both lie in its repeat
+extent plus 500 bp).
+
+| Question | 500 bp | 500 bp or repeat extent |
+|---|---:|---:|
+| LowSupport truth events with a matching candidate of any filter | 94 of 306 | 97 of 306 |
+| of which every matching candidate carries LowSupport | 84 | 87 |
+| LowSupport-only matching candidate (the rule's rescue scope) | 33 | 34 |
+| PASS false calls (26) with a competing candidate matching an unmatched truth event | 2 of 26 | 2 of 26 |
+
+The ceiling on recall from re-genotyping existing candidates is therefore about 97 of 986
+truth events, and only about a third of those carry no other filter. The loser side is
+similarly small: 2 of 26 PASS false calls have a competitor that matches a truth event.
+The remaining false calls have no candidate of the right size and place at all (the
+wrong-allele class in the VNTR sections above). A joint choice over existing candidates
+cannot reach them.
+
+**Build (jgt-v1 to v4, `crates/svx/src/joint.rs`, default on; `--no-joint` turns it off).**
+After `finish`, all candidates with a sequence are grouped into loci (overlapping spans,
+or spans within 150 bp of each other's tandem-repeat extent). Each read in a locus (as
+`locus_reads`, trimmed to the locus plus 30 bp) is placed on each haplotype with the
+assembler's ungapped placement and mismatch costs (`asm::ungapped_mismatches`, reused).
+Haplotypes are the reference; each candidate alone; each candidate on each substitution-only
+assembled background; pairs of non-overlapping candidates on the reference (at most 32).
+A diploid pair is scored by the read mixture, with `ln(1 / 1e-3)` = 6.9 nats per allele copy
+(a locus carries an SV allele copy with probability about 1e-3). Winners take GT from the
+pair and GQ from the likelihood ratio against the best pair without them. A `LowSupport`
+winner loses that filter when its QUAL (the same ratio, phred-scaled) is at least 20. Other
+filters are unchanged. Losers get `Outcompeted`.
+
+Every version below ran on chr19 sets 4 against svx-v36 (`real-panel.py`, strict, Truvari
+GIAB settings). Cells are found / FP / precision.
+
+| Build | Change | chr19 sets 4 | chr20 wide (held out) |
+|---|---|---:|---:|
+| svx-v36 | baseline | 106 / 10 / 90.3% | 33 / 3 / 91.2% |
+| jgt-v1 | candidates only, reference haplotypes; demote and rescue | 80 / 12 / 86.4% | |
+| jgt-v1, no demotion | rescue only | 111 / 15 / 87.3% | |
+| jgt-v1, no rescue | demotion only | 70 / 7 / 90.4% | |
+| jgt-v2 | + substitution-only assembled backgrounds | 81 / 12 / 86.5% | |
+| jgt-v3 | + demotion not applied to an allele the pair carries in another representation (`same_event`) | 85 / 12 / 87.0% | |
+| jgt-v4 | + demotion only where some read fits the reference over the allele by more than 1 nat | 87 / 12 / 87.2% | 31 / 4 / 88.2% |
+| jgt-v4, no rescue | demotion only | 77 / 7 / 91.1% | 29 / 1 / 96.6% |
+| jgt-v4, no demotion | rescue only | 111 / 15 / 87.3% | 34 / 6 / 84.6% |
+| `--no-joint` on jgt-v4 | identical calls to svx-v36 (checked per window) | 106 / 10 / 90.3% | |
+| Manta | | 77 / 8 / 90.0% | 35 / 1 / 96.8% |
+
+The v4 full build was also scored on whole chr19 (strict and location-aware, with the same
+method as the table at the top of this log):
+
+| Build | whole chr19 strict | location-aware |
+|---|---:|---:|
+| svx-v36 | 177 / 26 / 86.3% | 195 / 21 / 88.9% |
+| jgt-v4 | 162 / 28 / 84.9% | 180 / 23 / 87.6% |
+| Manta | 138 / 16 / 89.0% | 191 / 9 / 94.5% |
+
+Location-aware on chr19 sets 4: svx-v36 117 / 7 / 93.2%, jgt-v4 101 / 8 / 91.5%, Manta 104
+/ 3 / 96.8%.
+
+**Funnel changes.** Sets 4 (v36 to jgt-v4): strict 106 to 87, `filtered:LowSupport` 177 to
+149, `filtered:Outcompeted` 0 to 12, `filtered:Unbridged` 10 to 18, `filtered:Small` 5 to
+16, `ins-location` 11 to 14. Whole chr19 (v36 to jgt-v4): strict 177 to 162,
+`filtered:LowSupport` 306 to 254, `filtered:Small` 8 to 31, `filtered:Unbridged` 11 to 29,
+`filtered:Outcompeted` 0 to 13, `wrong-length` 19 to 12, `none` 316 to 318. The rescue moved
+truth events from LowSupport to Small and Unbridged; a rescued call still fails those, so it
+gains nothing.
+
+**Runtime and memory.** Whole chr19, one run each under the lock: svx-v36 95 s wall, 544 MB
+peak RSS; jgt-v4 110 s, 549 MB. The joint pass itself took 11.5 s of that (about 0.3 to 0.4
+s per 1 Mb window). Sets 4 caller time 63 s against 78 s.
+
+**What the failures showed** (chr19, from `SVX_DEBUG` at the lost calls):
+
+- **Reference-only haplotypes lose true tandem-repeat deletions** (v1). At
+  chr19:10,526,027 (50 bp, 12 fragments, REFR 20) the assembler's chosen pair is the
+  reference with a 50 bp deletion haplotype, which it scores 142 nats above the reference.
+  In the joint model the deletion on the reference is worse than the reference overall, with
+  about 20 reads fitting the reference better by about 10 nats each, and the reference pair
+  wins. The assembler's own haplotypes for that window were not compared allele by allele,
+  so the cause is not pinned down beyond this. Backgrounds that differ from the reference by
+  an indel cannot be cut at the locus's coordinates, so v2 offered only the
+  substitution-only backgrounds, and this locus was not re-examined under v2. At
+  chr19:6,948,981 (84 bp, PASS, SPAN 7) the assembler's chosen background is a 13 bp
+  deletion, which the joint model does not have (the reads favour the reference by about
+  100 nats, v4). v2 gained one TP.
+- **Alleles in another representation demoted true calls** (v1 to v3). At chr19:4,672,105 the
+  PASS 52 bp deletion lost to an assembled 57 bp replacement with 5 bp inserted, a different
+  sequence for the same event that Truvari matches. The winner was not PASS, so the event
+  vanished. Demotion now skips an allele that the pair carries in an equivalent form
+  (`asm::Ev::same`'s criterion: similar net size, starts within 50 bp). +5 TP.
+- **Absent evidence demoted true calls** (v3 to v4). The AluY insertion at chr19:45,010,329
+  (304 bp, 19 clipped fragments) has reads that place at the ungapped mismatch floor on both
+  haplotypes. The prior of 6.9 nats then decides against it, although no read favours the
+  reference. Demotion now needs a read that fits the reference over the allele by more than
+  1 nat. +2 TP.
+
+What remains is not a threshold: the joint model, with ungapped placement and
+reference-or-substitution backgrounds, cannot score the calls that carry most of the
+recall loss (tandem-repeat deletions and insertions whose reads carry the sample's indels,
+and insertions whose clipped reads do not place). Demotion on the remaining rule removes
+true calls at about ten to one against false ones on chr19, and on held-out chr20 the
+demotion-only build gives 4 fewer true calls for 2 fewer false ones. The rescue rule adds
+as many false calls as true ones on chr19 (+5 each) and more on held-out chr20 (+1 true,
++3 false).
+
+**Not tried.** Indel-carrying backgrounds, mapped to the locus through an alignment of each
+assembled path (`asm::align`), would be the next test of the first class. They need the path's
+coordinates mapped onto the locus, and the candidate's reference span mapped onto the
+background, so the change is more than a relabelling. The prior's rate (1e-3) was kept as
+stated; it was not tuned.
+
+**Decision.** Not adopted. The default build stays on in this branch only because the brief
+asks for it; it loses recall on chr19 (sets 4, whole chromosome) and on held-out chr20 wide,
+and it should not be merged. `--no-joint` reproduces svx-v36 calls.
+
+Code: `crates/svx/src/joint.rs` (new), `asm.rs` (`seed_index`, `mismatch_costs`,
+`ungapped_mismatches` made `pub(crate)`; `assemble` returns its substitution-only
+backgrounds), `main.rs` (candidates pooled after `finish`, joint pass, flags
+`--no-joint`, `--no-joint-demote`, `--no-joint-rescue`), `vcf.rs` (`Outcompeted` FILTER
+header). Branch `worktree-agent-a1a2f1faddaffabf0`.
+
+## Mate-anchored read recruitment (mrr, 2026-11-08, not adopted)
+
+Hypothesis. Tandem-repeat insertions are the largest missed class (whole chr19: `none` 316, `wrong-type` 26). A plausible cause is that the reads carrying an expanded array are missing from the windows. Such reads often map with MAPQ below 10, so the window never sees them, while their mates anchor confidently outside the array. Manta, SvABA and GRIDSS recruit those mates. Question: do the recruitable mates exist, do they carry the insertion, and does recruiting them change the calls?
+
+### Step 1: measurement (whole chr19 BAM)
+
+Loci: truth TR insertions in `none`, `wrong-type` and `strict`, v36 PASS false calls in tandem repeats, and random TR loci in the confident BED at least 2 kb from any truth position (null). The TR extent is a port of `call::repeat_extent` at the position. An anchor is a primary read with MAPQ at least 20, lying within 600 bp outside the TR extent and facing the locus. A recruitable mate has MQ below 10, lies more than 1 kb away, or is unmapped. A mate on another contig is absent from this BAM and is counted separately.
+
+Per locus, all TR lengths:
+
+| Class | Loci | Mean recruitable mates | Loci with one or more | Mean anchors | Mates on another contig (per locus) |
+|---|---:|---:|---:|---:|---:|
+| truth, strict | 24 | 3.3 | 83% | 98.7 | 2.4 |
+| truth, `none` | 233 | 9.0 | 84% | 99.2 | 6.0 |
+| truth, `wrong-type` | 22 | 8.3 | 82% | 102.9 | 3.2 |
+| v36 PASS false call in a TR | 17 | 8.5 | 94% | 112.8 | 3.7 |
+| null TR loci | 400 | 1.2 | 43% | 99.4 | 1.1 |
+
+Length matched, by TR extent (truth `none` against null):
+
+| TR extent (bp) | Truth `none` loci | Mean | Null loci | Mean |
+|---|---:|---:|---:|---:|
+| 0 to 49 | 46 | 5.4 | 153 | 0.5 |
+| 50 to 99 | 39 | 8.1 | 16 | 1.0 |
+| 100 to 199 | 72 | 8.9 | 120 | 1.3 |
+| 200 to 399 | 34 | 10.8 | 86 | 1.6 |
+| 400 and over | 42 | 12.5 | 25 | 3.0 |
+
+Of the recruitable mates at truth `none` loci, 1,736 are low-MAPQ (62% of all of them at MAPQ 0), 248 unmapped and 106 distant (MAPQ 10 or more).
+
+Sequence check (`step1b`). For each recruitable mate, the share of its 12-mers (both strands) found in the truth insertion's ALT sequence, and in the reference TR extent. A mate is ALT-specific when at least half its 12-mers are in the ALT and fewer than half are in the TR extent. Controls are ordinary anchored mates (MAPQ 10 or more, within 1 kb) at the same loci.
+
+| Group | Mates | ALT-specific |
+|---|---:|---:|
+| truth `none`, recruited | 2,090 | 335 (16%) |
+| truth `none`, control | 1,847 | 121 (7%) |
+| truth strict, recruited | 80 | 28 (35%) |
+| truth strict, control | 192 | 4 (2%) |
+| truth `wrong-type`, recruited | 183 | 25 (14%) |
+| truth `wrong-type`, control | 176 | 14 (8%) |
+
+Reading. Recruitable mates are 4 to 12 times more common at missed TR insertions than at null loci of the same TR length, and enriched for the insertion's sequence (2.3 times at missed loci, 17 times at strictly found ones). Most of them (84% at missed loci) carry no ALT-specific sequence, so they are mainly repeat copies. The chr19-only BAM hides about 6% of anchors at missed loci (their mates lie on other contigs, against 1% at null loci). Whether those mates carry the expansion cannot be measured here. If their low-MAPQ share matched the chromosome's, a whole-genome BAM would add about 5% more recruitable mates per locus.
+
+### Step 2: build
+
+Code: `crates/svx/src/main.rs` (`locus_reads`, `anchor_of`, `recruit_mates`), `asm.rs` (`LocusRead.recruited`, `AsmParams.recruit_reach`, `recruit_cap`).
+
+- Anchors: primary, MAPQ at least 20, inward pair, facing the window when beside it, within the insert reach (median + 2 sigma, 709 bp for this library), mate on the same contig with MQ below 10.
+- Fetch: each recruited mate is read by its PNEXT through the index (requests within 500 bp merged), matched by name and read-of-pair bits, and taken whole (151 bp, not trimmed to the window).
+- Orientation: a pair that is inward keeps the stored sequence (reference orientation); one that is not is reverse-complemented to the orientation its pair implies.
+- Mapping chance: the anchor's MAPQ capped at 20 (chance 0.01). The cap of 10 gave the same calls as 20 but one, so it is not the lever.
+- Evidence: a recruited fragment informs the likelihood only. It does not add support, allele fraction or spanning reads, because those thresholds are set for fragments observed at the locus.
+- Not recruited: distant mates with MAPQ 10 or more. Those are confidently placed at their own locus, so their sequence is not this window's.
+- Window cap kept at 3 kb.
+- Default on. `--no-recruit` gives v36 output byte for byte (checked on the chr19_02.8M slice). `--recruit-mapq` sets the cap.
+
+### What was tried (chr19 sets 4, strict; v36 is 106 TP, 10 FP)
+
+| Variant | TP | FP | Precision | Location TP / FP |
+|---|---:|---:|---:|---|
+| v36 | 106 | 10 | 90.3% | 117 / 7 (93.2%) |
+| All mates (low, distant, unmapped), cap 20 | 107 | 16 | 85.5% | 119 / 12 (89.1%) |
+| All mates, cap 10 | 107 | 16 | 85.5% | calls equal to the cap-20 run but one |
+| Low-MAPQ mates only | 107 | 13 | 87.8% | |
+| All mates, recruited fragments not counted as evidence | 107 | 15 | 86.2% | |
+| Low-MAPQ only, not counted (the default) | 107 | 12 | 88.7% | 118 / 9 (91.5%) |
+| Default plus 20 kb window cap (rejected) | 108 | 12 | 88.7% | 1 more TP (DEL 100 to 299 TR at 3,175,613) |
+| Manta | 77 | 8 | 90.0% | 104 / 3 (96.8%) |
+
+The first build added six strict false positives. All were deletions, or a 113 bp insertion, that moved from `LowSupport` or `LowAlleleFraction` to PASS, so recruited fragments were raising support and allele fraction. Not counting them removes most of that. The default adds two (15,677,263 DEL 97 and 56,079,990 DEL 621). The low-MAPQ restriction and the not-counted rule were both chosen after looking at these chr19 false positives, so chr20 is the only held-out check of those choices.
+
+Why no TR insertion class moves. On sets 4 every insertion class is unchanged (50 to 99 TR 5, 100 to 299 TR 5, 300 to 999 TR 0, 1 kb and over TR 0). The largest recruitment signal is the 16.9 kb expansion at chr19:34,392,183, with 80 recruited ALT-specific mates. Its assembly window is 4.3 kb with 3,567 reads, and the path search finds only the reference (`SVX_DEBUG`). Those mates lie inside the array, where their 12-mers are repeats, so no unique path spells the expansion. The window cap is not its limit (the window is 4.3 kb), and raising the cap to 20 kb left it unchanged. Recruited reads do not supply copy number, as in t1.
+
+### Results
+
+Chr19 sets 4 (development), chr20 wide (held out, aggregate), whole chromosomes. Strict is Truvari with GIAB settings; location-aware is `sv-funnel.py` as in AGENTS.md. Cells are found / FP / precision.
+
+| Set | svx v36 strict | mrr strict | Manta strict | svx v36 location | mrr location | Manta location |
+|---|---|---|---|---|---|---|
+| chr19 sets 4 | 106 / 10 / 90.3% | 107 / 12 / 88.7% | 77 / 8 / 90.0% | 117 / 7 / 93.2% | 118 / 9 / 91.5% | 104 / 3 / 96.8% |
+| chr20 wide (held out) | 33 / 3 / 91.2% | 38 / 1 / 97.1% | 35 / 1 / 96.8% | 34 / 3 / 91.2% | 39 / 1 / 97.1% | 43 / 0 / 100% |
+| whole chr19 (development, 986 truth) | 177 / 26 / 86.3% | 180 / 28 / 85.6% | 138 / 16 / 89.0% | 195 / 21 / 88.9% | 194 / 24 / 87.7% | 191 / 9 / 94.5% |
+| whole chr20 (held out, 804 truth) | 149 / 23 / 86.1% | 160 / 23 / 86.8% | 136 / 9 / 93.2% | 158 / 16 / 90.4% | 170 / 15 / 91.4% | 170 / 3 / 98.0% |
+
+Funnel changes (v36 to mrr):
+
+| Category | Sets 4 | Whole chr19 | Whole chr20 |
+|---|---:|---:|---:|
+| strict | 106 to 107 | 177 to 180 | 149 to 160 |
+| `none` | 179 to 175 | 316 to 312 | 245 to 239 |
+| `filtered:LowSupport` | 177 to 176 | 306 to 304 | 249 to 249 |
+| `wrong-type` | 8 to 11 | 26 to 29 | 25 to 22 |
+| `wrong-length` | 5 to 8 | 19 to 22 | 11 to 12 |
+| `ins-location` | 11 to 11 | 18 to 14 | 9 to 10 |
+| `no-allele` | 25 to 27 | 42 to 44 | 39 to 40 |
+| `one-end` | 44 to 43 | 63 to 63 | 32 to 30 |
+
+Sets 4 insertion classes, strict, v36 against mrr: seven of eight unchanged. The eighth, 100 to 299 bp insertions outside a TR, gains one truth event (chr19:4,965,573); the TR classes do not move.
+
+Runtime and memory. Sets 4, back to back: v36 57 s, mrr 67 s (about 1.7 s and 2.0 s per 1 Mb window). Whole chr19: v36 95 s (assembly 74 s), mrr 118 s (assembly 94 s), peak RSS 544 MB for both. Whole chr20 mrr: 104 s, 572 MB. Recruitment adds about 25% to assembly time, within the 2 s per Mb budget on the panel.
+
+Verdict. Not adopted. The adoption rule needs both contigs to rise on both scores (or recall to rise with precision unchanged). Strict precision falls 0.7 points on whole chr19 and rises 0.7 on chr20. Location-aware precision falls 1.2 points on chr19 (21 to 24 false positives, one fewer truth event found) and rises 1.0 on chr20. The held-out gain is real but the development contig does not confirm it. Whole chr20 gains 11 strict TP with no new false positives (23 before and after). The branch keeps recruitment on by default as requested, with `--no-recruit` to turn it off, so the team can decide on the held-out result.
+
+Limits.
+- Only chr19 and chr20 BAMs are available, so mates on other contigs are absent (6% of anchors at missed loci, 1% at null loci). A whole-genome BAM would add those mates, perhaps about 5% more recruitable mates per locus. The effect on the expansion's sequence is not measured.
+- Recruitment reaches only existing windows. Events with no signal window (8 of the 143 TR-insertion misses in the t-round table) get nothing.
+- Distant mates with MAPQ 10 or more are not recruited (a design choice, argued above). Step 1 counted them and they add little (0.45 per truth locus against 0.20 null).
+- The call-level diff was inspected for the first build and the final build, and one locus was debugged. No jigv review of individual chr19 gains or losses was done.
+
+Files and commits. Branch `worktree-agent-a17fdc79a0c2f75ca`: `bba7b49` (WIP, first build), `8de3b05` (final code), this section in a following commit. Scratch measurements (Step 1 scripts, panel and whole-chromosome outputs) are in the session scratchpad, not in the repository.
+
+## Round of 2026-11-08 (second): k-mers, joint genotyping, mate recruitment; none adopted
+
+Sample-novel 31-mer discovery (nkd), unexplained novel 31-mers (unx), joint genotyping of
+candidate alleles (jgt) and mate-anchored read recruitment (mrr) were tested on v36
+(sections above). None met the adoption rule, so the caller in main is unchanged at v36. The
+code is on branches, not merged: worktree-agent-aa2bbece3283a3bcd (nkd, 1752ff1),
+worktree-agent-a058d220d6937c7a8 (unx metrics as INFO and the rejected rules, 9d103cc to
+1c3edb1), worktree-agent-a1a2f1faddaffabf0 (jgt, f25ed3f) and
+worktree-agent-a17fdc79a0c2f75ca (mrr, 8de3b05). Each has a flag that restores v36 output.
+
+Whole-chromosome scores, found / FP / precision:
+
+| Build | chr19 strict | chr19 location | chr20 strict (held out) | chr20 location (held out) |
+|---|---|---|---|---|
+| svx v36 | 177 / 26 / 86.3% | 195 / 21 / 88.9% | 149 / 23 / 86.1% | 158 / 16 / 90.4% |
+| nkd-v2 | 179 / 27 / 86.0% | 197 / 22 / 88.6% | not run | not run |
+| unx filter (c) | 169 / 18 / 89.7% | 179 / 16 / 90.9% | 143 / 16 / 89.6% | 150 / 10 / 93.5% |
+| jgt-v4 | 162 / 28 / 84.9% | 180 / 23 / 87.6% | not run | not run |
+| mrr | 180 / 28 / 85.6% | 194 / 24 / 87.7% | 160 / 23 / 86.8% | 170 / 15 / 91.4% |
+| Manta | 138 / 16 / 89.0% | 191 / 9 / 94.5% | 136 / 9 / 93.2% | 170 / 3 / 98.0% |
+
+What the round showed:
+- Opening windows is not what loses most missed events: 278 of 316 `none` and all 63
+  one-end events already lie in a signal window, so the loss is in assembly or allele choice.
+  Solid novel 31-mers are near half of random positions, so as a trigger they are noisier
+  than clip piles.
+- Unexplained novel 31-mers are the first measure here that separates PASS false from true
+  calls on both contigs (median 43.5 against 0 on whole chr19). As a filter it raised
+  precision on all four scores of both contigs but removed about one true call per false
+  one, because direct and pair-only true calls leave sample sequence unrepresented too.
+- Joint genotyping can only reach existing candidates: 97 of 306 LowSupport truth events have
+  a Truvari-compatible candidate, and only 2 of 26 false calls have a right-size competitor.
+  Reads prefer the reference over true tandem-repeat deletions when backgrounds cannot carry
+  the sample's own indels.
+- Recruitable mates are 7 times enriched at missed tandem-repeat insertions over null repeats,
+  but the k-mer graph still cannot spell long expansions from repeat-copy reads. Recruitment
+  gained 11 true calls with no false ones on held-out whole chr20, and lost precision on chr19.
