@@ -2198,3 +2198,43 @@ What the round showed:
 - Recruitable mates are 7 times enriched at missed tandem-repeat insertions over null repeats,
   but the k-mer graph still cannot spell long expansions from repeat-copy reads. Recruitment
   gained 11 true calls with no false ones on held-out whole chr20, and lost precision on chr19.
+
+## Read-threaded repeat assembly (v37, 2026-11-08, adopted)
+
+Read-order constraints at repeat merges and forks prevent a graph path from entering
+one repeat copy and leaving another when spanning reads support a different ordered
+transition. If no read spans that context, the traversal remains unconstrained.
+This removes unsupported competitors and can free the fixed search budget for real
+alleles, without changing support thresholds, genotype likelihoods or benchmark rules.
+See [the experiment report](experiment-thread.md) and its committed event inventories.
+
+Implemented in `907318c`, incorporated as `5e6da7c`. Parent review checked the traversal,
+changed-call diagnostics and raw whole-chromosome summaries; all 15 svx tests passed
+again after incorporation. `--no-read-threads` restores v36, verified by the agent
+byte for byte across all 51 panel slices. The other three concurrent experiments
+were evaluated independently against v36, not against this new default.
+
+Whole-chromosome results use TP-base for recall and TP-comp/(TP-comp+FP) for precision.
+Strict truth totals are 982/802; location-aware totals are 986/804, as produced by
+the unchanged respective tools. Cells are found / FP / precision.
+
+| Build | chr19 strict | chr19 location | chr20 strict (held out) | chr20 location (held out) |
+|---|---|---|---|---|
+| svx v36 | 177 / 26 / 86.32% | 195 / 21 / 88.95% | 149 / 23 / 86.14% | 158 / 16 / 90.36% |
+| svx v37 | 197 / 26 / 87.50% | 212 / 22 / 89.42% | 168 / 24 / 87.03% | 177 / 17 / 90.81% |
+| Manta | 138 / 16 / 89.04% | 191 / 9 / 94.48% | 136 / 9 / 93.18% | 170 / 3 / 97.95% |
+
+Strict recall rises 18.02% to 20.06% on chr19 and 18.58% to 20.95% on chr20;
+location recall rises 19.78% to 21.50% and 19.65% to 22.01%. Paired strict truth
+gains/losses are 24/4 and 21/2; location gains/losses are 26/9 and 24/5.
+Manta-found events missed by svx fall from 37 to 29 (chr19 strict), 44 to 37
+(chr20 strict), 75 to 67 (chr19 location), and 75 to 70 (chr20 location).
+
+Adopted because recall and precision rise on both contigs under both metrics.
+This is primarily a recall gain: false calls do not fall on whole chromosomes,
+and Manta retains higher precision. Short repeat insertions drive many gains;
+insertions of at least 1 kb have no strict gain. A hard exact read context and
+the existing global visit budget can still remove true paths. Whole caller times
+were 149.57 s and 115.94 s at roughly 544/563 MiB RSS on the shared machine;
+historical v36 chr19 was about 95 s. Timing is not a controlled overhead estimate,
+but the added CPU cost is material and both full calls remain under three minutes.
