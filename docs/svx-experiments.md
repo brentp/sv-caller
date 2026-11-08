@@ -75,8 +75,10 @@ has 17 windows and 160 truth events, held out.
 | v34 | v33 plus mobile-element calls needing an aligned 5' end and a poly-A 3' end (mei2) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
 | d1 | Alleles read off reads with unique anchors, offered as haplotypes (rejected: no TP, one FP) | 104 | 15 | 85.8% | | | |
 | d2 | Unique-anchor jumps of reads added to direct deletion support (rejected: no TP, 7 FP) | 104 | 21 | 81.3% | | | |
-| d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% |
-| cal1 | Calibrated quality (logistic, 15 features, fitted on chr19) as a final filter (rejected, see below) | 64 | 2 | 96.7% | 18 | 0 | 100% | | | |
+| d3 | Smallest k with unique end k-mers in repeat windows, not the largest (rejected: -6 TP, +6 FP) | 98 | 20 | 81.3% | | | |
+| cal1 | Calibrated quality (logistic, 15 features, fitted on chr19) as a final filter (rejected, see below) | 64 | 2 | 96.7% | 18 | 0 | 100% |
+| g1 | Read placement by banded gapped alignment (section below; no call changed, rejected) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
+| g2 | g1 with a one-base gap costing one edit (no call changed, rejected) | 104 | 10 | 90.1% | | | |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -691,6 +693,60 @@ in the session scratchpad (`cal/cal-filter-tracked.patch`, `cal/calib.rs`,
 `cal/fit-calibration.py`). A recall-preserving version would need a feature set that does
 not lean on a few collinear terms, and its cut would need a rule that accounts for the
 recall cost on held-out data, stated before any held-out run. Neither was tried.
+
+## Gapped read placement (gap, 2026-11-07, rejected)
+
+Hypothesis: a read with a small indel relative to a haplotype is scored as many mismatches
+after the indel, so it cannot support that haplotype (or contradict the others). Tested by
+placing each read on each haplotype with a banded affine alignment (band of 16 diagonals
+either side of the seeded diagonal, read end to end, haplotype local, free start on any
+band diagonal). Edits: mismatch 1 (as `edit_cost` already scores it), gap of n bases
+1.5 + 0.5n (g1). A gapped placement replaces the ungapped one only when strictly cheaper, so
+gap-free reads are placed as before. Placement and cost feed `ll`, `SPAN`, `over`, `BRIDGE`
+and `UNEXP` unchanged in form, with the start and end of the gapped alignment in place of the
+ungapped diagonal and read length. The code is not committed; the patch is kept in the
+session scratchpad as `gapped-placement.patch`.
+
+Why it changes almost nothing. The per-read log likelihood is
+`ln((1 - mismap) exp(-edit_cost c) + mismap)`, which at the default mismap of 0.005 takes these
+values: 0 edits 0.00; 1 edit -4.20; 1.5 edits -5.12; 2 edits -5.28; floor -5.30. A gapped
+read with any gap costs at least 2 edits (g1), so it sits at the mismap floor, where an
+ungapped read with 8 mismatches already is. Debug output at 2,805,909 (chr19 02.8M window)
+shows exactly those three values (0, -4.2, -5.3) for all 99 reads on 6 haplotypes, with the
+gapped version identical to the 1e-8 level. Over the sets4 panel (1.1 million read-haplotype
+pairs), gapping gave a fewer-edit placement for 19,747 pairs, changed the likelihood by more
+than 0.05 nats for 3,314, and brought 1,390 pairs within one edit that were not. Those
+changes move `UNEXP` by a read or so (and `REFR` by one in a few records), and no call
+changes.
+
+| Version | Change | chr19 sets4 TP | FP | Precision | chr20 wide TP | FP |
+|---|---|---:|---:|---:|---:|---:|
+| v34 | | 104 | 10 | 90.1% | 33 | 3 |
+| g1 | Banded gapped placement, gap 1.5 + 0.5 per base | 104 | 10 | 90.1% | 33 | 3 |
+| g2 | g1 with gap 0.5 + 0.5 per base (one base = one edit) | 104 | 10 | 90.1% | | |
+| v34, mismap 0.001 | | 105 | 10 | 90.2% | 33 | 3 |
+| g1, mismap 0.001 | | 105 | 10 | 90.2% | | |
+| v34, mismap 0.0001 | | 106 | 10 | 90.3% | 33 | 3 |
+| g1, mismap 0.0001 | | 106 | 10 | 90.3% | | |
+
+Whole chromosomes, g1 against v34: chr19 TP 175 and FP 29 (84.7%), with the same 208 PASS
+calls, and the same INFO apart from `UNEXP`, which moves by one to three reads on some
+records. chr20 TP 145 and FP 22 (86.4%), identical. The mismap rows are a sensitivity
+check, not a change: the mismap 0.0001 setting gains two chr19 sets4 TP and nothing on chr20
+wide, which is not a basis for a change to a shared threshold.
+
+Cost: about 1.1 to 1.2 times the caller time on sets4 (81 s against 88 s at the same load;
+noisy, since the machine was shared), within the 2x budget.
+
+Read as a result: the reads that indel-shift the ungapped placement are a small share here,
+and once the floor is reached, a read with a gap neither favors nor disfavors a haplotype
+that an ungapped read would not. Making gap-carrying reads count needs a likelihood that is
+graded past about two edits, which is a change to the mixture itself rather than to placement.
+Lowering the floor to 0.0001 did not change the calls under gapped placement either, so the
+pair choice on these panels is not decided by reads with small indels. The false positives
+(wrong copy number, truncated insertions, direct deletions with noisy depth) therefore do not
+come from read-level indel scoring; the open class stays the candidate-generation one
+described above.
 
 ## Open classes
 
