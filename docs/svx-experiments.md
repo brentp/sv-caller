@@ -112,6 +112,23 @@ TP counts truth events matched (TP-base); precision is Truvari's, from matched c
   That exploits the scoring rather than improving calls, so the minimum stays at 50, as
   in Manta.
 
+## Whole chromosomes (v26, 2026-11-07)
+
+The full chr19 and chr20 BAMs with `MQ` recovered (`recover-mate-tags.py`, `--mq-only` for
+chr20), scored against each chromosome's whole GIAB benchmark BED with the same method.
+Manta's numbers reproduce the earlier whole-chromosome comparator in
+[hg002-real-data.md](hg002-real-data.md) (chr19 138 / 16, chr20 136 / 9).
+
+| Chromosome | Caller | TP-base | FP | Recall | Precision | Wall time | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|---:|
+| chr19 (development) | svx | 159 | 29 | 16.2% | 83.7% | 89 s | 0.5 GB |
+| chr19 | Manta | 138 | 16 | 14.1% | 89.0% | 49 s, 4 threads | |
+| chr20 (held out) | svx | 134 | 20 | 16.7% | 86.6% | 75 s | 0.5 GB |
+| chr20 | Manta | 136 | 9 | 17.0% | 93.2% | | |
+
+svx runs on one thread. The old sv-caller took about 17 minutes per Mb, about 16 hours
+for chr19.
+
 ## What each failure taught
 
 - **Paths can leave the window** (v4, v5). Reads extend past a small window, so a path
