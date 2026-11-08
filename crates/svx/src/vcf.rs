@@ -42,6 +42,9 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
     writeln!(out, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}")
 }
 
+/// Longest REF or ALT written as sequence.
+const MAX_SEQUENCE: i64 = 10_000;
+
 pub fn record(
     out: &mut impl Write,
     c: &Call,
@@ -53,7 +56,10 @@ pub fn record(
         Kind::Del => "DEL",
         Kind::Ins => "INS",
     };
-    let (pos, end, reference, alt) = match &c.alt {
+    // Long replaced stretches are written symbolically: their sequence is no use to a reader
+    // and would make the file enormous.
+    let precise = c.alt.as_ref().filter(|a| c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE);
+    let (pos, end, reference, alt) = match precise {
         Some(alt) => {
             let mut start = c.start;
             let mut ref_seq = fasta.fetch(contig, c.start, c.end);
