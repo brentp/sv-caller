@@ -157,6 +157,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr19 | Manta | 138 | 16 | 14.1% | 89.0% | 49 s, 4 threads | |
 | chr20 (held out) | svx | 134 | 20 | 16.7% | 86.6% | 75 s | 0.5 GB |
 | chr20 | Manta | 136 | 9 | 17.0% | 93.2% | | |
+| chr19 | svx v32 (mobile elements, join) | 175 | 34 | 17.8% | 82.5% | 93 s | 0.5 GB |
+| chr20 | svx v32 | 146 | 24 | 18.2% | 85.5% | 76 s | 0.6 GB |
 
 svx runs on one thread. The old sv-caller took about 17 minutes per Mb, about 16 hours
 for chr19.
