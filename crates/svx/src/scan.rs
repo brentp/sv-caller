@@ -39,6 +39,8 @@ pub struct ScanParams {
     pub discordant: i64,
     /// Fragments longer than this are not taken as deletions.
     pub max_fragment: i64,
+    /// Shortest soft clip kept with its sequence for mobile-element calling; 0 keeps none.
+    pub min_mei_clip: u32,
 }
 
 /// A read's CIGAR gap or chain of nearby gaps: reference `[start, end)` reads as `alt`.
@@ -71,6 +73,17 @@ pub struct Pair {
     pub frag: u64,
 }
 
+/// A soft-clipped segment of a read at an insertion junction. `pos` is the reference
+/// position where the aligned part ends (`right`) or begins; `seq` is the clipped bases in
+/// reference orientation.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub pos: i64,
+    pub right: bool,
+    pub seq: Vec<u8>,
+    pub frag: u64,
+}
+
 /// A read's aligned reference extent, for counting reads that span a breakpoint unchanged.
 #[derive(Debug, Clone, Copy)]
 pub struct Span {
@@ -92,6 +105,8 @@ pub struct ContigEvidence {
     pub depth: Vec<u32>,
     /// Reference positions where a read is clipped or has a gap, which seed assembly.
     pub signals: Vec<(i64, u64)>,
+    /// Soft clips at read ends, with sequence, for mobile-element calling.
+    pub clips: Vec<Clip>,
 }
 
 impl ContigEvidence {
@@ -406,7 +421,28 @@ pub fn scan<R: Read>(
         } else {
             None
         };
-        if events.is_empty() && sa.is_none() {
+        // End soft clips of a read with MAPQ at least `min_mapq`: junction and query range.
+        let mut clip_ends: Vec<(i64, bool, usize, usize)> = Vec::new();
+        if p.min_mei_clip > 0 && mapq >= p.min_mapq {
+            let ops: Vec<(u8, u32)> = cigar.iter().copied().filter(|&(op, _)| op != b'H').collect();
+            let qlen: usize = ops
+                .iter()
+                .filter(|(op, _)| matches!(op, b'M' | b'I' | b'S' | b'=' | b'X'))
+                .map(|&(_, l)| l as usize)
+                .sum();
+            if let Some(&(b'S', len)) = ops.first()
+                && len >= p.min_mei_clip
+            {
+                clip_ends.push((pos, false, 0, len as usize));
+            }
+            if let Some(&(b'S', len)) = ops.last()
+                && len >= p.min_mei_clip
+                && ops.len() > 1
+            {
+                clip_ends.push((end, true, qlen - len as usize, qlen));
+            }
+        }
+        if events.is_empty() && sa.is_none() && clip_ends.is_empty() {
             continue;
         }
         counts.decoded += 1;
@@ -414,6 +450,11 @@ pub fn scan<R: Read>(
         for (rs, re, qs, qe) in events {
             e.gaps.push(Gap { start: rs, end: re, alt: seq[qs..qe].to_vec(), frag, mapq });
             counts.gaps += 1;
+        }
+        for (at, right, from, to) in clip_ends {
+            if let Some(clipped) = seq.get(from..to) {
+                e.clips.push(Clip { pos: at, right, seq: clipped.to_vec(), frag });
+            }
         }
         let Some(sa) = sa else {
             continue;
@@ -482,6 +523,7 @@ mod tests {
             min_signal_gap: 5,
             discordant: 1000,
             max_fragment: 1_000_000,
+            min_mei_clip: 0,
         }
     }
 

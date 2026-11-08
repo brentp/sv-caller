@@ -71,6 +71,8 @@ pub struct Call {
     pub filters: Vec<&'static str>,
     /// Allele, genotype and support come from local assembly.
     pub assembled: bool,
+    /// Library family of a mobile-element insertion.
+    pub family: Option<String>,
 }
 
 impl Call {
@@ -96,6 +98,7 @@ impl Call {
             qual: 0.0,
             filters: Vec::new(),
             assembled: false,
+            family: None,
         }
     }
 
@@ -437,7 +440,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         // one where depth cannot be measured, as in a segmental duplication, is unproven.
         if !c.precise() {
             let long = -c.svlen >= p.depth_min_len;
-            if (long && c.depth_ratio.is_none()) || (!long && c.pairs < (2 * p.min_pair_only) as u32) {
+            if c.kind == Kind::Del && ((long && c.depth_ratio.is_none()) || (!long && c.pairs < (2 * p.min_pair_only) as u32)) {
                 c.filters.push("PairsOnly");
             }
         }

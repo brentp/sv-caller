@@ -3,6 +3,7 @@
 mod asm;
 mod call;
 mod fasta;
+mod mei;
 mod scan;
 mod vcf;
 
@@ -70,8 +71,17 @@ enum Command {
         /// Log-likelihood cost of each haplotype that is not the reference.
         #[arg(long, default_value_t = 10.0)]
         hap_prior: f64,
+        /// FASTA of mobile-element consensus sequences; enables insertion calls from clips.
+        #[arg(long)]
+        mei_library: Option<PathBuf>,
+        /// Write mobile-element insertions symbolically, as <INS> with SVLEN.
+        #[arg(long)]
+        mei_symbolic: bool,
     },
 }
+
+/// Shortest soft clip that is aligned to the mobile-element library.
+const MEI_MIN_CLIP: u32 = 20;
 
 /// Bases of a read kept beyond its locus window.
 const TRIM_MARGIN: i64 = 30;
@@ -331,9 +341,13 @@ fn main() -> std::io::Result<()> {
         min_support_fraction,
         min_bridge_fraction,
         hap_prior,
+        mei_library,
+        mei_symbolic,
     } = Cli::parse().command;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
+    let library = mei_library.as_deref().map(mei::Library::load).transpose()?;
+    let mei_debug = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok());
     let scan_params = scan::ScanParams {
         min_gap,
         merge_gap: 8,
@@ -344,6 +358,7 @@ fn main() -> std::io::Result<()> {
         min_signal_gap: 5,
         discordant: (insert_median + 4.0 * insert_sigma) as i64,
         max_fragment: 1_000_000,
+        min_mei_clip: if library.is_some() { MEI_MIN_CLIP } else { 0 },
     };
     let call_params = CallParams {
         insert_median,
@@ -398,7 +413,10 @@ fn main() -> std::io::Result<()> {
             evidence_counts.2 += ev.pairs.len();
             evidence_counts.3 += ev.signals.len();
             let name = &names[ev.tid];
-            let direct = call::candidates(&ev, &call_params);
+            let mut direct = call::candidates(&ev, &call_params);
+            if let Some(lib) = &library {
+                direct.extend(mei::calls(ev.tid, name, &ev, lib, &fasta, mei_symbolic, mei_debug));
+            }
             let t = Instant::now();
             let assembled = if no_assembly {
                 Vec::new()

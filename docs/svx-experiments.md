@@ -163,13 +163,82 @@ Of the 176 chr19 panel truth events missed by v1, the tandem-repeat ones are mos
 arrays longer than a read or a read pair (117 of 139, by TRF extent plus event size plus
 40 bp of anchor), which is why Manta also finds few of them.
 
+## Mobile-element insertions (`--mei-library`)
+
+Clipped reads at an insertion point carry the inserted element's bases. `mei.rs` aligns
+each soft clip of at least 20 bp (MAPQ at least 20) to a consensus library of mobile
+elements (`data/mei/human_mei.fa`, Dfam: AluY subfamilies, SVA_A-F, L1 5' and 3' pieces,
+HERVK), on both strands, by 11-mer seeds and a local alignment at least 20 bp long and 80%
+identical. Clips are grouped by junction (30 bp apart, at most 60 bp across). A pile is
+called when clips on both sides agree on one family and strand, and the library interval
+the two sides' extrapolated ends cover is at least 250 bp. The sequence is that interval,
+reverse complemented for an antisense insert. Clips of one side that are only a poly-T
+(right) or poly-A (left) run at the junction side count as that side, and give the strand.
+A clip that aligns at 90% identity over 60% of its length to the reference within 600 bp
+of the pile is reference sequence, not insert, and does not count. Calls then go through
+the usual support, genotype, and allele-fraction filters, as direct calls.
+
+| Version | Change | chr19 TP | FP | Precision | chr20 wide TP | FP |
+|---|---|---:|---:|---:|---:|---:|
+| base (v26b) | | 90 | 11 | 88.2% | 30 | 3 |
+| m1 | Aligned clips only; one side plus a tail also called | 109 | 72 | 56.9% | | |
+| m2 | Tail-only segments count; reference check; tail anywhere in a clip | 106 | 73 | 56.0% | | |
+| m3 | Tail must sit at the junction side of its clip (no change) | 106 | 73 | 56.0% | | |
+| m4 | Two sides required; one-sided calls dropped | 104 | 20 | 82.0% | | |
+| m5 | Minimum length 250 bp (the target class) | 103 | 14 | 86.5% | 34 | 4 |
+| m5 symbolic | `--mei-symbolic`: `<INS>` with SVLEN (identical) | 103 | 14 | 86.5% | | |
+| m5, faster | Skip one-sided piles before the reference check (identical) | 103 | 14 | 86.5% | 34 | 4 |
+
+Per-class insertions, chr19 sets4 (truth; base TP to m5):
+
+| truth class | n | base | m5 |
+|---|---:|---:|---:|
+| INS 50-99 TR | 69 | 4 | 4 |
+| INS 100-299 TR | 83 | 5 | 5 |
+| INS 300-999 TR | 61 | 0 | 0 |
+| INS 1k+ TR | 38 | 0 | 0 |
+| INS 50-99 nonTR | 7 | 5 | 5 |
+| INS 100-299 nonTR | 20 | 1 | 3 |
+| INS 300-999 nonTR | 52 | 0 | 9 |
+| INS 1k+ nonTR | 35 | 0 | 2 |
+
+Held-out chr20 gained 4 TP for 1 FP. The minimum-length change removed six two-sided
+false positives of 54 to 96 bp, and one true call of 99 bp (a 100-299 class event).
+Per-call evidence from the logs showed one-sided calls at 53 false positives against 2
+true, and two-sided calls at 9 against 9 before the length change.
+
+- **One-sided piles are mostly not insertions** (m4). Calls from one side plus a poly-A
+  tail, with the other end filled to the library end, matched 2 truth events and matched
+  no truth in 53 cases. Requiring both junctions removed most false positives.
+- **Reference sequence beside a pile** (m2). Clips that match the reference within 600 bp
+  at 90% identity are read-continuation or repeat artifacts. Its effect is not separated
+  from the tail change in m2. At 3145577 (an insert beside a near-identical reference Alu
+  copy) three of four junction clips match the reference, so the check discards them; clips
+  alone cannot separate that case from a read-continuation artifact.
+- **Short calls** (m5). Two-sided calls of 54 to 96 bp aligned over about 20 to 35 bp were
+  false, against true calls of about 290 bp and up. The length floor is the target class
+  of the brief (about 250 bp and longer), not a per-case choice; shorter insertions stay
+  with local assembly.
+- **Symbolic output** gives the same Truvari matches as the consensus sequence, so
+  sequence fill is not limiting here; the sequence is kept as the default.
+- **Cost**: about 0.25 s per 1 Mb window with the library (2.37 s against 2.12 s).
+
+Misses still open (chr19 sets4, non-tandem insertions of 300 bp and up, 52 truth, 9 found):
+- Junctions about 100 bp apart, with reference missing between them (6318734, 680 bp):
+  right clips at 6318810 and left clips at 6318911 form separate piles. A call would need a
+  deleted-reference interval, a mixed event.
+- Insertions with one junction missing or clipped below 20 bp (3742665, 847 bp).
+- Insertions next to a near-identical reference element, where the junction clips also
+  match reference (3145577, 507 bp).
+- Long elements (SVA, L1) whose consensus interval is not spanned by clips at both ends.
+
 ## Open classes
 
 - Non-repeat insertions longer than a read (38 of 307 wide chr19 truth events; svx 0).
-  Their clip piles are found, but reads cannot fill the middle. Near four of them, 25 to
-  60 anchored reads have mates on other chromosomes, mostly many different ones, which is
-  the mobile-element pattern. Those mates are not in these chr19-only BAMs, so this class
-  waits for a whole-genome BAM and a mate-fetching step.
+  Partly addressed by clip-based mobile-element calls (`--mei-library`, section above),
+  which need no mates. Still open: insertions whose junctions are offset or thinly clipped,
+  and insertions beside near-identical reference copies. Mates on other chromosomes are not
+  in these chr19-only BAMs, so mate-based evidence still waits for a whole-genome BAM.
 - Wrong-sized alleles in VNTRs next to real events, which are most of the remaining false
   positives. `SPAN` (alternate and reference reads spanning the event and its repeat) is 0
   for most of them, but also for 5 true events.

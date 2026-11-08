@@ -1,0 +1,539 @@
+//! Mobile-element insertions from soft-clip piles, placed on a consensus library.
+//!
+//! A read straddling the left side of an insertion aligns to the reference up to the
+//! junction and carries the insert's first bases as a right soft clip; one straddling the
+//! right side carries the insert's last bases as a left clip. Each clipped segment is
+//! aligned tolerantly, on both strands, to the library of consensus sequences. A pile whose
+//! segments agree on one family and strand, with clips on both sides or a poly-A/T run on
+//! one side, gives the insertion point, the library interval the insert covers, and the
+//! sequence of that interval (reverse complemented for an antisense insert).
+
+use std::path::Path;
+
+use rustc_hash::FxHashMap;
+
+use crate::call::Call;
+use crate::fasta::Fasta;
+use crate::scan::ContigEvidence;
+
+/// Seed length for placing clipped segments on the library.
+const K: usize = 11;
+/// Seeds one diagonal needs before its neighborhood is aligned.
+const MIN_SEEDS: u32 = 2;
+/// Diagonals aligned per strand.
+const TOP_DIAGONALS: usize = 3;
+/// Library bases searched either side of a seeded diagonal.
+const BAND: i64 = 10;
+/// Shortest local alignment of a clipped segment to the library.
+const MIN_ALIGNED: usize = 20;
+/// Lowest identity of a local alignment to the library, for a diverged copy.
+const MIN_IDENTITY: f64 = 0.8;
+/// Clipped segments whose junctions are this close are one pile.
+const CLUSTER_GAP: i64 = 30;
+/// Piles do not span more than this.
+const CLUSTER_SPAN: i64 = 60;
+/// Run of A or T that marks a poly-A tail.
+const TAIL_RUN: usize = 10;
+/// Shortest insertion called from clips. Mobile elements of interest are about 250 bp and
+/// longer; shorter insertions are left to local assembly.
+const MIN_LENGTH: i64 = 250;
+/// Reference bases either side of a pile searched for the clipped segments' own sequence.
+const REFERENCE_FLANK: i64 = 600;
+/// A segment this similar to the reference beside its pile is reference sequence, not an
+/// insert: a read that stops short of its true continuation, or one in a repeat.
+const REFERENCE_IDENTITY: f64 = 0.9;
+/// Share of a segment that such a reference alignment must cover.
+const REFERENCE_COVER: f64 = 0.6;
+
+pub struct Library {
+    entries: Vec<(String, Vec<u8>)>,
+    index: FxHashMap<u32, Vec<(u32, u32)>>,
+}
+
+fn kmer_key(w: &[u8]) -> Option<u32> {
+    w.iter().try_fold(0u32, |k, &b| {
+        let v = match b {
+            b'A' => 0,
+            b'C' => 1,
+            b'G' => 2,
+            b'T' => 3,
+            _ => return None,
+        };
+        Some((k << 2) | v)
+    })
+}
+
+pub fn revcomp(s: &[u8]) -> Vec<u8> {
+    s.iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            other => other,
+        })
+        .collect()
+}
+
+impl Library {
+    /// Consensus sequences from a FASTA file, with a `K`-mer index over them.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix('>') {
+                let name = name.split_whitespace().next().unwrap_or("").to_owned();
+                entries.push((name, Vec::new()));
+            } else if let Some((_, seq)) = entries.last_mut() {
+                seq.extend(line.trim().bytes().map(|b| b.to_ascii_uppercase()));
+            }
+        }
+        if entries.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "no sequences in {}",
+                path.display()
+            )));
+        }
+        let mut index: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
+        for (e, (_, seq)) in entries.iter().enumerate() {
+            for (j, w) in seq.windows(K).enumerate() {
+                if let Some(key) = kmer_key(w) {
+                    index.entry(key).or_default().push((e as u32, j as u32));
+                }
+            }
+        }
+        Ok(Self { entries, index })
+    }
+}
+
+/// A local alignment of a clipped segment, oriented as the library reads it.
+#[derive(Debug, Clone, Copy)]
+struct Hit {
+    entry: usize,
+    /// The segment's reverse complement is the one that aligns.
+    rev: bool,
+    /// Query position where the alignment starts, in oriented coordinates.
+    qa: usize,
+    /// Library position aligned to `qa`.
+    la: i64,
+    aligned: usize,
+}
+
+struct Local {
+    score: i32,
+    qa: usize,
+    qb: usize,
+    ta: usize,
+    matches: usize,
+    columns: usize,
+}
+
+/// Smith-Waterman with a linear gap, traced back to the start of the best local alignment.
+fn local_align(q: &[u8], t: &[u8]) -> Option<Local> {
+    const MATCH: i32 = 1;
+    const MISMATCH: i32 = -1;
+    const GAP: i32 = -2;
+    let (n, m) = (q.len(), t.len());
+    let w = m + 1;
+    let mut h = vec![0i32; (n + 1) * w];
+    // 0 stop, 1 diagonal, 2 consumes a query base only, 3 consumes a library base only.
+    let mut dir = vec![0u8; (n + 1) * w];
+    let (mut best, mut bi, mut bj) = (0i32, 0usize, 0usize);
+    for i in 1..=n {
+        for j in 1..=m {
+            let s = if q[i - 1] == t[j - 1] {
+                MATCH
+            } else {
+                MISMATCH
+            };
+            let diag = h[(i - 1) * w + j - 1] + s;
+            let up = h[(i - 1) * w + j] + GAP;
+            let left = h[i * w + j - 1] + GAP;
+            let (v, d) = if diag >= up && diag >= left {
+                (diag, 1)
+            } else if up >= left {
+                (up, 2)
+            } else {
+                (left, 3)
+            };
+            let (v, d) = if v <= 0 { (0, 0) } else { (v, d) };
+            h[i * w + j] = v;
+            dir[i * w + j] = d;
+            if v > best {
+                (best, bi, bj) = (v, i, j);
+            }
+        }
+    }
+    if best <= 0 {
+        return None;
+    }
+    let (mut i, mut j) = (bi, bj);
+    let (mut matches, mut columns) = (0usize, 0usize);
+    while i > 0 && j > 0 {
+        match dir[i * w + j] {
+            1 => {
+                matches += usize::from(q[i - 1] == t[j - 1]);
+                columns += 1;
+                i -= 1;
+                j -= 1;
+            }
+            2 => {
+                columns += 1;
+                i -= 1;
+            }
+            3 => {
+                columns += 1;
+                j -= 1;
+            }
+            _ => break,
+        }
+    }
+    Some(Local {
+        score: best,
+        qa: i,
+        qb: bi,
+        ta: j,
+        matches,
+        columns,
+    })
+}
+
+/// The best library alignment of a clipped segment on either strand, if it is long and
+/// similar enough to be a diverged copy of a family.
+fn align(seq: &[u8], lib: &Library) -> Option<Hit> {
+    let mut best: Option<(i32, Hit)> = None;
+    for rev in [false, true] {
+        let q = if rev { revcomp(seq) } else { seq.to_vec() };
+        if q.len() < K {
+            continue;
+        }
+        let mut votes: FxHashMap<(u32, i64), u32> = FxHashMap::default();
+        for (i, w) in q.windows(K).enumerate() {
+            if let Some(hits) = kmer_key(w).and_then(|key| lib.index.get(&key)) {
+                for &(e, j) in hits {
+                    *votes.entry((e, i64::from(j) - i as i64)).or_default() += 1;
+                }
+            }
+        }
+        let mut diagonals: Vec<((u32, i64), u32)> =
+            votes.into_iter().filter(|&(_, n)| n >= MIN_SEEDS).collect();
+        diagonals.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for &((e, d), _) in diagonals.iter().take(TOP_DIAGONALS) {
+            let target = &lib.entries[e as usize].1;
+            let lo = (d - BAND).max(0);
+            let hi = (d + q.len() as i64 + BAND).min(target.len() as i64);
+            if lo >= hi {
+                continue;
+            }
+            let Some(local) = local_align(&q, &target[lo as usize..hi as usize]) else {
+                continue;
+            };
+            let aligned = local.qb - local.qa;
+            let identity = local.matches as f64 / local.columns.max(1) as f64;
+            if aligned < MIN_ALIGNED || identity < MIN_IDENTITY {
+                continue;
+            }
+            let hit = Hit {
+                entry: e as usize,
+                rev,
+                qa: local.qa,
+                la: lo + local.ta as i64,
+                aligned,
+            };
+            if best.is_none_or(|(s, _)| local.score > s) {
+                best = Some((local.score, hit));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// Strand implied by a poly-A/T tail at the junction side of a clip. The insert's end
+/// nearest the junction is its tail: poly-T starts a right clip of an antisense insert, and
+/// poly-A ends a left clip of a sense insert. Up to a few bases of error are allowed.
+fn tail_strand(seq: &[u8], right: bool) -> Option<bool> {
+    const WINDOW: usize = TAIL_RUN + 4;
+    if right {
+        let t = seq.iter().take(WINDOW).filter(|&&b| b == b'T').count();
+        (t >= TAIL_RUN).then_some(true)
+    } else {
+        let a = seq
+            .iter()
+            .rev()
+            .take(WINDOW)
+            .filter(|&&b| b == b'A')
+            .count();
+        (a >= TAIL_RUN).then_some(false)
+    }
+}
+
+/// A clipped segment placed on the library, or only a poly-A/T tail that does not align.
+struct Member {
+    pos: i64,
+    right: bool,
+    len: i64,
+    seq: Vec<u8>,
+    frag: u64,
+    tail: bool,
+    /// Strand implied by a tail alone: a right clip of poly-T, or a left clip of poly-A, is
+    /// the end of an antisense insert.
+    tail_rev: Option<bool>,
+    hit: Option<Hit>,
+}
+
+fn median(mut v: Vec<i64>) -> Option<i64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[v.len() / 2])
+}
+
+/// Whether a segment aligns closely to the reference sequence `window`, on either strand.
+fn in_reference(seq: &[u8], window: &[u8]) -> bool {
+    [false, true].iter().any(|&rev| {
+        let q = if rev { revcomp(seq) } else { seq.to_vec() };
+        local_align(&q, window).is_some_and(|l| {
+            let identity = l.matches as f64 / l.columns.max(1) as f64;
+            identity >= REFERENCE_IDENTITY
+                && (l.qb - l.qa) as f64 >= REFERENCE_COVER * q.len() as f64
+        })
+    })
+}
+
+fn distinct(mut v: Vec<u64>) -> Vec<u64> {
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Insertion calls from the clip piles of one contig. Each call is sized from the library
+/// interval its clips cover, and carries the clips' fragments as support.
+pub fn calls(
+    tid: usize,
+    contig: &str,
+    ev: &ContigEvidence,
+    lib: &Library,
+    fasta: &Fasta,
+    symbolic: bool,
+    debug: Option<i64>,
+) -> Vec<Call> {
+    let mut members: Vec<Member> = Vec::new();
+    for c in &ev.clips {
+        let hit = align(&c.seq, lib);
+        let tail_rev = tail_strand(&c.seq, c.right);
+        let tail = tail_rev.is_some();
+        if hit.is_none() && tail_rev.is_none() {
+            continue;
+        }
+        members.push(Member {
+            pos: c.pos,
+            right: c.right,
+            len: c.seq.len() as i64,
+            seq: c.seq.clone(),
+            frag: c.frag,
+            tail,
+            tail_rev,
+            hit,
+        });
+    }
+    let aligned = members.iter().filter(|m| m.hit.is_some()).count();
+    members.sort_by_key(|m| m.pos);
+    let mut clusters: Vec<Vec<Member>> = Vec::new();
+    for m in members {
+        match clusters.last_mut() {
+            Some(c)
+                if m.pos - c[c.len() - 1].pos <= CLUSTER_GAP
+                    && m.pos - c[0].pos <= CLUSTER_SPAN =>
+            {
+                c.push(m)
+            }
+            _ => clusters.push(vec![m]),
+        }
+    }
+    if debug.is_some() {
+        eprintln!(
+            "mei: {} clips, {aligned} aligned to the library, {} piles",
+            ev.clips.len(),
+            clusters.len()
+        );
+    }
+    let mut out = Vec::new();
+    for mut cluster in clusters {
+        // A call needs both junctions, so a pile on one side alone is not worth checking.
+        if !(cluster.iter().any(|m| m.right) && cluster.iter().any(|m| !m.right)) {
+            continue;
+        }
+        // Segments that are reference sequence beside the pile say nothing about an insert.
+        let lo = cluster[0].pos - REFERENCE_FLANK;
+        let window = fasta.fetch(contig, lo, cluster[cluster.len() - 1].pos + REFERENCE_FLANK);
+        let (before, first) = (cluster.len(), cluster[0].pos);
+        cluster.retain(|m| m.hit.is_none() || !in_reference(&m.seq, &window));
+        if cluster.len() < before && debug.is_some_and(|d| first - 500 <= d && d <= first + 500) {
+            eprintln!(
+                "mei: {} of {before} segments at {first} match the reference",
+                before - cluster.len()
+            );
+        }
+        if cluster.is_empty() {
+            continue;
+        }
+        // The family and strand that the cluster's aligned segments agree on, by aligned length.
+        let mut votes: FxHashMap<(usize, bool), usize> = FxHashMap::default();
+        for m in &cluster {
+            if let Some(h) = m.hit {
+                *votes.entry((h.entry, h.rev)).or_default() += h.aligned;
+            }
+        }
+        let Some(((entry, rev), _)) = votes
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+            .map(|(k, v)| (*k, *v))
+        else {
+            continue;
+        };
+        // Aligned segments of the family, and tail-only segments whose tail implies its strand.
+        let fam: Vec<&Member> = cluster
+            .iter()
+            .filter(|m| match m.hit {
+                Some(h) => h.entry == entry && h.rev == rev,
+                None => m.tail_rev == Some(rev),
+            })
+            .collect();
+        let frags_r = distinct(fam.iter().filter(|m| m.right).map(|m| m.frag).collect());
+        let frags_l = distinct(fam.iter().filter(|m| !m.right).map(|m| m.frag).collect());
+        let frags = distinct(frags_r.iter().chain(&frags_l).copied().collect());
+        let two_sided = !frags_r.is_empty() && !frags_l.is_empty();
+        let tail = fam.iter().any(|m| m.tail);
+        let near = debug.is_some_and(|d| cluster.iter().any(|m| (m.pos - d).abs() <= 500));
+        if near {
+            eprintln!(
+                "mei pile {}..{}: {} segments, family {} rev {rev}, sides {}/{} tail {tail}",
+                cluster[0].pos,
+                cluster[cluster.len() - 1].pos,
+                cluster.len(),
+                lib.entries[entry].0,
+                frags_r.len(),
+                frags_l.len()
+            );
+        }
+        if !two_sided {
+            continue;
+        }
+        // Library coordinate of each aligned segment's insert end, extrapolated from its
+        // alignment. On the forward strand the right junction is the low end of the insert
+        // and the left junction the high end; on the reverse strand, the other way round.
+        let mut lows: Vec<i64> = Vec::new();
+        let mut highs: Vec<i64> = Vec::new();
+        for m in &fam {
+            let Some(h) = m.hit else { continue };
+            if m.right != rev {
+                lows.push(h.la - h.qa as i64);
+            } else {
+                highs.push(h.la + m.len - h.qa as i64);
+            }
+        }
+        // A side without an alignment ends at the library's end: a poly-A tail is part of
+        // the consensus, and an insert with no aligned far end is taken as full length.
+        let lib_len = lib.entries[entry].1.len() as i64;
+        let a = median(lows).unwrap_or(0).clamp(0, lib_len);
+        let b = median(highs).unwrap_or(lib_len).clamp(0, lib_len);
+        if b - a < MIN_LENGTH {
+            continue;
+        }
+        let mut seq = lib.entries[entry].1[a as usize..b as usize].to_vec();
+        if rev {
+            seq = revcomp(&seq);
+        }
+        let right_pos: Vec<i64> = fam.iter().filter(|m| m.right).map(|m| m.pos).collect();
+        let left_pos: Vec<i64> = fam.iter().filter(|m| !m.right).map(|m| m.pos).collect();
+        let at = median(right_pos)
+            .or_else(|| median(left_pos))
+            .unwrap_or(cluster[0].pos);
+        let len = seq.len() as i64;
+        // Symbolic calls carry only the length; Truvari then matches them on size and place.
+        let alt = (!symbolic).then(|| seq.clone());
+        let mut call = Call::new(tid, at, at, alt, len);
+        call.frags = frags.iter().copied().collect();
+        call.gap_reads = call.frags.len() as u32;
+        call.family = Some(lib.entries[entry].0.clone());
+        if std::env::var_os("SVX_MEI_LOG").is_some() {
+            let ident: Vec<f64> = fam
+                .iter()
+                .filter_map(|m| m.hit.map(|h| h.aligned as f64))
+                .collect();
+            eprintln!(
+                "meicall {at} len {} family {} rev {rev} sides {}/{} tail {tail} frags {} aligned_max {:.0}",
+                seq.len(),
+                lib.entries[entry].0,
+                frags_r.len(),
+                frags_l.len(),
+                frags.len(),
+                ident.iter().copied().fold(0.0, f64::max)
+            );
+        }
+        if debug.is_some_and(|d| (d - at).abs() <= 500) {
+            eprintln!(
+                "mei call at {at}: family {} rev {rev} lib {a}-{b} len {} frags {}",
+                lib.entries[entry].0,
+                seq.len(),
+                frags.len()
+            );
+        }
+        out.push(call);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(n: usize, mut x: u64) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(x >> 60) as usize & 3]
+            })
+            .collect()
+    }
+
+    fn lib_of(seq: &[u8]) -> Library {
+        let mut index: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
+        for (j, w) in seq.windows(K).enumerate() {
+            index
+                .entry(kmer_key(w).unwrap())
+                .or_default()
+                .push((0, j as u32));
+        }
+        Library {
+            entries: vec![("test".into(), seq.to_vec())],
+            index,
+        }
+    }
+
+    #[test]
+    fn segment_aligns_with_divergence_on_either_strand() {
+        let lib = random(300, 7);
+        let mut seg = lib[100..180].to_vec();
+        seg[10] = if seg[10] == b'A' { b'C' } else { b'A' };
+        seg[40] = if seg[40] == b'A' { b'C' } else { b'A' };
+        let fwd = align(&seg, &lib_of(&lib)).expect("forward hit");
+        assert!(!fwd.rev);
+        assert_eq!(fwd.la - fwd.qa as i64, 100);
+        let rc = align(&revcomp(&seg), &lib_of(&lib)).expect("reverse hit");
+        assert!(rc.rev);
+        assert!(align(&random(60, 99), &lib_of(&lib)).is_none());
+    }
+
+    #[test]
+    fn tail_must_sit_at_the_junction_side() {
+        assert_eq!(tail_strand(b"TTTTTTTTTTTTGACGGATC", true), Some(true));
+        assert_eq!(tail_strand(b"GACGGATCTTTTTTTTTTTT", true), None);
+        assert_eq!(tail_strand(b"GACGGATCTTTTTTTTTTTT", false), None);
+        assert_eq!(tail_strand(b"GACGGATCAAAAAAAAAAAA", false), Some(false));
+    }
+}

@@ -25,6 +25,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##INFO=<ID=UNEXP,Number=1,Type=Integer,Description=\"Reads near an assembled event that fit no haplotype\">",
         "##INFO=<ID=BRIDGE,Number=1,Type=Integer,Description=\"Fewest closely fitting reads over any base of an assembled event\">",
         "##INFO=<ID=DEPTHR,Number=1,Type=Float,Description=\"Depth inside over beside a deletion\">",
+        "##INFO=<ID=MEI,Number=1,Type=String,Description=\"Mobile-element family of an insertion called from clips\">",
         "##FILTER=<ID=LowSupport,Description=\"Too few supporting fragments\">",
         "##FILTER=<ID=Small,Description=\"Net change below the minimum size\">",
         "##FILTER=<ID=RefGenotype,Description=\"Reads favor the reference genotype\">",
@@ -111,6 +112,9 @@ pub fn record(
     }
     if let Some(r) = c.depth_ratio {
         info.push_str(&format!(";DEPTHR={r:.2}"));
+    }
+    if let Some(f) = &c.family {
+        info.push_str(&format!(";MEI={f}"));
     }
     writeln!(
         out,
