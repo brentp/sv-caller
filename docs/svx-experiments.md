@@ -81,6 +81,9 @@ has 17 windows and 160 truth events, held out.
 | g1 | Read placement by banded gapped alignment (section below; no call changed, rejected) | 104 | 10 | 90.1% | 33 | 3 | 91.2% |
 | g2 | g1 with a one-base gap costing one edit (no call changed, rejected) | 104 | 10 | 90.1% | | | |
 | size | Read margin of assembled tandem-repeat sizes against their repeat-unit neighbours as a filter (rejected; code not merged, branch worktree-agent-a6f73e11e698288b3) | 97 | 9 | 90.5% | 32 | 2 | 93.8% |
+| mdep | `MaxDepth`: a breakend deeper than 3 times the contig median depth (Manta's default; section below, kept) | 104 | 9 | 91.0% | 33 | 3 | 91.2% |
+| mq0 | `MaxMQ0Frac`: a small event with over 0.4 of breakend bases from MAPQ 0 reads (Manta's default; rejected, see manta section) | 102 | 9 | 90.8% | not run | | |
+| jsup | Per-breakend evidence: each breakend of a deletion needs evidence of its own (rejected, see manta section; whole chr19 only) | | | | | | |
 
 ## Deletions in tandem repeats (d1 to d3, 2026-11-07)
 
@@ -234,6 +237,8 @@ Manta's numbers reproduce the earlier whole-chromosome comparator in
 | chr20 (held out) | svx cal1 (calibrated filter, rejected) | 103 | 9 | 12.8% | 91.8% | 155 s | |
 | chr19 | svx v33 (depth test) | 175 | 32 | 17.8% | 83.3% | 127 s | 0.5 GB |
 | chr20 | svx v33 | 146 | 24 | 18.2% | 85.5% | 96 s | 0.6 GB |
+| chr19 | svx mdep (MaxDepth, manta section) | 175 | 28 | 17.7% | 85.1% | 106 s | 0.5 GB |
+| chr20 | svx mdep | 145 | 22 | 18.0% | 86.4% | 84 s | 0.6 GB |
 
 svx runs on one thread. The old sv-caller took about 17 minutes per Mb, about 16 hours
 for chr19.
@@ -848,6 +853,120 @@ Measured and not adopted:
   degenerate VNTR at 6,995,489, so its margin was the no-event comparison (85 nats).
 - **No-event neighbour.** Replaced by presence evidence (see Deviation above).
 - **Wider range** (16 units). Same margins; not kept.
+
+## Manta's breakend filters (manta, 2026-11-08)
+
+Question: Manta has 16 whole-chr19 false positives against svx's 29, and both callers see
+the same reads. Which of Manta's filters, or which evidence requirement, accounts for the
+difference, and what would each cost in true calls?
+
+**Manta side (whole chr19, development).** Manta 1.6.0 diploid calls, with FILTER values
+MaxDepth 12, SampleFT 15, MaxMQ0Frac 2, MinQUAL 1; Ploidy and NoPairSupport did not fire.
+On chr20 the single labels are MaxDepth 13, SampleFT 18, MinQUAL 2, NoPairSupport 1, and the
+combined labels are MaxDepth;MaxMQ0Frac 5, MaxDepth;SampleFT 1, MinQUAL;SampleFT 2; Ploidy 0. Manta's
+candidate set (`candidateSV`, 3,324 records) is much larger than its output (241), so most
+candidates are scored as reference and never written.
+
+svx v35's 189 PASS calls inside the GIAB BED (160 matched, 29 false) against Manta's status at
+the same site (start within 500 bp, end within 500 bp or 25% of the larger size):
+
+| Manta at the site | svx TP | svx FP |
+|---|---:|---:|
+| PASS | 105 | 5 |
+| Filtered, MaxDepth | 3 | 1 (a different, 819 bp Manta allele) |
+| Filtered, MaxMQ0Frac | 2 | 0 |
+| Filtered, SampleFT (GQ below 15) | 5 | 0 |
+| Candidate only (scored as reference) | 10 | 5 |
+| No record | 35 | 18 |
+
+Of the 5 false calls where Manta has a PASS record, two are false in Manta as well (21575773,
+4511363), one is an unknown-length Manta insertion (23845132, which Truvari neither matches
+nor penalizes), and two are sizes that Manta gets right: 350685 (svx 52 bp; Manta 252 bp at
+350744, matched to truth) and 58258423 (svx 60 bp; Manta 105 bp at 58258467, matched to
+truth). The remaining 18 false calls have no Manta record at all, and the 5
+candidate-only ones were scored as reference. No Manta filter applies to any of these: Manta
+never reached its filters. Their evidence is the same as the true calls': 13 of the 18 have
+CIGAR-gap support only, as do 135 of 160 true calls. A split-read or pair requirement would
+therefore remove 23 false and 135 true calls, so it is not a usable filter here.
+
+Manta's filters, applied to the svx true calls they hit (chr19, whole):
+
+- **MaxDepth** removes 3 true deletions of 2.5 to 4.3 kb, all homozygous, with 16 to 22
+  split and 23 to 25 pair fragments for the alternate, and high MAPQ 0 shares at the
+  breakends (0.49 to 0.66).
+- **MaxMQ0Frac** removes 2 true deletions of 94 and 327 bp, also MAPQ 0-rich.
+- **SampleFT** (GQ below 15) removes 5 true deletions of 53 to 60 bp, all homozygous, with
+  6 to 21 alternate split fragments and no alternate pairs in four of the five.
+- MinQUAL and Ploidy hit no svx true call on chr19. On chr20 (aggregate, held out) the
+  svx true calls that Manta filters are two SampleFT, one MinQUAL, one MaxDepth and one
+  MaxDepth with MaxMQ0Frac.
+
+Manta's MaxDepth is not a plain depth test. Measured as the breakend depth over 200 bp
+against the chromosome median (all reads), Manta's PASS calls are at most about 2.0 times the
+median, while only 3 of its 12 MaxDepth labels are above 3.0 and 7 are above 2.0. Wider
+windows made it worse (no MaxDepth label above 3.0 at +-3 kb). Its labels follow MAPQ 0
+pile-ups, which a 3.0 cut on total depth does not reproduce, so Manta's depth definition is
+not recoverable from these files.
+
+**Implemented: `MaxDepth`** (kept). A breakend's depth is the mean of svx's depth bins over
+200 bp centred on it (MAPQ 20 or more, as the other depth tests), and a call is `MaxDepth`
+when it is above 3 times the contig's median depth at either breakend (one breakend for an
+insertion). Manta's 3 times default and the 200 bp window were chosen before any svx depth
+was measured, and the threshold was not changed afterwards. A general argument: a breakend
+over three times the median is more likely to receive reads from other copies of a sequence
+(segmental duplications, collapsed arrays) than from its own locus.
+
+**Rejected: `MaxMQ0Frac`** (Manta's 0.4 cut over the bases of MAPQ 0 reads in 100 bp bins
+around each breakend, small events only). It removes true calls in repeat-rich sequence:
+on chr19 whole, 5 true calls and 1 false call (with `MaxDepth`: TP 170, FP 27 against
+175 and 29); on chr20 whole, 4 true and 1 false (141 and 21 against 145 and 22); on
+sets 4, 2 true and 1 false (102 and 9 against 104 and 10). svx's evidence already excludes
+the reads that MAPQ 0 implies: split and pair evidence needs MAPQ 20 or more, and gap
+observations need MAPQ 5 or more, so a MAPQ 0 pile-up adds no false support of its own.
+Nine true calls lost for two false calls is a loss of recall, not a gain of precision.
+
+**Rejected: per-breakend evidence.** Each deletion's start and end were counted separately
+(fragments with a gap, split, pair end or clip within 20 bp of the breakend). Direct PASS
+deletions on chr19 whole: 25 true, 17 with two or more at both ends, 8 with one end below
+two; 5 false, 3 with two or more at both ends. Requiring two at both ends would remove 8 true
+calls for 2 false. Assembled calls do not have comparable counts: their fragments fit the
+allele, and need not cross its junctions (16 false and 25 true have fewer than two at both
+ends). The gap observations are single reads that span both breakends, so Manta's
+both-breakend rule mostly constrains split-read-only candidates, of which svx has few.
+
+**Rejected: MinGQ** (GQ below 15, Manta's SampleFT). On chr19 PASS calls, 10 true calls and
+1 false call have GQ below 15.
+
+**Not applicable:** MinQUAL (svx's `LowQual` at QUAL 20 covers it), NoPairSupport (no chr19
+firings), Ploidy (no firings on either chromosome).
+
+Results (same binary for all rows; `MaxDepth` only). Strict is Truvari's; location-aware is
+`sv-funnel.py` on whole chromosomes and the panel's own score on the panels:
+
+| Set | svx v35 strict found / FP / prec | svx v36 strict | Manta strict | svx v35 location | svx v36 location | Manta location |
+|---|---|---|---|---|---|---|
+| chr19 sets 4 (development) | 104 / 10 / 90.1% | 104 / 9 / 91.0% | 77 / 8 / 90.0% | 113 / 7 / 93.1% | 113 / 6 / 94.0% | 104 / 3 / 96.8% |
+| chr20 wide (held out) | 33 / 3 / 91.2% | 33 / 3 / 91.2% | 35 / 1 / 96.8% | 34 / 3 | 34 / 3 | 43 / 0 |
+| whole chr19 (development) | 175 / 29 / 84.7% | 175 / 28 / 85.1% | 138 / 16 / 89.0% | 190 / 25 / 86.8% | 190 / 24 / 87.2% | 191 / 9 / 94.5% |
+| whole chr20 (held out, aggregate) | 145 / 22 / 86.4% | 145 / 22 / 86.4% | 136 / 9 / 93.2% | 153 / 16 / 90.1% | 153 / 16 / 90.1% | 170 / 3 / 98.0% |
+
+What `MaxDepth` removed, true and false: on chr19 sets 4 and on chr19 whole, one false call,
+the 399 bp deletion at 34,391,539 inside the 16.9 kb expansion (breakend depth 9.1 times the
+median, although its inside-to-flank depth ratio is 0.48), and no true call. The
+location-aware whole-chromosome funnel changes only at that 16.9 kb insertion: its
+wrong-type call (the removed deletion) is gone, and the event is now `none`. On chr20 wide
+nothing is removed. On chr20 whole four calls are removed, all outside the GIAB benchmark
+BED, so the score does not change; no true call is removed.
+
+Recall is unchanged everywhere. Precision rises by 0.4 points on chr19 whole and 0.9 points
+on sets 4. Against Manta, the remaining precision gap on whole chr19 is 85.1% against 89.0%.
+svx finds 68 truth events (distinct position and type, from the two Truvari bench outputs)
+that Manta does not, while Manta finds 37 that svx does not (chr20: 55 and 41). Those 37
+events are a recall target, not a filter target.
+
+Files: the comparison and metric scripts are in the session scratchpad
+(`mcmp/step1.py`, `step2.py`, `step5.py`); the branch's binary is `target/svx-manta-final`
+in the worktree.
 
 ## Open classes
 

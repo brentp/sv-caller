@@ -35,6 +35,9 @@ pub struct CallParams {
     /// Closely fitting reads needed over every base of an assembled event, as a share of
     /// the contig's median depth.
     pub min_bridge_fraction: f64,
+    /// A breakend whose depth exceeds this multiple of the contig's median depth is
+    /// `MaxDepth`.
+    pub max_depth_factor: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -495,7 +498,8 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
     // An assembled allele must be read through: a correct one, even heterozygous, has
     // several closely fitting reads over every base. A path joining two pieces of a longer
     // allele does not.
-    let min_bridge = (p.min_bridge_fraction * ev.median_depth()).round() as u32;
+    let median = ev.median_depth();
+    let min_bridge = (p.min_bridge_fraction * median).round() as u32;
     let noise = DepthNoise::new(ev);
     for c in calls.iter_mut() {
         if !c.assembled {
@@ -552,6 +556,16 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         }
         if c.depth_ratio.zip(depth_limit).is_some_and(|(r, limit)| r >= limit) {
             c.filters.push("FlatDepth");
+        }
+        // Depth at a breakend far above the contig's median suggests reads from other copies
+        // of the sequence, as Manta checks it (3 times the median by default). One breakend
+        // for an insertion, both for a deletion.
+        let breakends: &[i64] = if c.kind == Kind::Del { &[c.start, c.end] } else { &[c.start] };
+        if breakends
+            .iter()
+            .any(|&b| ev.depth(b - BIN, b + BIN).is_some_and(|d| d > p.max_depth_factor * median))
+        {
+            c.filters.push("MaxDepth");
         }
         // Pairs give no breakpoint, so a pair-only deletion needs depth to agree. A long
         // one where depth cannot be measured, as in a segmental duplication, is unproven.

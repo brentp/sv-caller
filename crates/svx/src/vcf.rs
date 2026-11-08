@@ -39,6 +39,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=Unbridged,Description=\"Some base of the assembled allele lies in too few closely fitting reads\">",
         "##FILTER=<ID=FlatDepth,Description=\"Deletion whose depth ratio is above the heterozygous expectation\">",
         "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
+        "##FILTER=<ID=MaxDepth,Description=\"Depth at a breakend is above 3 times the contig median depth\">",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
         "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">",
         "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reference and alternate support\">",

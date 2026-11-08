@@ -406,6 +406,8 @@ fn main() -> std::io::Result<()> {
         min_allele_fraction,
         min_support_fraction,
         min_bridge_fraction,
+        // Manta's default for its breakend depth check.
+        max_depth_factor: 3.0,
     };
     let asm_params = AsmParams {
         min_signal_frags: 3,
