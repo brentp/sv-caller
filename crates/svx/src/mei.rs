@@ -274,6 +274,12 @@ fn tail_strand(seq: &[u8], right: bool) -> Option<bool> {
     }
 }
 
+/// Whether a library sequence ends in a poly-A run, as the 3' end of a consensus does.
+fn poly_a_end(seq: &[u8]) -> bool {
+    const WINDOW: usize = TAIL_RUN + 4;
+    seq.iter().rev().take(WINDOW).filter(|&&b| b == b'A').count() >= TAIL_RUN
+}
+
 /// A clipped segment placed on the library, or only a poly-A/T tail that does not align.
 struct Member {
     pos: i64,
@@ -312,6 +318,20 @@ fn distinct(mut v: Vec<u64>) -> Vec<u64> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// The family and strand that a pile's aligned segments agree on, by aligned length.
+fn vote(pile: &[Member]) -> Option<(usize, bool)> {
+    let mut votes: FxHashMap<(usize, bool), usize> = FxHashMap::default();
+    for m in pile {
+        if let Some(h) = m.hit {
+            *votes.entry((h.entry, h.rev)).or_default() += h.aligned;
+        }
+    }
+    votes
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(k, _)| k)
 }
 
 /// Insertion calls from the clip piles of one contig. Each call is sized from the library
@@ -385,18 +405,7 @@ pub fn calls(
         if cluster.is_empty() {
             continue;
         }
-        // The family and strand that the cluster's aligned segments agree on, by aligned length.
-        let mut votes: FxHashMap<(usize, bool), usize> = FxHashMap::default();
-        for m in &cluster {
-            if let Some(h) = m.hit {
-                *votes.entry((h.entry, h.rev)).or_default() += h.aligned;
-            }
-        }
-        let Some(((entry, rev), _)) = votes
-            .iter()
-            .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-            .map(|(k, v)| (*k, *v))
-        else {
+        let Some((entry, rev)) = vote(&cluster) else {
             continue;
         };
         // Aligned segments of the family, and tail-only segments whose tail implies its strand.
@@ -440,12 +449,24 @@ pub fn calls(
                 highs.push(h.la + m.len - h.qa as i64);
             }
         }
-        // A side without an alignment ends at the library's end: a poly-A tail is part of
-        // the consensus, and an insert with no aligned far end is taken as full length.
-        let lib_len = lib.entries[entry].1.len() as i64;
+        // The insert's 5' end is where it leaves the reference, and may be truncated, so it
+        // must be placed by an alignment. Its 3' end must be a consensus 3' end: a poly-A
+        // tail on that side, or an aligned end within a tail's length of the library's end.
+        // With no aligned 3' end, the end is taken as the library's end, which only holds
+        // for a consensus that ends in poly-A.
+        let lib_seq = &lib.entries[entry].1;
+        let lib_len = lib_seq.len() as i64;
+        let (n_lows, n_highs) = (lows.len(), highs.len());
         let a = median(lows).unwrap_or(0).clamp(0, lib_len);
         let b = median(highs).unwrap_or(lib_len).clamp(0, lib_len);
-        if b - a < MIN_LENGTH {
+        let tail3 = fam.iter().any(|m| m.tail && m.right == rev);
+        let consensus_end = poly_a_end(lib_seq);
+        let three_prime = if n_highs == 0 {
+            tail3 && consensus_end
+        } else {
+            tail3 || (consensus_end && b >= lib_len - TAIL_RUN as i64)
+        };
+        if n_lows == 0 || !three_prime || b - a < MIN_LENGTH {
             continue;
         }
         let mut seq = lib.entries[entry].1[a as usize..b as usize].to_vec();
@@ -541,5 +562,11 @@ mod tests {
         assert_eq!(tail_strand(b"GACGGATCTTTTTTTTTTTT", true), None);
         assert_eq!(tail_strand(b"GACGGATCTTTTTTTTTTTT", false), None);
         assert_eq!(tail_strand(b"GACGGATCAAAAAAAAAAAA", false), Some(false));
+    }
+
+    #[test]
+    fn only_a_poly_a_end_is_a_three_prime_end() {
+        assert!(poly_a_end(b"GGCCGTGCAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert!(!poly_a_end(b"AAAAAAAAAAGCGCGCGCGCGTT"));
     }
 }

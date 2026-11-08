@@ -228,6 +228,37 @@ the usual support, genotype, and allele-fraction filters, as direct calls.
 | m5 | Minimum length 250 bp (the target class) | 103 | 14 | 86.5% | 34 | 4 |
 | m5 symbolic | `--mei-symbolic`: `<INS>` with SVLEN (identical) | 103 | 14 | 86.5% | | |
 | m5, faster | Skip one-sided piles before the reference check (identical) | 103 | 14 | 86.5% | 34 | 4 |
+| mei2 | The 5' end is aligned; the 3' end is a poly-A tail, or an aligned end within 10 bp of a consensus end that is itself poly-A | 104 | 12 | 88.3% | 33 | 3 |
+
+Baseline here is svx-v32 (HEAD eca91f8: chr19 sets4 104 TP, 14 FP; chr20 wide 34 TP, 4 FP).
+Whole chromosomes, mei2 against v32: chr19 TP 175 against 175 and FP 31 against 34
+(precision 83.8%); chr20 TP 145 against 146 and FP 22 against 24 (precision 86.4% against
+85.5%).
+
+- **Tail-defaulted far ends** (mei2). A side with no aligned segment was taken to end at
+  the library's end. One aligned segment of 20 to 22 bp plus a poly-A pile on the other side
+  therefore gave a whole entry: L1HS_5end (1,212 bp) and L1P1_orf2 (1,877 bp) false calls.
+  Those entries end in L1 interior sequence, not a 3' end, so that end is assumed only where
+  the consensus itself ends in poly-A (AluY, SVA and L1HS_3end do). The 5' end must be
+  aligned. An aligned 3' end 251 to 287 bp into AluY, with no tail, was also a false call
+  (21564730, 251 bp); the 10 bp tolerance is one poly-A tail's length, and the chr19 true calls
+  whose far ends fall 7 to 14 bp short of the consensus end are kept. On held-out chr20 the
+  rule changed the total by one true call lost and one false call removed.
+- **Terminal and TSD geometry**. In the whole-chromosome log every chr19 call has its far
+  junction 0 to 27 bp from the near one, so a target-site check removes nothing here and was
+  not added.
+- **Offset junctions** (mei2 v2, rejected). Pairing a right-only pile with a left-only pile
+  of the same family and strand within 151 bp (one read), and replacing the reference between
+  them, added one call on chr19 (36170118, AluY, 2 fragments, LowSupport) and changed no PASS
+  call on sets4. The 6318734 junctions have no library match, so the pairing never reached
+  them.
+- **Aligned fraction of clips** (not implemented). The median share of each clip covered by
+  its alignment is 48 to 100% in true calls, and 43% in the chr19 false call at 47761333 (3
+  right clips, 36 bp median). A cut between 43 and 48% is too fine to be a general rule.
+- **Sizing of SVA with a variable VNTR** (not addressed). The false SVA call at 23845132
+  (1,366 bp) is sized by the consensus interval, and the truth insertion is 2,436 bp. The
+  clips cover the 5' hexamer array only in part, so its length is not measured. A symbolic
+  record would still mismatch on size, so this call stays a false positive.
 
 Per-class insertions, chr19 sets4 (truth; base TP to m5):
 
@@ -272,7 +303,8 @@ true, and two-sided calls at 9 against 9 before the length change.
 Misses still open (chr19 sets4, non-tandem insertions of 300 bp and up, 52 truth, 9 found):
 - Junctions about 100 bp apart, with reference missing between them (6318734, 680 bp):
   right clips at 6318810 and left clips at 6318911 form separate piles. A call would need a
-  deleted-reference interval, a mixed event.
+  deleted-reference interval, a mixed event. Pairing such piles was tried (mei2 v2) and does
+  not reach this locus, whose clips match no library entry.
 - Insertions with one junction missing or clipped below 20 bp (3742665, 847 bp).
 - Insertions next to a near-identical reference element, where the junction clips also
   match reference (3145577, 507 bp).
