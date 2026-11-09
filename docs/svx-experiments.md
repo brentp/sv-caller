@@ -2428,3 +2428,129 @@ on real calls or removed true calls along with false ones. The remaining false
 calls in these panels carry real, allele-specific read support. What separates
 them from true calls is which allele the evidence implies (tandem-repeat copy
 number, the full length of an insertion), not whether evidence exists.
+
+## Pre-registered unexplained-k-mer rule (unx2, 2026-11-08, v37)
+
+Branch `worktree-agent-a93281473ed5eaabb`. Question: can the unexplained solid novel 31-mers
+(UNX, see the unx section above) raise precision on v37 without losing recall, and does
+mate recruitment (mrr) add to or interfere with that? Three parts: an equal-recall comparison
+with Manta (no caller change), the unexplained-k-mer rule on v37, and the rule combined with
+recruitment.
+
+### Pre-registered rule (written before any chr20 build or score in this round)
+
+Written 2026-11-09T00:02Z (2026-11-08, 16:02 PST), before any chr20 run of this round.
+Chr20 aggregate numbers for the unrestricted v36 rule were already seen in the unx section, so
+chr20 is only partly held out for this rule.
+
+Candidate, from the v36 distributions (chr19 only, not tuned to any call):
+
+- A non-PASS `Unexplained` filter on assembled calls whose breakpoint lies in a tandem repeat
+  (`TR`: `repeat_extent` at either breakpoint, 2 kb window), with UNX at least 20 and UNX at
+  least EXP.
+- v36 motivation: insertions in tandem repeats at UNX of 20 or more were 5 of 5 false against
+  41% of true; deletions in tandem repeats were 53% true against 24% at that level (both from
+  the unx section's distribution table).
+- Permitted variants, chosen only on v37 whole chr19: insertions only; UFRAG at least 3.
+  The change is allowed once, with its reason written down. Then the rule is frozen.
+- Adoption bar (AGENTS and brief): whole chr19 and whole chr20 aggregate both improve, recall
+  up with precision not down, or precision up with no real recall loss, on strict and
+  location-aware scores.
+
+Pre-registered flags: `--unx-filter --unx-min 20 --unx-min-frag 0` (candidate) and the
+restricted variants with `--unx-ins-only` and `--unx-min-frag 3`.
+
+### Part 1: equal-recall comparison with Manta (no caller change)
+
+Method. The PASS calls of each Truvari run, ranked by QUAL (then by GQ), with the labels of
+that run's `tp-comp` and `fp`. Strict recall is Truvari's matched truth records (base count
+982 on chr19, 802 on chr20), joined to the comparison calls by MatchId group. Location-aware
+labels and recall follow `sv-funnel.py` (any PASS insertion, of any length, in a truth
+insertion's window; a PASS insertion in a window is not scored as false). Each table cell
+is the highest threshold whose recall reaches Manta's recall, so precision there is the
+precision at equal recall. QUAL is capped at 999 and ties at the cap, so some thresholds
+hold several calls. Manta's own operating point is its PASS set. Script:
+`scratchpad/unx2/pr_curve.py` (not in the repository).
+
+| Set | Score | Manta strict recall (found) | svx precision at it | Manta strict precision | svx location recall (found) | svx precision at it | Manta location precision |
+|---|---|---|---|---|---|---|---|
+| chr19 whole | QUAL | 14.1% (138) | 90.6% (125 TP / 13 FP) | 89.0% (130 / 16) | 19.4% (191) | 91.6% (164 / 15) | 94.5% (154 / 9) |
+| chr19 whole | GQ | 14.1% (138) | 90.1% (128 / 14, found 142) | 89.0% | 19.4% (191) | 89.5% (170 / 20, found 195) | 94.5% |
+| chr20 whole | QUAL | 17.0% (136) | 87.2% (130 / 19) | 93.2% (123 / 9) | 21.1% (170) | 90.9% (160 / 16) | 98.0% (143 / 3) |
+| chr20 whole | GQ | 17.0% (136) | 91.6% (131 / 12, found 138) | 93.2% | 21.1% (170) | 92.0% (161 / 14) | 98.0% |
+
+svx v37 at all PASS calls, for reference (strict; location-aware): chr19 182 TP / 26 FP
+(87.5%; 186 / 22, 89.4%), chr20 161 / 24 (87.0%; 168 / 17, 90.8%).
+
+Reading. On chr19, at Manta's strict recall svx is slightly more precise than Manta (90.6%
+against 89.0%), so the strict gap there is a threshold choice. On chr20 it is not: at equal
+strict recall svx is 1.6 to 6 points below Manta, and location-aware it still has 14 to 16
+false calls against Manta's 3 at equal recall. The chr19 and chr20 results disagree, and a
+difference of a few calls is within the noise of 802 to 986 truth events, so no part of
+this table is evidence of a gap that threshold choice closes on both sets. Ranking by GQ
+instead of QUAL changes the picture by a few points only: strict 90.1% against 89.0% (chr19)
+and 91.6% against 93.2% (chr20), location-aware 89.5% against 94.5% and 92.0% against 98.0%.
+The location-aware gap is the more consistent one, which points at missing evidence (calls
+that Manta supports and svx does not produce or rank low) rather than at the threshold.
+
+### v37 UNX distribution (whole chr19, development)
+
+Build `unx2-m2`: v37 plus the metrics (UNX, EXP, UFRAG, TR as INFO). Its calls equal v37's
+on all 7,518 records (same keys, genotypes and filters), and its whole chr19 score is the
+v37 score (197 / 182 / 26). Labels are the strict Truvari run on that build; 208 of the 230
+PASS calls are labelled (the rest are under 50 bp). `TR` is `repeat_extent` at either
+breakpoint (2 kb window, periods up to 100), as in the unx section. `assembled` is a call
+with BRIDGE, that is a local-assembly call.
+
+| Group (PASS, labelled) | n | TP | FP | TP share |
+|---|---:|---:|---:|---:|
+| assembled DEL, TR | 112 | 97 | 15 | 86.6% |
+| assembled DEL, non-TR | 9 | 8 | 1 | 88.9% |
+| assembled INS, TR | 39 | 37 | 2 | 94.9% |
+| assembled INS, non-TR | 11 | 10 | 1 | 90.9% |
+| direct DEL, TR | 20 | 16 | 4 | 80.0% |
+| direct DEL, non-TR | 5 | 4 | 1 | 80.0% |
+| direct INS, TR | 10 | 8 | 2 | 80.0% |
+| direct INS, non-TR | 2 | 2 | 0 | 100% |
+
+| UNX (all PASS) | n | TP | FP | TP share |
+|---|---:|---:|---:|---:|
+| 0 | 102 | 96 | 6 | 94.1% |
+| 1 to 4 | 17 | 16 | 1 | 94.1% |
+| 5 to 19 | 27 | 23 | 4 | 85.2% |
+| 20 and over | 62 | 47 | 15 | 75.8% |
+
+Assembled calls with UNX at least 20 and UNX at least EXP (the candidate's hit set): DEL in TR
+11 (6 TP, 5 FP), INS in TR 2 (1 TP, 1 FP), INS outside TR 2 (1 TP, 1 FP).
+
+Candidate simulation, removing PASS calls only (merge effects not replayed; the exact build
+run below replays them):
+
+| Variant | Removes | TP | FP |
+|---|---:|---:|---:|
+| candidate: assembled, TR, UNX at least 20, UNX at least EXP | 13 | 7 | 6 |
+| insertions only | 2 | 1 | 1 |
+| UFRAG at least 3 (every hit already has UFRAG at least 3) | 13 | 7 | 6 |
+| UFRAG at least 3, insertions only | 2 | 1 | 1 |
+
+Non-PASS calls: 152 assembled TR calls at UNX at least 20 and at least EXP are already
+filtered; the candidate changes no call that is not PASS unless the merge swaps in a direct call.
+
+### Decision on the rule (before any chr20 score of this rule)
+
+Written 2026-11-09T00:10Z (2026-11-08, 16:10 PST), after the v37 chr19 distribution above and
+before any chr20 run of the `unx2-unx` or `unx2-both` builds.
+
+- The candidate removes 7 true and 6 false PASS calls on chr19: more true than false, so the
+  brief allows one change. No restriction removes more false than true: insertions only
+  removes 1 and 1, and UFRAG at least 3 removes nothing the candidate does not already remove
+  (every hit already has UFRAG of 3 or more).
+- The v36 pattern (false tandem-repeat insertions at high UNX) is not what v37 shows: v37
+  has 2 false tandem-repeat insertions in all, and 1 of the 2 rule hits among insertions is
+  true. The v37 threading change removed most of that class before this rule was applied.
+- Decision: no change. The rule is frozen as pre-registered: assembled, TR, UNX at least 20,
+  UNX at least EXP, no UFRAG or type restriction. Flags: `--unx-filter` (defaults
+  `--unx-min 20 --unx-min-frag 0`, no `--unx-ins-only`).
+- No chr20 build containing this rule had been run when this was written. Chr20 runs of the
+  recruitment build (without this rule) may already be in progress; they say nothing about
+  this rule.
