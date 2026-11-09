@@ -2554,3 +2554,129 @@ before any chr20 run of the `unx2-unx` or `unx2-both` builds.
 - No chr20 build containing this rule had been run when this was written. Chr20 runs of the
   recruitment build (without this rule) may already be in progress; they say nothing about
   this rule.
+
+### Parts 2 and 3: builds, scores and verdicts
+
+Builds (one binary, `svx-unx2-m2`, v37 plus the metrics; each feature behind a flag, default off,
+and the default build's calls equal v37's on whole chr19):
+
+| Build | Flags |
+|---|---|
+| v37 (thread-v1) | none (baseline) |
+| `unx2-rec` | `--recruit-mates` (recruitment alone) |
+| `unx2-unx` | `--unx-filter` (frozen rule alone; `--unx-min 20 --unx-min-frag 0`, all types) |
+| `unx2-both` | `--unx-filter --recruit-mates` |
+
+Cells are found / FP / precision, strict (Truvari, GIAB settings) and location-aware (sv-funnel).
+Panel: chr19 sets 4 (development, 570 truth) and chr20 wide (held out, aggregate only, 161
+truth). Whole: chr19 (986 truth, strict base 982) and chr20 (804 truth, strict base 802).
+
+| Set | v37 strict | recruit strict | unx strict | both strict | Manta strict |
+|---|---|---|---|---|---|
+| chr19 sets 4 | 117 / 7 / 93.75% | 120 / 5 / 95.58% | 115 / 6 / 94.50% | 117 / 5 / 95.45% | 77 / 8 / 90.0% |
+| chr20 wide (held out) | 40 / 2 / 95.0% | 46 / 1 / 97.67% | 37 / 0 / 100% | 43 / 0 / 100% | 35 / 1 / 96.8% |
+| whole chr19 | 197 / 26 / 87.50% | 204 / 20 / 90.43% | 192 / 20 / 89.85% | 198 / 16 / 91.96% | 138 / 16 / 89.04% |
+| whole chr20 (held out) | 168 / 24 / 87.03% | 179 / 22 / 88.48% | 161 / 16 / 90.64% | 169 / 16 / 90.91% | 136 / 9 / 93.18% |
+
+| Set | v37 location | recruit location | unx location | both location | Manta location |
+|---|---|---|---|---|---|
+| chr19 sets 4 | 125 / 6 / 94.64% | 129 / 4 / 96.46% | 123 / 5 / 95.41% | 126 / 4 / 96.36% | 104 / 3 / 96.8% |
+| chr20 wide (held out) | 42 / 1 / 97.5% | 46 / 1 / 97.67% | 37 / 0 / 100% | 43 / 0 / 100% | 43 / 0 / 100% |
+| whole chr19 | 212 / 22 / 89.42% | 215 / 18 / 91.39% | 202 / 17 / 91.37% | 208 / 14 / 92.96% | 191 / 9 / 94.48% |
+| whole chr20 (held out) | 177 / 17 / 90.81% | 187 / 14 / 92.67% | 167 / 11 / 93.57% | 176 / 9 / 94.89% | 170 / 3 / 97.95% |
+
+Changes against v37, whole chromosomes (truth gained / lost, strict; PASS calls added / removed):
+
+| Build | chr19 truth gained / lost | chr19 PASS added / removed | chr20 truth gained / lost | chr20 PASS added / removed |
+|---|---|---|---|---|
+| recruit | 7 / 0 | 11 / 10 | 12 / 1 | 16 / 7 |
+| unx | 0 / 5 | 4 / 17 | 0 / 7 | 1 / 21 |
+| both | 6 / 5 | 13 / 24 | 11 / 10 | 15 / 28 |
+
+Both rows for both builds are against v37. Against recruitment alone, `both` loses 6 strict truth
+events on chr19 (204 to 198) and has a net loss of 10 on chr20 (179 to 169). The chr20 columns are
+aggregate counts only; positions were printed for chr19 only.
+
+Funnel categories, strict (truth events; v37 in the first row of each chromosome):
+
+| build | chr | strict | ins-location | wrong-type | filtered:LowSupport | filtered:Unexplained | one-end | no-allele | none |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| v37 | chr19 | 197 | 15 | 23 | 269 | 0 | 66 | 49 | 331 |
+| recruit | chr19 | 204 | 11 | 27 | 275 | 0 | 65 | 51 | 317 |
+| unx | chr19 | 192 | 10 | 14 | 278 | 2 | 66 | 49 | 339 |
+| both | chr19 | 198 | 10 | 22 | 282 | 3 | 65 | 51 | 321 |
+| v37 | chr20 | 168 | 9 | 22 | 222 | 0 | 50 | 59 | 214 |
+| recruit | chr20 | 179 | 8 | 20 | 224 | 0 | 46 | 53 | 218 |
+| unx | chr20 | 161 | 6 | 9 | 232 | 3 | 50 | 59 | 226 |
+| both | chr20 | 169 | 7 | 8 | 237 | 1 | 46 | 53 | 229 |
+
+Equal-recall precision (Part 1 method) for the best build, `unx2-rec` (recruitment): at Manta's
+recall, QUAL and then GQ.
+
+| Set | Manta recall (found) | svx QUAL precision | svx GQ precision | Manta precision |
+|---|---|---|---|---|
+| chr19 strict | 14.1% (138) | 93.98% (125 / 8) | 90.58% (125 / 13) | 89.04% |
+| chr19 location | 19.4% (191) | 93.26% (166 / 12) | 90.91% (170 / 17) | 94.48% |
+| chr20 strict | 17.0% (136) | 88.28% (128 / 17) | 92.20% (130 / 11) | 93.18% |
+| chr20 location | 21.1% (170) | 93.06% (161 / 12) | 95.35% (164 / 8) | 97.95% |
+
+Against v37 at equal recall (Part 1): strict chr19 90.6% to 94.0% (QUAL), chr20 87.2% to 88.3%.
+The chr19 and chr20 results still disagree on the strict gap to Manta. On location-aware
+precision, recruitment closes some of the gap on chr19 (QUAL) and not on chr20.
+
+Runtime and memory, whole chromosomes (call only; shared machine, so wall times are noisy).
+v37 was re-timed under the same lock in this round.
+
+| Run | chr | Wall | Peak RSS |
+|---|---|---:|---:|
+| v37 (thread-v1 binary) | chr19 | 1:41 | 557 MB |
+| metrics only (`unx2-m2`) | chr19 | 2:11 | 1.06 GB |
+| recruit | chr19 | 2:35 | 1.06 GB |
+| unx | chr19 | 2:25 | 1.06 GB |
+| both | chr19 | 2:44 | 1.06 GB |
+| recruit | chr20 | 5:15 | 1.45 GB |
+| unx | chr20 | 4:08 | 1.45 GB |
+| both | chr20 | 4:38 | 1.45 GB |
+
+The metrics add about 30 s and 0.5 GB on chr19 (contig k-mer set and the novelty pass, which the
+run log reports as 25 s). The chr20 runs took longer on the loaded machine, and no metrics-only
+run was made on chr20. Panel caller time for the three builds was 131 to 149 s for sets 4 (33
+windows, one worker), not re-timed for v37.
+
+Verdicts.
+
+- Recruitment (`--recruit-mates`) meets the adoption bar on whole chr19 and whole chr20 under both
+  scores: recall rises (chr19 197 to 204, chr20 168 to 179 strict) and precision rises (87.5 to
+  90.4 and 87.0 to 88.5). The chr19 gain is not a development-only effect: chr20 gains 11 strict
+  truth events net, with one loss. The v36 result (chr19 precision fell) did not hold on v37. Left
+  opt-in, since this round kept the default build equal to v37. Making it the default is a
+  one-line change for the parent to decide.
+- The frozen unexplained-k-mer rule (`--unx-filter`) is not adopted. It raises precision (chr19
+  87.5 to 89.9; chr20 87.0 to 90.6) but loses recall on both (chr19 197 to 192, chr20 168 to 161).
+  The chr19 distribution already showed it removing about as many true calls as false, and the
+  whole-chromosome runs confirm it.
+- Both together is not better than recruitment alone. Against v37 it is at least as precise (92.0%
+  and 90.9% strict), with strict recall up by one event on each chromosome, but location-aware
+  recall falls by 4 (chr19) and 1 (chr20). Against recruitment alone it loses 6 (chr19) and 10
+  (chr20) strict truth events and gains precision of 1.6 and 2.4 points.
+
+Limits. The recruitment code was not changed after any result was seen. Its chr20 panel ran
+before its whole chr19 run, so chr20 was looked at before chr19 whole-chromosome numbers existed,
+but no choice was made from chr20 (the parameters are the mrr branch's, unchanged). The rule was
+not changed after its chr19 distribution. Equal-recall precision comes from one run per build, and
+differences of a few calls are within the noise of 802 to 986 truth events. Per-call chr19 changes
+were read for the builds (`diffcalls.py`); chr20 was aggregate only.
+
+### Code, branch and scratch material
+
+Branch `worktree-agent-a93281473ed5eaabb` (from v37, f2fb558). Commits: `3e4fc22` (code: unx
+metrics as INFO with TR, the opt-in `--unx-filter` and the opt-in `--recruit-mates`), `e08a822`
+(pre-registration, Part 1 and the distribution), and the commit that adds this section.
+`novel.rs` is the unx branch's module (9d103cc) and `asm.rs`, `call.rs`, `main.rs`, `vcf.rs`
+carry the ports. The default build equals v37 record for record on whole chr19 (7,518 records,
+same keys, genotypes and filters). Unit tests: 15 pass.
+
+Scripts (equal-recall curves, the distribution and the candidate simulation, per-build panel and
+whole-chromosome drivers, call differences) are in the session scratchpad and are not in the
+repository: `scratchpad/unx2/pr_curve.py`, `unx_dist.py`, `diffcalls.py`, `aggcount.py`,
+`cats.py`, `panel.sh`, `whole.sh`.
