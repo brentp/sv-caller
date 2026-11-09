@@ -1,0 +1,13 @@
+chr19.sets4	chr19	22180851	DEL	84	wrong-type	chr19:22180935 INS 252	13	10	0,0	26	0.497	0.3333	84
+chr19.sets4	chr19	38065863	DEL	73	no-truth-within-500bp		6	6	0,0	25	None	None	None
+chr19.sets4	chr19	56079990	DEL	621	wrong-size	chr19:56080016 DEL 342	5	9	0,0	11	0.7109	0.5507	26
+chr19.sets4	chr19	57174079	DEL	144	wrong-size	chr19:57174036 DEL 72	10	11	10,0	22	0.6697	0.5	-43
+whole.chr19	chr19	563985	DEL	420	wrong-type	chr19:564192 INS 63	10	4	0,0	21	0.585	0.6762	6642
+whole.chr19	chr19	11424563	DEL	170	wrong-type	chr19:11424521 INS 100	9	15	0,0	4	0.7426	0.5882	-42
+whole.chr19	chr19	22180851	DEL	84	wrong-type	chr19:22180935 INS 252	13	10	0,0	26	0.497	0.3333	84
+whole.chr19	chr19	38065863	DEL	73	no-truth-within-500bp		6	6	0,0	25	None	None	None
+whole.chr19	chr19	49172883	INS	64	other-allele	chr19:49172846 INS 64	10	3	2,8	29	0.9846	1	-37
+whole.chr19	chr19	49444132	DEL	67	wrong-size	chr19:49444129 DEL 145	18	26	18,0	11	0.6355	0.4621	-3
+whole.chr19	chr19	52866043	DEL	126	no-truth-within-500bp		5	3	0,0	17	None	None	None
+whole.chr19	chr19	56079990	DEL	621	wrong-size	chr19:56080016 DEL 342	5	9	0,0	11	0.7109	0.5507	26
+whole.chr19	chr19	57174079	DEL	144	wrong-size	chr19:57174036 DEL 72	10	11	10,0	22	0.6697	0.5	-43

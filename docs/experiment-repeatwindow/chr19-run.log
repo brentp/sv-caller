@@ -1,0 +1,70 @@
+[    4.6s] 1/33 chr19_02.8M 5s
+[    4.7s] 2/33 chr19_01M 5s
+[    8.7s] 3/33 chr19_04.5M 4s
+[    9.2s] 4/33 chr19_06.2M 4s
+[   13.4s] 5/33 chr19_08M 5s
+[   13.6s] 6/33 chr19_09.8M 4s
+[   16.7s] 7/33 chr19_11.5M 3s
+[   17.4s] 8/33 chr19_13.2M 4s
+[   19.9s] 9/33 chr19_15M 3s
+[   22.0s] 10/33 chr19_16.8M 5s
+[   24.0s] 11/33 chr19_18.5M 4s
+[   24.7s] 12/33 chr19_20.2M 3s
+[   25.9s] 13/33 chr19_22M 2s
+[   25.9s] 14/33 chr19_25.5M 0s
+[   27.7s] 15/33 chr19_23.8M 3s
+[   30.0s] 16/33 chr19_29M 2s
+[   31.1s] 17/33 chr19_30.8M 1s
+[   31.5s] 18/33 chr19_27.2M 6s
+[   33.5s] 19/33 chr19_32.5M 2s
+[   33.9s] 20/33 chr19_34.2M 2s
+[   36.5s] 21/33 chr19_36M 3s
+[   37.3s] 22/33 chr19_37.8M 3s
+[   39.0s] 23/33 chr19_39.5M 2s
+[   39.9s] 24/33 chr19_41.2M 3s
+[   41.0s] 25/33 chr19_43M 2s
+[   44.0s] 26/33 chr19_44.8M 4s
+[   44.9s] 27/33 chr19_46.5M 4s
+[   48.8s] 28/33 chr19_50M 4s
+[   48.8s] 29/33 chr19_48.2M 5s
+[   50.8s] 30/33 chr19_51.8M 2s
+[   53.6s] 31/33 chr19_53.5M 5s
+[   54.3s] 32/33 chr19_55.2M 4s
+[   55.7s] 33/33 chr19_57M 2s
+[   55.7s] total caller seconds 110
+{"TP-base": 127, "TP-comp": 114, "FP": 9, "FN": 439, "precision": 0.926829268292683, "recall": 0.22438162544169613, "f1": 0.3612951525360285} unknown_INS 0
+== repeatwindow-v1 chr19.sets4
+truth events: 570
+strict (Truvari):   found  127  FP   9  recall 0.2228  precision 0.9268
+location-aware:     found  136  FP   8  recall 0.2386  precision 0.9350  (INS FP at a truth INS: 1; unknown-length INS: 0 at truth, 0 not)
+
+where each truth event ended up:
+  none                          176
+  filtered:LowSupport           157
+  strict                        127
+  one-end                        45
+  no-allele                      29
+  wrong-type                      9
+  ins-location                    9
+  filtered:Unbridged              8
+  filtered:Small                  5
+  wrong-length                    4
+  filtered:LowAlleleFraction      1
+
+truth class               n    strict ins-locat wrong-len wrong-typ  filtered   one-end no-allele      none
+DEL     1k+    TR         1         1         0         0         0         0         0         0         0
+DEL     1k+ nonTR        18        12         0         1         0         4         0         0         1
+DEL   50-99    TR        77        25         0         3         0        49         0         0         0
+DEL   50-99 nonTR         9         5         0         0         0         4         0         0         0
+DEL 100-299    TR        51        11         0         0         1        39         0         0         0
+DEL 100-299 nonTR        20        13         0         0         0         7         0         0         0
+DEL 300-999    TR        11         5         0         0         0         5         0         0         1
+DEL 300-999 nonTR        15        10         0         0         0         5         0         0         0
+INS     1k+    TR        38         0         2         0         0         7         2         4        23
+INS     1k+ nonTR        38         2         2         0         0         0         8         9        17
+INS   50-99    TR        69        12         1         0         3        20         4         2        27
+INS   50-99 nonTR         7         6         0         0         0         0         0         0         1
+INS 100-299    TR        83        10         0         0         5        15         7         6        40
+INS 100-299 nonTR        20         6         1         0         0         0         2         1        10
+INS 300-999    TR        61         0         2         0         0        12        10         6        31
+INS 300-999 nonTR        52         9         1         0         0         4        12         1        25

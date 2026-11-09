@@ -1,0 +1,1478 @@
+[
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_01M.vcf",
+    "role": "svx-v38",
+    "bytes": 284134,
+    "sha256": "9da55c33c64fb2d4cc3c59edc37ffa0a22d5e57a0943c07907128108727c3c37"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_01M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 284621,
+    "sha256": "64f2a44ffed87f4c0c25722ada4aaf6dbb0ce9a4f0038c68a7d00ef60a4c66db"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_01M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 284134,
+    "sha256": "9da55c33c64fb2d4cc3c59edc37ffa0a22d5e57a0943c07907128108727c3c37"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_01M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23398,
+    "sha256": "dd04142ae05c7e5130a1495aae9f11f7d6092fc8d4c1bb7a5c05443db36f1cb8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_02.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 277127,
+    "sha256": "175fd8fac88247f075aa30f2893d052de67821605a6a579fdac312098777edfc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_02.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 278828,
+    "sha256": "a029512cacd655e2f6f3de9f016cfcb8d228266c7722ad3c12c00a4b666a92fb"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_02.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 277127,
+    "sha256": "175fd8fac88247f075aa30f2893d052de67821605a6a579fdac312098777edfc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_02.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22893,
+    "sha256": "4935c69adc3fde09a9f13644b5e64b6c7cf7df1c5c24f0c921353291b147d41d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_04.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 245964,
+    "sha256": "0a88a7e7f0332e0e58570d769c25f9a864a40a652fd6844b1754c6e1a8129758"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_04.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 247283,
+    "sha256": "269cd771f686b78a9c34387da48e69014d4eac5df5c7f28a917b70ce7838bf47"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_04.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 245964,
+    "sha256": "0a88a7e7f0332e0e58570d769c25f9a864a40a652fd6844b1754c6e1a8129758"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_04.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23018,
+    "sha256": "2acbc6a7cc1dcf763eae3cbafb78841f325ce635a867e789b04f409bac6954e8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_06.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 234854,
+    "sha256": "236c2a41d67dac23cbfd9dfa340d12239497221c9ed7e693de3c09f66361b550"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_06.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 236062,
+    "sha256": "d6ba00decbd97c81e0ba6717f39e1aa7f1446f161e0b91649e5fb49ad0074a5f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_06.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 234854,
+    "sha256": "236c2a41d67dac23cbfd9dfa340d12239497221c9ed7e693de3c09f66361b550"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_06.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22925,
+    "sha256": "0d18ec09b57669cea66d7aefd40b0d10b78039ab28b1fd11da9789f4d97b65d8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_08M.vcf",
+    "role": "svx-v38",
+    "bytes": 247148,
+    "sha256": "b7a191ebe1f8e5aa9fc1f0e0bca79c4261fd07e47171d583aa7e523423ede497"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_08M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 247935,
+    "sha256": "a1441627f885e3bf2e876b6538ae69c024c3f1142e38c9cfaa87536e55c6a23c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_08M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 247148,
+    "sha256": "b7a191ebe1f8e5aa9fc1f0e0bca79c4261fd07e47171d583aa7e523423ede497"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_08M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22840,
+    "sha256": "43ab0559cc897573e4c119c383af53c9a7a524a36f357c48fe082208d89fdb29"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_09.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 236463,
+    "sha256": "2faa3ae4ec6bae986f532345326908ef5dbcd2af7b22433a279a30283ca6c201"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_09.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 236947,
+    "sha256": "0c21a76fb2d7f73b66e0ca23eb97dce9f57c80adc3a98fae5453ac6ff37db368"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_09.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 236463,
+    "sha256": "2faa3ae4ec6bae986f532345326908ef5dbcd2af7b22433a279a30283ca6c201"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_09.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22732,
+    "sha256": "fca85cd71f992ac51f7f6f0758df5625d7bc05cc8637c2126afa9f75b5422b3d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_11.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 223158,
+    "sha256": "27797730923eff40b8509cb31ba122b9c5d9a131887fd87ac588722449260d45"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_11.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 223156,
+    "sha256": "c7137c7ec9ea809c81801b41c4c2a455ab67fde93d2fb6dab7896ebddc073d9c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_11.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 223158,
+    "sha256": "27797730923eff40b8509cb31ba122b9c5d9a131887fd87ac588722449260d45"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_11.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22631,
+    "sha256": "7ddb5cbd8d6d54dc218b3e951654d066235d996746cda170f3fc568caa3a8911"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_13.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 226566,
+    "sha256": "ee38c460d79bdc644f30857d246d0e4de0dba2988e1b8a6377439870c2cef58c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_13.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 228654,
+    "sha256": "96a66e44b3460e5191cf948589e5443ca60580d7977b99828a3ac95b6da047e3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_13.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 226566,
+    "sha256": "ee38c460d79bdc644f30857d246d0e4de0dba2988e1b8a6377439870c2cef58c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_13.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22359,
+    "sha256": "6c1b71095ab013ec0e69d9f523c9aadcc978cea22e7dbbd2e6d0912e2c672bc3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_15M.vcf",
+    "role": "svx-v38",
+    "bytes": 231208,
+    "sha256": "a2d95c97de06ad34e2c19a592aa19749e272a99c6ea2b77742ad87faa7b65f63"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_15M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 232162,
+    "sha256": "ad022f49e14646d3a22e289a51ff4ff6fe58007bed35b50e823dfec543dd6519"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_15M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 231208,
+    "sha256": "a2d95c97de06ad34e2c19a592aa19749e272a99c6ea2b77742ad87faa7b65f63"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_15M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23304,
+    "sha256": "54888e8df970a33f188482148153ac45d566b0339dfde424071b588f96df1db8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_16.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 247420,
+    "sha256": "96bee513af6b7fdd54d9b28bb8199759347b4b16695b9cf2dcb233965438f852"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_16.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 247621,
+    "sha256": "c8146b59c8608640493624618e5b44f8d5b240a98330a4f0d663ad60080f5ac1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_16.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 247420,
+    "sha256": "96bee513af6b7fdd54d9b28bb8199759347b4b16695b9cf2dcb233965438f852"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_16.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22633,
+    "sha256": "31ced9e3d64858e4e1b41ce67141de3dca20493d1b50a98d48e6e08494c79405"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_18.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 233748,
+    "sha256": "16643f959eb2818c7a078fb540df3f6b4ce3fb456789374050179a37848a2d9f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_18.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 235169,
+    "sha256": "6be75a8302698f01e43d4adfd460209d0504ddbff08e4ebb698af7474a3d8fa2"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_18.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 233748,
+    "sha256": "16643f959eb2818c7a078fb540df3f6b4ce3fb456789374050179a37848a2d9f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_18.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22754,
+    "sha256": "c2525aba22b60be2a209d4a07de8daa84fe5f895752ba2bd62f5b2b602249bf6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_20.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 226547,
+    "sha256": "e09b409b89cc3207e752ccd89b324fa3ea900d831357e5645eab8ce1b35e79ff"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_20.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 229131,
+    "sha256": "1d2cc9a5be96ad8b7c0b75a174ed07709d51a0663d2de94205d565f015c90027"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_20.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 226547,
+    "sha256": "e09b409b89cc3207e752ccd89b324fa3ea900d831357e5645eab8ce1b35e79ff"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_20.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22850,
+    "sha256": "d70661ffd54024da5a9ff2e9358182380cdf58f5902bec5999da30e61a65ee1e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_22M.vcf",
+    "role": "svx-v38",
+    "bytes": 192237,
+    "sha256": "6468823bef7a7040cba1fb8f0acaf06035c8887eefc99a4b997f86c9c87fbe89"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_22M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 192478,
+    "sha256": "b893a84e6ed3a760d5364f1c6c45ff7951d72723fd94b7e15b50b69ca55d569b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_22M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 192237,
+    "sha256": "6468823bef7a7040cba1fb8f0acaf06035c8887eefc99a4b997f86c9c87fbe89"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_22M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22568,
+    "sha256": "73d81ce1105f42e24e3ed11487668671f5e8c964c8dddbaf8c16d0a901e1e41e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_23.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 220478,
+    "sha256": "21d38afaf9e3102cda04709c59506b4c32244106cdb11660ba04b025ca75114b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_23.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 222576,
+    "sha256": "860180db80c4db26586cae79bc8c4fa8c0e0cd1a22b85058dc6219ddd22164aa"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_23.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 220478,
+    "sha256": "21d38afaf9e3102cda04709c59506b4c32244106cdb11660ba04b025ca75114b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_23.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23223,
+    "sha256": "1fc40a3114a37ac855b91657f6082beb3ad4b95e667ce2a39f0608938f635f6f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_25.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 171016,
+    "sha256": "a1b5cf9526e3430e7f89fc3f36b677622642186870e81a0e6e781fe3a162af1a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_25.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 171016,
+    "sha256": "a1b5cf9526e3430e7f89fc3f36b677622642186870e81a0e6e781fe3a162af1a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_25.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 171016,
+    "sha256": "a1b5cf9526e3430e7f89fc3f36b677622642186870e81a0e6e781fe3a162af1a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_25.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 165,
+    "sha256": "25645631c418428a3222c79d9f15bea3385524781f16dd881ebaeb6b65fe5361"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_27.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 264855,
+    "sha256": "7ef379c710c592333e4d74d92afebd57a8e25fa683ebfc3d62ef085028f3683e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_27.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 271925,
+    "sha256": "673f691ed1c9971149ea9282753214773cbb1eebbea96bcc64de13c192e7bc04"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_27.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 264855,
+    "sha256": "7ef379c710c592333e4d74d92afebd57a8e25fa683ebfc3d62ef085028f3683e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_27.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23206,
+    "sha256": "bb57d299d6414fec35502502125bc971381ee400394202ec223774ccc8cd7c02"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_29M.vcf",
+    "role": "svx-v38",
+    "bytes": 219090,
+    "sha256": "8e850140e202ad89f8d707d32ad2fd96a976efb1aec4e1cd6614efc3ffd62b7b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_29M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 219285,
+    "sha256": "e71cc9ebe63396ca26c555fad8c1890c902739d6f61542ed88e470a68c0a6cc4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_29M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 219090,
+    "sha256": "8e850140e202ad89f8d707d32ad2fd96a976efb1aec4e1cd6614efc3ffd62b7b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_29M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23309,
+    "sha256": "e00af8ac813dca643391d6e7c0d407ecc66f25495b997d348a9445996bec449f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_30.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 194607,
+    "sha256": "4d0b9e7cfdd43afcf3dfa566014316c22bc199b63b5667939c4f1bfe807086c4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_30.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 195178,
+    "sha256": "8d4e7b80fb00831d24c9667724962cd5b3553510901c5df4884ac74808fc943a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_30.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 194607,
+    "sha256": "4d0b9e7cfdd43afcf3dfa566014316c22bc199b63b5667939c4f1bfe807086c4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_30.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22543,
+    "sha256": "3590c883f4f8f92d05248f5410933bc6263ba8b7e3198f258713ee9e63598815"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_32.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 214241,
+    "sha256": "47efdf455aae49f21300204f0dbf1a9b524f1a1375f7c729dd4e637afafb9a85"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_32.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 214241,
+    "sha256": "b8390d1e0d38c7339d9aa431d49ee542e52bcb84b1aef47058e55437fa9d39cc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_32.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 214241,
+    "sha256": "47efdf455aae49f21300204f0dbf1a9b524f1a1375f7c729dd4e637afafb9a85"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_32.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22958,
+    "sha256": "95a0d26b985b2717772e857e30912e1e0ba782e237f3a73187f7f3807744c03f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_34.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 230194,
+    "sha256": "d889d0018271d24844eb63b5fb8d91646dbd1273713eec2a20b147dca1b7f32a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_34.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 230542,
+    "sha256": "38e8be94c5b807bdf44a08c624fe0c176eefe994864cf48e17b249078ee590c6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_34.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 230194,
+    "sha256": "d889d0018271d24844eb63b5fb8d91646dbd1273713eec2a20b147dca1b7f32a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_34.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22782,
+    "sha256": "be62a9e6df6d2822d465995e86effdb069c3c823a66d499f5931274bbf75d713"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_36M.vcf",
+    "role": "svx-v38",
+    "bytes": 213550,
+    "sha256": "ca3ee60b00c04991d0ad53ea31fb67a9dd88e9d3433027d80e19f07ee1a665d4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_36M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 214594,
+    "sha256": "3e081259db0a85c2156d9def7fafa95f9caa0b35ba4195dfa5043fd9aedfa7f1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_36M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 213550,
+    "sha256": "ca3ee60b00c04991d0ad53ea31fb67a9dd88e9d3433027d80e19f07ee1a665d4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_36M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23123,
+    "sha256": "bf7904228070d2f6174fed9a0361497fc1d9b3acbe7a52934d2745207216ecc7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_37.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 227221,
+    "sha256": "be7a21a679fcfa90f4f2144246b87682c208606e3df021b5c9478caf46e58a54"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_37.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 227714,
+    "sha256": "88e0d997d4323ce6d25c80f88f8f502a587fbea0ae964e9194187a1096c195e8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_37.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 227221,
+    "sha256": "be7a21a679fcfa90f4f2144246b87682c208606e3df021b5c9478caf46e58a54"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_37.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22667,
+    "sha256": "8d84d5202fe3662feb1023bd86f0638be3d6de8d5123610f60cd0a5c7ad3e2b5"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_39.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 213321,
+    "sha256": "41c4991c9af952f3958e398e8f547740fb41224049442ce35e37fe04a7f66d7f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_39.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 214385,
+    "sha256": "bc1be69e2fa629e9d552d8ef2e13ebf159656e3089f36329865aef6fd7c8f2c2"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_39.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 213321,
+    "sha256": "41c4991c9af952f3958e398e8f547740fb41224049442ce35e37fe04a7f66d7f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_39.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22806,
+    "sha256": "bf753e856204a7b4f02fd342b4a1ea158528dc072109e7e83a9b0d9606910196"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_41.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 234954,
+    "sha256": "4b16acc537111aa732b59497229852e6033c336529ea734fbde0120af2f3fce8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_41.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 235777,
+    "sha256": "80f2b48b208763ee2a2ff7bc851ab06c1a86f7bc3c12f436edceb1bd410f8141"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_41.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 234954,
+    "sha256": "4b16acc537111aa732b59497229852e6033c336529ea734fbde0120af2f3fce8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_41.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22849,
+    "sha256": "9d6e3b5c72c4fb2b487ef41fc07b01138059bb297dcc593dcc8318cd9a02953e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_43M.vcf",
+    "role": "svx-v38",
+    "bytes": 205051,
+    "sha256": "43dc71ce78c807e73d1f5f793ac4e3a6d524780d31f88b408584d4bd9914a608"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_43M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 205051,
+    "sha256": "78a27a2e36788c6d88958a125659bd49d09d1303caae5cd8ac9e89c1e533f78b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_43M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 205051,
+    "sha256": "43dc71ce78c807e73d1f5f793ac4e3a6d524780d31f88b408584d4bd9914a608"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_43M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22599,
+    "sha256": "9150e3ad6bf4ca452718f54e971fac8812e97d785a1c0599e4c65f470bc92509"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_44.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 245475,
+    "sha256": "483005b12b0d0d2b9271e1816a203bb5a63cea79638207be83a3af1c134b5d6f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_44.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 245939,
+    "sha256": "90ed6b83be66279bc6718098565cefc33556a307aad066025e13864a5f5fe9d4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_44.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 245475,
+    "sha256": "483005b12b0d0d2b9271e1816a203bb5a63cea79638207be83a3af1c134b5d6f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_44.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23183,
+    "sha256": "0ef2dfd055f6c78a7351c3811f37767a2028f28aba43acd8c381be73877b2573"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_46.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 223976,
+    "sha256": "76f8450f9833229b856b97570d6628ab68c1f5d331b6bc2e7374582d78a78aa8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_46.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 224020,
+    "sha256": "97f4fac96ceeb9fbb632b807d2d2a38a98750fd816b81d893fafae4c5b7cab7e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_46.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 223976,
+    "sha256": "76f8450f9833229b856b97570d6628ab68c1f5d331b6bc2e7374582d78a78aa8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_46.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22981,
+    "sha256": "4d53f28d3214793d9ed9b2b1e2eba95658ef599da34e1328a67c9a5a5fadc314"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_48.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 232536,
+    "sha256": "6bed23dca0467f250d29ba2b97c66886fca31d5ea09b4bb67f7c292e4df7bed7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_48.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 234002,
+    "sha256": "a52a1dc859a83e824b7969fe7c7192b1a78385d39df18bd99347a5d374babeb3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_48.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 232536,
+    "sha256": "6bed23dca0467f250d29ba2b97c66886fca31d5ea09b4bb67f7c292e4df7bed7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_48.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22743,
+    "sha256": "c21acb2ca4568e9fa54a20fb8b00a5cf1c44b61c5cdc199a37e1b240b7aa9da6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_50M.vcf",
+    "role": "svx-v38",
+    "bytes": 247473,
+    "sha256": "a189f06789483643d7647c52ef2cf2bbcff90f2119a2d58ec2edb9e8499fa5b5"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_50M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 247873,
+    "sha256": "fbe686a7356886971f4fe3f2d81f6250ab2f5a6b743ec3f9c1382db3577bcb71"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_50M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 247473,
+    "sha256": "a189f06789483643d7647c52ef2cf2bbcff90f2119a2d58ec2edb9e8499fa5b5"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_50M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23110,
+    "sha256": "2f1b85c75f0d00583bcb0438ac42e551fd0aca3c18cfdd4eea08fa4b26b4984d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_51.8M.vcf",
+    "role": "svx-v38",
+    "bytes": 211762,
+    "sha256": "9b6ff52396fa89a33b11d5d587819ff940ae10b996d9486d5a7ad6d5f1678b42"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_51.8M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 211762,
+    "sha256": "9b6ff52396fa89a33b11d5d587819ff940ae10b996d9486d5a7ad6d5f1678b42"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_51.8M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 211762,
+    "sha256": "9b6ff52396fa89a33b11d5d587819ff940ae10b996d9486d5a7ad6d5f1678b42"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_51.8M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22814,
+    "sha256": "35002a50ad662b33db40542fefab081fe9cc42bf5a90101f43dc60630b3f0351"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_53.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 222242,
+    "sha256": "e834f5f7f727ab1cbc9b0ec63d881cb2430b4cae046aca2f69b4cdfabd1f8f2f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_53.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 224527,
+    "sha256": "25be61f98a6b41486cbc6f6d005b94a98eb9fe69bb84d467dcd5fe101446e44a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_53.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 222242,
+    "sha256": "e834f5f7f727ab1cbc9b0ec63d881cb2430b4cae046aca2f69b4cdfabd1f8f2f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_53.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22604,
+    "sha256": "adc9ac9349756709bca218ea5bdca77b4a20c309572af05e13a4d27e92847930"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_55.2M.vcf",
+    "role": "svx-v38",
+    "bytes": 236490,
+    "sha256": "3145e561e760696aa3ed67e3071cb7aa859717d2cca53a43f345913aab1ac3ac"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_55.2M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 238852,
+    "sha256": "a77104712731bc5a8247d0e86272ea8d5df9a9107a35d248511bbe4672e83d79"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_55.2M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 236490,
+    "sha256": "3145e561e760696aa3ed67e3071cb7aa859717d2cca53a43f345913aab1ac3ac"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_55.2M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23304,
+    "sha256": "9a7f6cf983243ee0cc919f82c1bde9f51cf4d1c0f27ce2c70b6b75465c1d6796"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr19_57M.vcf",
+    "role": "svx-v38",
+    "bytes": 203659,
+    "sha256": "a696ba05b16973982deb70bfa0573e72c176894bfc1f629ee22f882a89edd89a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr19_57M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 206165,
+    "sha256": "d3e74ef8240a76576fb1933056b3118354d478a5aba2e45c657699114d5258a6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr19_57M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 203659,
+    "sha256": "a696ba05b16973982deb70bfa0573e72c176894bfc1f629ee22f882a89edd89a"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr19_57M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22952,
+    "sha256": "ef206f70373e16580e4d9e1c28d744b7eacb89498972573892c5dec8ea92efa7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_01M.vcf",
+    "role": "svx-v38",
+    "bytes": 194900,
+    "sha256": "f68f19e9503b959afbc24bb0132bdf5be27647b00bf9642f3e2a4c7cfe5cef3b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_01M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 194900,
+    "sha256": "f68f19e9503b959afbc24bb0132bdf5be27647b00bf9642f3e2a4c7cfe5cef3b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_01M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 194900,
+    "sha256": "f68f19e9503b959afbc24bb0132bdf5be27647b00bf9642f3e2a4c7cfe5cef3b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_01M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22687,
+    "sha256": "8c1a18815a07fe13f519caf2496ee97404630a52d686aa6047bf489fac0464fc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_04.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 190885,
+    "sha256": "f9678a24f6e975f92ef30c61c2a20bd1171ade4f99bde17977976b1470ce21ea"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_04.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 190885,
+    "sha256": "f9678a24f6e975f92ef30c61c2a20bd1171ade4f99bde17977976b1470ce21ea"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_04.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 190885,
+    "sha256": "f9678a24f6e975f92ef30c61c2a20bd1171ade4f99bde17977976b1470ce21ea"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_04.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22580,
+    "sha256": "15f0d7b04ef730db30486e7d5c740d72bb8274c36faf332e9a73169b1e92c8bf"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_08M.vcf",
+    "role": "svx-v38",
+    "bytes": 180856,
+    "sha256": "5589f1adfebac7f90649c648e1c5dca4e481be3506a19b96fb97571693ce56a1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_08M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 180856,
+    "sha256": "4bb00220720fc8ad60f2ba126131e56b5017c114072a861905d1e2490bff2727"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_08M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 180856,
+    "sha256": "5589f1adfebac7f90649c648e1c5dca4e481be3506a19b96fb97571693ce56a1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_08M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22688,
+    "sha256": "9789ad33907e917173b58055e922cbcaf53b5c5003d093888bb0c23464526751"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_11.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 179466,
+    "sha256": "1a7ce6aa64aad9a8622f3743317a5a8eb8e828039fbe15fa69b893c14ab24337"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_11.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 179466,
+    "sha256": "1a7ce6aa64aad9a8622f3743317a5a8eb8e828039fbe15fa69b893c14ab24337"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_11.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 179466,
+    "sha256": "1a7ce6aa64aad9a8622f3743317a5a8eb8e828039fbe15fa69b893c14ab24337"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_11.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22358,
+    "sha256": "d9e9b019ca0897c532b60fce839029d42c708059314606ee8980728855a89301"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_15M.vcf",
+    "role": "svx-v38",
+    "bytes": 181331,
+    "sha256": "f98d6422dbfb166ea0f188d5051e5bbcfc1e11a2084a663fabfb9d6be24e7c43"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_15M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 181330,
+    "sha256": "9cea9095bd2dfe32c3e84389191f4362468a2b692b6c7f017e1602ebd88e8d72"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_15M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 181331,
+    "sha256": "f98d6422dbfb166ea0f188d5051e5bbcfc1e11a2084a663fabfb9d6be24e7c43"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_15M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22513,
+    "sha256": "f2e831f6c2419eb5cc0fcca21fb919a8a5dc225a26de201cc252e4970c8fceba"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_18.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 189124,
+    "sha256": "4c41590b7526e0dae6bcf08c14e69603076bae56406f45f4db85db5a017280b3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_18.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 189124,
+    "sha256": "4c41590b7526e0dae6bcf08c14e69603076bae56406f45f4db85db5a017280b3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_18.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 189124,
+    "sha256": "4c41590b7526e0dae6bcf08c14e69603076bae56406f45f4db85db5a017280b3"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_18.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22940,
+    "sha256": "5b818ef157e5e683c054cc0433d59d1b47e24fa095386a30fad430d4fe1e320b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_22M.vcf",
+    "role": "svx-v38",
+    "bytes": 187617,
+    "sha256": "dd8cfea96d3cd2e74fc03ef5b64c411e0f072ebd64ea99abc7e6bb079b653ae7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_22M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 188157,
+    "sha256": "4927f466086148ccee800fd9e59e42e29dcc82ccee93f53d7fbf126b00df9b6d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_22M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 187617,
+    "sha256": "dd8cfea96d3cd2e74fc03ef5b64c411e0f072ebd64ea99abc7e6bb079b653ae7"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_22M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22650,
+    "sha256": "80378402b54097d54404dce724dc9a68d1e2353c60052c8222535a70cfb8770f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_25.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 198501,
+    "sha256": "4d02bf5dc0744aea442958c38f4e60f533bdf5e4832f577f3d4d716b3591dbfb"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_25.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 203952,
+    "sha256": "a6b07449da890053b7810bf3593a2b1937473da95f0a5300625ed96eb25b7fef"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_25.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 198501,
+    "sha256": "4d02bf5dc0744aea442958c38f4e60f533bdf5e4832f577f3d4d716b3591dbfb"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_25.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22748,
+    "sha256": "d11cc6c6b93fa4d57994eb451a45c10ed9e358ef6f9b766143c7fe6bab44f0f2"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_29M.vcf",
+    "role": "svx-v38",
+    "bytes": 209375,
+    "sha256": "425d1df75fd1f25a46c83a494d6edd0304768ac41047a275ab0143607b1f9750"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_29M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 220717,
+    "sha256": "4e95a645bfb611a89a19dc56d23a45f9b4920098bf9b0988cd4e8ef016abecfb"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_29M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 209375,
+    "sha256": "425d1df75fd1f25a46c83a494d6edd0304768ac41047a275ab0143607b1f9750"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_29M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23533,
+    "sha256": "a5b186d463bf0271cba9d39de15249c756bf82c22fde3bc9b7669f1c3a72a74b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_32.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 220701,
+    "sha256": "0ae7769db4d84d7510736810b0d127b04af31b4d7aedbd5372a26926018afe18"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_32.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 221850,
+    "sha256": "0a0343b918463a609d9250b169c78ba07015024c6bfa45760f83ca4de0d67ff6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_32.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 220701,
+    "sha256": "0ae7769db4d84d7510736810b0d127b04af31b4d7aedbd5372a26926018afe18"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_32.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23100,
+    "sha256": "9cb6ee0e31c9438e1afe2ee02474fdfac08fbce12fbe44386cafa862dea45cfe"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_36M.vcf",
+    "role": "svx-v38",
+    "bytes": 220978,
+    "sha256": "236ff4eeba80df8732df68cab610ae09ec03a4eea22544cd3d6e85e28a57d52d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_36M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 220978,
+    "sha256": "9866494f1e12c02e55a536c901bf421b2b156b34abb034b88c2bda70af8ded24"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_36M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 220978,
+    "sha256": "236ff4eeba80df8732df68cab610ae09ec03a4eea22544cd3d6e85e28a57d52d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_36M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22516,
+    "sha256": "5cd85ae1489e937560b6de4d4bbbb290b608cf349e0bc076c7cd6238dc50272b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_39.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 181374,
+    "sha256": "3f501df76d4b23c8298bbe18bd47b49bc08e2984fdaafe8917e412e024b4d8c6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_39.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 181374,
+    "sha256": "3f501df76d4b23c8298bbe18bd47b49bc08e2984fdaafe8917e412e024b4d8c6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_39.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 181374,
+    "sha256": "3f501df76d4b23c8298bbe18bd47b49bc08e2984fdaafe8917e412e024b4d8c6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_39.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22564,
+    "sha256": "d5843b3e4c26c93ad6bdaefef7dfcd0ce11d62220dc6e48a25cf0d337874e81d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_43M.vcf",
+    "role": "svx-v38",
+    "bytes": 200207,
+    "sha256": "0a3b1a5c2bbf6307b8d979ea701a22771d2629c81e372e6b126d41c8f42a7466"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_43M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 200207,
+    "sha256": "0a3b1a5c2bbf6307b8d979ea701a22771d2629c81e372e6b126d41c8f42a7466"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_43M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 200207,
+    "sha256": "0a3b1a5c2bbf6307b8d979ea701a22771d2629c81e372e6b126d41c8f42a7466"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_43M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22837,
+    "sha256": "ee6e0a864a1392edc796fb8221f1a8b79f3e8063b7c18bf1840aa6b03e6464b1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_46.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 203802,
+    "sha256": "600239c351f6bab2cee6b91840b1f111b2d459ab733b51ede7840e49271c6786"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_46.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 203802,
+    "sha256": "600239c351f6bab2cee6b91840b1f111b2d459ab733b51ede7840e49271c6786"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_46.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 203802,
+    "sha256": "600239c351f6bab2cee6b91840b1f111b2d459ab733b51ede7840e49271c6786"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_46.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22488,
+    "sha256": "6ae70dde158063f1a53ff1db097d0f91998659701976962ada4481b86c02dce6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_50M.vcf",
+    "role": "svx-v38",
+    "bytes": 209310,
+    "sha256": "ecd0d54f1bd457a15d53495f0101812ae12621d0283e3a4590fa1ccc8489b49f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_50M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 210616,
+    "sha256": "be6b1deb6a9225a60eeca4c6e56f2597f3a87fa708a6912314b17e6b35f656f4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_50M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 209310,
+    "sha256": "ecd0d54f1bd457a15d53495f0101812ae12621d0283e3a4590fa1ccc8489b49f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_50M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22966,
+    "sha256": "e1fb863d57673c521e86bd945fae6671ca965b62a67bf6b8de25f6c2e43d512c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_53.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 191643,
+    "sha256": "0a0ab420ba380ebce40fed1dab77acdff70a54e18afcafa778081d60367d5e79"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_53.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 191938,
+    "sha256": "3ab4c37e87cfa5f42ca65ca012b1698b9d2668b5467706649ba3c1fd93aec594"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_53.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 191643,
+    "sha256": "0a0ab420ba380ebce40fed1dab77acdff70a54e18afcafa778081d60367d5e79"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_53.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22639,
+    "sha256": "8bb2c9ae086f4beba77a9f5915013dbcda7f5261a59eb25e9962102c107b0620"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_57M.vcf",
+    "role": "svx-v38",
+    "bytes": 201635,
+    "sha256": "15e460f9eb36c6c1327cb04d23ffb0c2db72402d57fd885f8ee3b3c719394bcc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_57M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 202044,
+    "sha256": "f0df57b3cb0f27e97cb70344d39574974007cbd7db78ce63f4421c44b9701262"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_57M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 201635,
+    "sha256": "15e460f9eb36c6c1327cb04d23ffb0c2db72402d57fd885f8ee3b3c719394bcc"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_57M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 22950,
+    "sha256": "18acc1871221c76355be0ad8d061a32e0ee65d396dc0b5e28c00e68e9524faac"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/svx-v38/chr20_60.5M.vcf",
+    "role": "svx-v38",
+    "bytes": 220376,
+    "sha256": "85fa4f7ec03d1a829a26391b599ad6a9092a65fcde609ddd1eb9adf7b2c97c9b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-v1/chr20_60.5M.vcf",
+    "role": "repeatwindow-v1",
+    "bytes": 221347,
+    "sha256": "424ee2c3b3dcf96bcea17f048862c0b55c6c05ed9add7bd4692c3e23477c2ada"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/calls/repeatwindow-off/chr20_60.5M.vcf",
+    "role": "repeatwindow-off",
+    "bytes": 220376,
+    "sha256": "85fa4f7ec03d1a829a26391b599ad6a9092a65fcde609ddd1eb9adf7b2c97c9b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/manta/chr20_60.5M/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 23441,
+    "sha256": "2fd557389088db0b62409e2dadd60efa676b397b3ca4bcce6408e2ce367cd6b4"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/unx2-rec.chr19.vcf.gz",
+    "role": "unx2-rec",
+    "bytes": 719091,
+    "sha256": "4eb7ad0ddbab7366d3ebd75a8506e4762fcd14f6438f8d9eb100055cc835090e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/repeatwindow-v1.chr19.vcf.gz",
+    "role": "repeatwindow-v1",
+    "bytes": 708400,
+    "sha256": "137f881504688704fea0c2a8c14ea79189787f11603bb015eea0b7874d17bed0"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/manta19/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 41258,
+    "sha256": "eb0e351c8bf499f296c23aa52f83117e0576a9835666af9033361fe5c56f4ae6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr19/confident.bed",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 6084,
+    "sha256": "6e41ff96f8349c95532b12ec16e55576aa9ec112d38e0d4e1c04d4c0ac7e25a6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr19/truth.no-star.vcf.gz",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 1075519,
+    "sha256": "57b3f857a6c933c9e46cf1cc5fb9b4e215f975efee978034fbd9b8d5a2dd0694"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr19/bench/summary.json",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 629,
+    "sha256": "5e0f1da39bb5a6b7083828390e4f9e55ff7e2f1596380094acecac1af8444274"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr19/confident.bed",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 6084,
+    "sha256": "6e41ff96f8349c95532b12ec16e55576aa9ec112d38e0d4e1c04d4c0ac7e25a6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr19/truth.no-star.vcf.gz",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 1075523,
+    "sha256": "0286350a091fff5abcfe794ff914d7ffa4e499cc13536e7728e4fe006689a4c8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr19/bench/summary.json",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 614,
+    "sha256": "2331b29102706466a2b3d0c2b0ec5e557665589199d13e1dc9785792ad384377"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr19/confident.bed",
+    "role": "manta whole evaluation",
+    "bytes": 6084,
+    "sha256": "6e41ff96f8349c95532b12ec16e55576aa9ec112d38e0d4e1c04d4c0ac7e25a6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr19/truth.no-star.vcf.gz",
+    "role": "manta whole evaluation",
+    "bytes": 1075516,
+    "sha256": "a2269eb4551d90ac559d91cfc575b54a2ae659aef8d10031c9713972d5abeb63"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr19/bench/summary.json",
+    "role": "manta whole evaluation",
+    "bytes": 629,
+    "sha256": "0987b35a69eaf076e86cf2fa68f92a2b0382553ad941209bd2cc88bc847886d8"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/unx2-rec.chr20.vcf.gz",
+    "role": "unx2-rec",
+    "bytes": 443138,
+    "sha256": "7902feefa9be9dcc1692dfb328a0c338019e6a795cd0caee6509b48a519d65c9"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/repeatwindow-v1.chr20.vcf.gz",
+    "role": "repeatwindow-v1",
+    "bytes": 440259,
+    "sha256": "4212e29d681d7bb0a114162b43d1cac22a92e6cbc0591e30c5ffce4f14b28131"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/manta20/results/variants/diploidSV.vcf.gz",
+    "role": "manta",
+    "bytes": 40607,
+    "sha256": "38148442540c3ddbb390ea774810507d430b7919c4707986fd0169f995e13767"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr20/confident.bed",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 5065,
+    "sha256": "85d2254c511969813bb8581ed8566a3b40f83c5bdd8a2c1c2338b4224aec3456"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr20/truth.no-star.vcf.gz",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 828605,
+    "sha256": "58a0264c7685ba5102b4a520bab4407abb02a5a715c6bce7ac536558f85d7f9e"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-unx2-rec-chr20/bench/summary.json",
+    "role": "unx2-rec whole evaluation",
+    "bytes": 604,
+    "sha256": "9bf5b490f227810446958d0e62919e99ff76fbbcbc2c7e1d60351ad4ea395118"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr20/confident.bed",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 5065,
+    "sha256": "85d2254c511969813bb8581ed8566a3b40f83c5bdd8a2c1c2338b4224aec3456"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr20/truth.no-star.vcf.gz",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 828607,
+    "sha256": "8a4c8d3082d75063ebb535c1af42404b341cb84c8a663db66901fa53a9647f1b"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-repeatwindow-v1-chr20/bench/summary.json",
+    "role": "repeatwindow-v1 whole evaluation",
+    "bytes": 604,
+    "sha256": "2adb4057cb335b708c7d6d49e7ad2f60b66b798fcd2241b9bc7879833bc97e49"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr20/confident.bed",
+    "role": "manta whole evaluation",
+    "bytes": 5065,
+    "sha256": "85d2254c511969813bb8581ed8566a3b40f83c5bdd8a2c1c2338b4224aec3456"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr20/truth.no-star.vcf.gz",
+    "role": "manta whole evaluation",
+    "bytes": 828601,
+    "sha256": "a1c39d8149079d996506ae375f2d8b0dbd0e1e154f09b8ed6c6c28696fb67b3f"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/whole/eval-manta-chr20/bench/summary.json",
+    "role": "manta whole evaluation",
+    "bytes": 628,
+    "sha256": "3d5eb3b5872b7ae3ba59352be2da8addd35e9987dfde8697fe23e6296b1a0f49"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr19.sets4/confident.bed",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 3775,
+    "sha256": "c9e9c6490b78ad8b9dad895b1f2588116ff20d67119ef508560fb52bdb610916"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr19.sets4/truth.no-star.vcf.gz",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 626215,
+    "sha256": "66258155a8689d42a1d7723a50f4e7a9a413459aef2cc5f1805200c3836414e1"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr19.sets4/bench/summary.json",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 627,
+    "sha256": "87aa10acf0f99be34e5e9cd64df61a53580093d83a69dc9dae8964f9fec33caa"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr19.sets4/confident.bed",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 3775,
+    "sha256": "c9e9c6490b78ad8b9dad895b1f2588116ff20d67119ef508560fb52bdb610916"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr19.sets4/truth.no-star.vcf.gz",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 626222,
+    "sha256": "978e58067e88d2196f1c958584589911956dbbe5c3e06c54b954c1a5ad3652e6"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr19.sets4/bench/summary.json",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 600,
+    "sha256": "0675ce11c2e497fdb7a7f2c6d68f359b55e722593c857e5e0b7f497a6ddab94d"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr19.sets4/confident.bed",
+    "role": "manta panel evaluation",
+    "bytes": 3775,
+    "sha256": "c9e9c6490b78ad8b9dad895b1f2588116ff20d67119ef508560fb52bdb610916"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr19.sets4/truth.no-star.vcf.gz",
+    "role": "manta panel evaluation",
+    "bytes": 626214,
+    "sha256": "3ee5e7dc33f01ec86d14ccfbfe4762211d851352012d109d77fe559499bb74fa"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr19.sets4/bench/summary.json",
+    "role": "manta panel evaluation",
+    "bytes": 606,
+    "sha256": "3b14bc3cae0f9e0dd66584d8d946ca4f1ec4203462df93abc353c44d60e65b66"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr20.wide/confident.bed",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 1822,
+    "sha256": "b44fb949dcb43924f17413e9d28729bcafa9af97c1e3611fe25df716e2e8b1c9"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr20.wide/truth.no-star.vcf.gz",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 226081,
+    "sha256": "9d142b9787caed7857115ebba6553b80eae4d4c6080e61d4d539d07d04fc7d57"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/svx-v38.chr20.wide/bench/summary.json",
+    "role": "svx-v38 panel evaluation",
+    "bytes": 582,
+    "sha256": "eeba98454da4d4f23e75bb384e6e3b4273111ec5711f8e3295fce98ac8fd3f5c"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr20.wide/confident.bed",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 1822,
+    "sha256": "b44fb949dcb43924f17413e9d28729bcafa9af97c1e3611fe25df716e2e8b1c9"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr20.wide/truth.no-star.vcf.gz",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 226089,
+    "sha256": "349e6612c643e4d697988a17f73195776792fa161803ef6c4ee88f6b89377fd0"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/repeatwindow-v1.chr20.wide/bench/summary.json",
+    "role": "repeatwindow-v1 panel evaluation",
+    "bytes": 579,
+    "sha256": "98cf7ace0d1a19a2a533d45bd77eab4ac503d9861f954ba9a2e40de9ec390643"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr20.wide/confident.bed",
+    "role": "manta panel evaluation",
+    "bytes": 1822,
+    "sha256": "b44fb949dcb43924f17413e9d28729bcafa9af97c1e3611fe25df716e2e8b1c9"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr20.wide/truth.no-star.vcf.gz",
+    "role": "manta panel evaluation",
+    "bytes": 226080,
+    "sha256": "600b61557df1706201e76a173d290228c9394a7b94232f3565f62f11d8e705b0"
+  },
+  {
+    "path": "/home/brentp/src/sv-caller/.sv-harness/realpanel/scores/manta.chr20.wide/bench/summary.json",
+    "role": "manta panel evaluation",
+    "bytes": 604,
+    "sha256": "97ea7f8353574ee2c308c906ae46fff2a05111deca1de2ba5bbf5d8c5ddda7f9"
+  }
+]

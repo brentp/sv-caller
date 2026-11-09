@@ -1,0 +1,20 @@
+diff --git a/crates/svx/src/window.rs b/crates/svx/src/window.rs
+index b95a2a3..185744d 100644
+--- a/crates/svx/src/window.rs
++++ b/crates/svx/src/window.rs
+@@ -230,4 +230,15 @@ mod tests {
+         let (out, _) = plan(&seq, &[(200, 2000), (400, 800), (200, 2000)], 3000);
+         assert!(out.is_empty());
+     }
++
++    #[test]
++    fn overlapping_windows_at_cap_survive_but_oversized_seed_does_not() {
++        let seeds = [(100, 3100), (3000, 5900), (5800, 8801)];
++        let (out, c) = plan(&random(10000), &seeds, 3000);
++        assert_eq!(merge(&seeds), vec![(100, 8801)]);
++        assert_eq!(out, vec![(100, 3100), (3000, 5900)]);
++        assert_eq!(c.near_max, 2);
++        assert_eq!(c.over_cap, 1);
++        assert!(out.iter().all(|&(a, b)| b - a <= 3000));
++    }
+ }

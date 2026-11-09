@@ -1,0 +1,190 @@
+{
+  "chr19.sets4": {
+    "breakpoint.baseline_contained": 457,
+    "breakpoint.candidate_contained": 495,
+    "breakpoint.newly_contained": 38,
+    "missed_strict.breakpoint.baseline_not_contained": 92,
+    "missed_strict.breakpoint.candidate_not_contained": 63,
+    "missed_strict.breakpoint.newly_contained": 29,
+    "truth_repeat.baseline_contained": 236,
+    "truth_repeat.candidate_contained": 273,
+    "truth_repeat.newly_contained": 37,
+    "missed_strict.truth_repeat.baseline_not_contained": 277,
+    "missed_strict.truth_repeat.candidate_not_contained": 247,
+    "missed_strict.truth_repeat.newly_contained": 30,
+    "truth": 570,
+    "gained_strict.breakpoint.newly_contained": 4,
+    "gained_strict.truth_repeat.newly_contained": 1,
+    "changed_category": 12,
+    "baseline.selected_read_observations": 1751506,
+    "baseline.recruited_observations": 7220,
+    "baseline.near_max_2800bp": 3,
+    "baseline.max_length": 2991,
+    "supplement.selected_read_observations": 989748,
+    "supplement.recruited_observations": 4742,
+    "supplement.near_max_2800bp": 4,
+    "supplement.max_length": 2993,
+    "baseline_skipped_over_cap": 5,
+    "baseline_windows": 14012,
+    "supplement_windows": 6141,
+    "partial_shortfalls": {
+      "truth_repeat.baseline.partial_shortfall": {
+        "n": 285,
+        "median_bp": 113
+      },
+      "truth_repeat.candidate.partial_shortfall": {
+        "n": 257,
+        "median_bp": 72
+      },
+      "breakpoint.baseline.partial_shortfall": {
+        "n": 54,
+        "median_bp": 60.5
+      },
+      "breakpoint.candidate.partial_shortfall": {
+        "n": 31,
+        "median_bp": 50
+      }
+    }
+  },
+  "chr20.wide": {
+    "breakpoint.baseline_contained": 139,
+    "breakpoint.candidate_contained": 146,
+    "breakpoint.newly_contained": 7,
+    "missed_strict.breakpoint.baseline_not_contained": 17,
+    "missed_strict.breakpoint.candidate_not_contained": 10,
+    "missed_strict.breakpoint.newly_contained": 7,
+    "truth_repeat.baseline_contained": 70,
+    "truth_repeat.candidate_contained": 73,
+    "truth_repeat.newly_contained": 3,
+    "missed_strict.truth_repeat.baseline_not_contained": 68,
+    "missed_strict.truth_repeat.candidate_not_contained": 66,
+    "missed_strict.truth_repeat.newly_contained": 2,
+    "truth": 161,
+    "gained_strict.breakpoint.newly_contained": 2,
+    "gained_strict.truth_repeat.newly_contained": 1,
+    "changed_category": 3,
+    "baseline.selected_read_observations": 652642,
+    "baseline.recruited_observations": 4835,
+    "baseline.near_max_2800bp": 2,
+    "baseline.max_length": 2993,
+    "supplement.selected_read_observations": 254194,
+    "supplement.recruited_observations": 1590,
+    "supplement.near_max_2800bp": 7,
+    "supplement.max_length": 2995,
+    "baseline_skipped_over_cap": 3,
+    "baseline_windows": 4883,
+    "supplement_windows": 1373,
+    "partial_shortfalls": {
+      "truth_repeat.baseline.partial_shortfall": {
+        "n": 81,
+        "median_bp": 127
+      },
+      "truth_repeat.candidate.partial_shortfall": {
+        "n": 79,
+        "median_bp": 97
+      },
+      "breakpoint.baseline.partial_shortfall": {
+        "n": 11,
+        "median_bp": 49
+      },
+      "breakpoint.candidate.partial_shortfall": {
+        "n": 6,
+        "median_bp": 10.0
+      }
+    }
+  },
+  "whole.chr19": {
+    "breakpoint.baseline_contained": 780,
+    "breakpoint.candidate_contained": 854,
+    "breakpoint.newly_contained": 74,
+    "truth_repeat.baseline_contained": 387,
+    "truth_repeat.candidate_contained": 459,
+    "truth_repeat.newly_contained": 72,
+    "truth": 986,
+    "missed_strict.breakpoint.baseline_not_contained": 174,
+    "missed_strict.breakpoint.candidate_not_contained": 113,
+    "missed_strict.breakpoint.newly_contained": 61,
+    "missed_strict.truth_repeat.baseline_not_contained": 505,
+    "missed_strict.truth_repeat.candidate_not_contained": 442,
+    "missed_strict.truth_repeat.newly_contained": 63,
+    "changed_category": 22,
+    "gained_strict.breakpoint.newly_contained": 5,
+    "gained_strict.truth_repeat.newly_contained": 3,
+    "baseline.selected_read_observations": 2762887,
+    "baseline.recruited_observations": 13393,
+    "baseline.near_max_2800bp": 4,
+    "baseline.max_length": 2999,
+    "supplement.selected_read_observations": 1517822,
+    "supplement.recruited_observations": 7938,
+    "supplement.near_max_2800bp": 6,
+    "supplement.max_length": 2993,
+    "baseline_skipped_over_cap": 9,
+    "baseline_windows": 22024,
+    "supplement_windows": 9557,
+    "partial_shortfalls": {
+      "truth_repeat.baseline.partial_shortfall": {
+        "n": 520,
+        "median_bp": 104.5
+      },
+      "truth_repeat.candidate.partial_shortfall": {
+        "n": 463,
+        "median_bp": 68
+      },
+      "breakpoint.baseline.partial_shortfall": {
+        "n": 111,
+        "median_bp": 85
+      },
+      "breakpoint.candidate.partial_shortfall": {
+        "n": 61,
+        "median_bp": 113
+      }
+    }
+  },
+  "whole.chr20": {
+    "breakpoint.baseline_contained": 664,
+    "breakpoint.candidate_contained": 715,
+    "breakpoint.newly_contained": 51,
+    "missed_strict.breakpoint.baseline_not_contained": 116,
+    "missed_strict.breakpoint.candidate_not_contained": 73,
+    "missed_strict.breakpoint.newly_contained": 43,
+    "truth_repeat.baseline_contained": 317,
+    "truth_repeat.candidate_contained": 370,
+    "truth_repeat.newly_contained": 53,
+    "missed_strict.truth_repeat.baseline_not_contained": 403,
+    "missed_strict.truth_repeat.candidate_not_contained": 360,
+    "missed_strict.truth_repeat.newly_contained": 43,
+    "truth": 804,
+    "gained_strict.breakpoint.newly_contained": 10,
+    "gained_strict.truth_repeat.newly_contained": 3,
+    "changed_category": 40,
+    "baseline.selected_read_observations": 1969722,
+    "baseline.recruited_observations": 13742,
+    "baseline.near_max_2800bp": 5,
+    "baseline.max_length": 2993,
+    "supplement.selected_read_observations": 820264,
+    "supplement.recruited_observations": 11139,
+    "supplement.near_max_2800bp": 19,
+    "supplement.max_length": 2995,
+    "baseline_skipped_over_cap": 18,
+    "baseline_windows": 15384,
+    "supplement_windows": 4092,
+    "partial_shortfalls": {
+      "truth_repeat.baseline.partial_shortfall": {
+        "n": 423,
+        "median_bp": 125
+      },
+      "truth_repeat.candidate.partial_shortfall": {
+        "n": 396,
+        "median_bp": 97.5
+      },
+      "breakpoint.baseline.partial_shortfall": {
+        "n": 62,
+        "median_bp": 79.0
+      },
+      "breakpoint.candidate.partial_shortfall": {
+        "n": 33,
+        "median_bp": 132
+      }
+    }
+  }
+}

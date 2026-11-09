@@ -7,6 +7,7 @@ mod mei;
 mod novel;
 mod scan;
 mod vcf;
+mod window_rescue;
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -56,6 +57,9 @@ enum Command {
         /// Disable repeat entry/exit read threading (restore v36 assembly).
         #[arg(long)]
         no_read_threads: bool,
+        /// Disable rescue of original seed windows lost to an oversized merged component.
+        #[arg(long)]
+        no_merged_window_rescue: bool,
         /// Lowest MAPQ of a read used in local assembly.
         #[arg(long, default_value_t = 10)]
         min_read_mapq: u8,
@@ -452,6 +456,7 @@ fn assemble_contig(
     counts: &mut AsmCounts,
     skipped: &mut u64,
     direct: &[Call],
+    rescue_merged: bool,
 ) -> std::io::Result<Vec<Call>> {
     let mut loci = asm::loci(&mut ev.signals, ap);
     // A deletion found by split reads or pairs is assembled whole, so that one window holds
@@ -478,11 +483,18 @@ fn assemble_contig(
     }
     spans.sort_unstable();
     let mut windows: Vec<(i64, i64)> = Vec::new();
-    for (from, to) in spans {
+    for &(from, to) in &spans {
         match windows.last_mut() {
             Some(w) if from <= w.1 => w.1 = w.1.max(to),
             _ => windows.push((from, to)),
         }
+    }
+    if rescue_merged {
+        let extra = window_rescue::windows(&spans, &windows, ap.max_window);
+        if !extra.is_empty() {
+            eprintln!("merged-window rescue {contig}: {} original seed windows", extra.len());
+        }
+        windows.extend(extra);
     }
     let debug = std::env::var("SVX_DEBUG").ok().and_then(|v| v.parse::<i64>().ok());
     if let Some(at) = debug {
@@ -635,6 +647,7 @@ fn main() -> std::io::Result<()> {
         min_gap,
         no_assembly,
         no_read_threads,
+        no_merged_window_rescue,
         min_read_mapq,
         mismap,
         min_allele_fraction,
@@ -770,7 +783,7 @@ fn main() -> std::io::Result<()> {
             } else {
                 match assemble_contig(
                     &mut ev, name, &fasta, refk, &mut indexed, &sam_header, &asm_params, &mut asm_counts,
-                    &mut skipped, &direct,
+                    &mut skipped, &direct, !no_merged_window_rescue,
                 ) {
                     Ok(a) => a,
                     Err(e) => {

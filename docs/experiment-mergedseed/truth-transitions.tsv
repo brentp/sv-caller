@@ -1,0 +1,17 @@
+scope	truth_id	chrom	pos	type	size	class	v38_category	mergedseed_category
+chr19.sets4	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	DEL 100-299    TR	wrong-length	strict
+whole.chr19	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	DEL 100-299    TR	wrong-length	strict
+whole.chr20	chr20:61942997:DEL:50:30faaa43b6e7e288	chr20	61942997	DEL	50	DEL   50-99    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61943317:DEL:50:7155591a858c1ea8	chr20	61943317	DEL	50	DEL   50-99    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61943513:DEL:1527:f43547c8b9ced563	chr20	61943513	DEL	1527	DEL     1k+    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61943641:INS:118:67575ced9c1606ab	chr20	61943641	INS	118	INS 100-299    TR	none	wrong-type
+whole.chr20	chr20:61943643:DEL:122:977267a794a63337	chr20	61943643	DEL	122	DEL 100-299    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61943913:DEL:50:c465391ea5c5f3b9	chr20	61943913	DEL	50	DEL   50-99    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61944196:DEL:50:769bc12985dbe8de	chr20	61944196	DEL	50	DEL   50-99    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61945288:DEL:254:d49d3a198f01b350	chr20	61945288	DEL	254	DEL 100-299    TR	filtered:LowSupport	strict
+whole.chr20	chr20:61945686:DEL:150:5fa48d86a92f9ecc	chr20	61945686	DEL	150	DEL 100-299    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61946250:DEL:840:94ee859a0176c5c7	chr20	61946250	DEL	840	DEL 300-999    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61946691:INS:100:0332744bccf9c3d3	chr20	61946691	INS	100	INS 100-299    TR	none	wrong-type
+whole.chr20	chr20:61947330:DEL:496:4cb1f3f051e8e2d5	chr20	61947330	DEL	496	DEL 300-999    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61947919:DEL:100:edbdfadf7be2d288	chr20	61947919	DEL	100	DEL 100-299    TR	filtered:LowSupport	wrong-length
+whole.chr20	chr20:61948263:DEL:250:d675b252d90cad47	chr20	61948263	DEL	250	DEL 100-299    TR	filtered:LowSupport	wrong-type

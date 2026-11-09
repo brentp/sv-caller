@@ -1,0 +1,52 @@
+[    2.1s] 1/18 chr20_01M 2s
+[    3.0s] 2/18 chr20_04.5M 3s
+[    3.6s] 3/18 chr20_08M 1s
+[    4.5s] 4/18 chr20_11.5M 2s
+[    4.9s] 5/18 chr20_15M 1s
+[    6.1s] 6/18 chr20_18.5M 2s
+[    6.3s] 7/18 chr20_22M 1s
+[   11.0s] 8/18 chr20_25.5M 5s
+[   13.6s] 9/18 chr20_32.5M 3s
+[   16.9s] 10/18 chr20_36M 3s
+[   17.7s] 11/18 chr20_39.5M 1s
+[   19.4s] 12/18 chr20_43M 2s
+[   21.5s] 13/18 chr20_29M 15s
+[   21.6s] 14/18 chr20_46.5M 2s
+[   24.0s] 15/18 chr20_53.5M 2s
+[   24.2s] 16/18 chr20_50M 3s
+[   25.4s] 17/18 chr20_57M 1s
+[   25.7s] 18/18 chr20_60.5M 2s
+[   25.7s] total caller seconds 51
+{"TP-base": 48, "TP-comp": 44, "FP": 1, "FN": 112, "precision": 0.9777777777777777, "recall": 0.3, "f1": 0.45913043478260873} unknown_INS 0
+== repeatwindow-v1 chr20.wide
+truth events: 161
+strict (Truvari):   found   48  FP   1  recall 0.2981  precision 0.9778
+location-aware:     found   48  FP   1  recall 0.2981  precision 0.9778  (INS FP at a truth INS: 0; unknown-length INS: 0 at truth, 0 not)
+
+where each truth event ended up:
+  strict                         48
+  filtered:LowSupport            34
+  none                           33
+  one-end                        17
+  no-allele                      11
+  wrong-type                      7
+  filtered:Unbridged              6
+  filtered:Small                  3
+  wrong-length                    2
+
+truth class               n    strict ins-locat wrong-len wrong-typ  filtered   one-end no-allele      none
+DEL     1k+ nonTR         7         5         0         0         2         0         0         0         0
+DEL   50-99    TR        15         7         0         2         0         6         0         0         0
+DEL   50-99 nonTR         2         1         0         0         0         1         0         0         0
+DEL 100-299    TR         9         7         0         0         0         1         0         0         1
+DEL 100-299 nonTR         3         2         0         0         0         1         0         0         0
+DEL 300-999    TR         1         0         0         0         0         0         0         0         1
+DEL 300-999 nonTR         5         4         0         0         0         1         0         0         0
+INS     1k+    TR        12         0         0         0         0         5         2         0         5
+INS     1k+ nonTR         3         0         0         0         0         0         0         3         0
+INS   50-99    TR        25         5         0         0         3        10         1         1         5
+INS   50-99 nonTR         4         4         0         0         0         0         0         0         0
+INS 100-299    TR        33         3         0         0         1        11         5         3        10
+INS 100-299 nonTR         7         4         0         0         0         0         0         1         2
+INS 300-999    TR        28         4         0         0         1         7         7         1         8
+INS 300-999 nonTR         7         2         0         0         0         0         2         2         1

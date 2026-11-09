@@ -3002,4 +3002,47 @@ Decision: retain negative research, do not adopt added complexity without a
 measured benefit. No whole-chromosome repair run was triggered by the neutral
 panels. High-quality errors, indels, unspanned gaps and ambiguous repeat anchors
 remain outside this substitution-only mechanism. The window-sizing experiment
-is independent and still pending.
+is evaluated in the next section.
+
+## Window sizing on v38: broad supplements rejected, merged-seed rescue adopted
+
+The [broad repeat-window experiment](experiment-repeatwindow.md), implementation
+`07273ca` and final audit `3b58aa9` on `t3/adaptive-repeat-windows`, adds bounded
+reference-anchor supplements while retaining baseline windows. Both whole
+chromosomes gain truth without paired losses (chr19 +12, chr20 +10 strict), but
+add 9/4 strict false calls. Strict precision drops 90.43% to 87.34% and 88.48%
+to 87.32%; location precision also drops. It executes 9557/4092 extra windows,
+costing 211.64/188.43 s wall. The code remains on its research branch; this
+parent archives only its report and audit. Better boundary coverage alone does
+not establish the allele's copy count or type.
+
+Review exposed a smaller window-construction bug: transitive merging turns
+individually viable original seeds into an oversized component that is entirely
+skipped. The [merged-seed rescue](experiment-mergedseed.md) changes only that
+case. For each merged window over the existing 3 kb cap, append at most two
+original viable seeds, longest noncontained spans first. No seed expansion,
+new reference scan, support change or larger graph budget. `--no-merged-window-rescue`
+restores v38 byte-for-byte on all 51 slices. The original 15 plus 3 new tests pass.
+
+Whole results (found / false comparison calls / precision):
+
+| Caller | chr19 strict | chr19 location | chr20 strict | chr20 location |
+|---|---|---|---|---|
+| v38 | 204 / 20 / 90.43% | 215 / 18 / 91.39% | 179 / 22 / 88.48% | 187 / 14 / 92.67% |
+| v38 + merged-seed rescue | 205 / 20 / 90.43% | 216 / 18 / 91.39% | 180 / 22 / 88.54% | 188 / 14 / 92.71% |
+| Manta | 138 / 16 / 89.04% | 191 / 9 / 94.48% | 136 / 9 / 93.18% | 170 / 3 / 97.95% |
+
+Strict recall denominators 982/802; location denominators 986/804. Precision
+uses TP-comp, not the found column. Paired truth gain/loss is 1/0 on each whole
+chromosome under each metric; no FP allele changes. Panel chr19 gains one
+truth with unchanged FP/precision; chr20 is unchanged. Manta-found misses remain
+whole chr19 strict28/location69 and chr20 strict31/location61 (panels 13/32 and
+8/16). The whole rescue adds only 18/36 original windows, versus thousands for
+broad expansion, and completes in 133.36/130.11 s with 568216/706128 KiB RSS.
+Shared-machine timing is not a controlled overhead estimate.
+
+Adopt the narrow merge fix despite its <2% gain: it prevents a concrete discarded-
+input case, with small code and a strict work ceiling, improves recall on both
+contigs with no precision loss, and does not adopt the costly broad extension.
+The original afun near-miss chain problem remains open beyond the neutral
+substitution-consensus attempt. These results do not close the Manta precision gap.

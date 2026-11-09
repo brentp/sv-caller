@@ -1,0 +1,7 @@
+scope	lane	change	truth_id	chrom	pos	type	size	allele_sha256	v38_category	mergedseed_category
+chr19.sets4	strict	gained	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	831e266bbc7612334d091d145d5374919a15e877554770bba8fe51cf5296f368	wrong-length	strict
+chr19.sets4	location	gained	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	831e266bbc7612334d091d145d5374919a15e877554770bba8fe51cf5296f368	wrong-length	strict
+whole.chr19	strict	gained	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	831e266bbc7612334d091d145d5374919a15e877554770bba8fe51cf5296f368	wrong-length	strict
+whole.chr19	location	gained	chr19:3175613:DEL:173:831e266bbc761233	chr19	3175613	DEL	173	831e266bbc7612334d091d145d5374919a15e877554770bba8fe51cf5296f368	wrong-length	strict
+whole.chr20	strict	gained	chr20:61945288:DEL:254:d49d3a198f01b350	chr20	61945288	DEL	254	d49d3a198f01b350341043acd9d5118a5a1e0afbf28bfd3d2bc74906e907cf7a	filtered:LowSupport	strict
+whole.chr20	location	gained	chr20:61945288:DEL:254:d49d3a198f01b350	chr20	61945288	DEL	254	d49d3a198f01b350341043acd9d5118a5a1e0afbf28bfd3d2bc74906e907cf7a	filtered:LowSupport	strict
