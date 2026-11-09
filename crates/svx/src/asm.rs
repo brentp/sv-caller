@@ -12,6 +12,8 @@ use std::collections::BinaryHeap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::novel::{ContigKmers, Novelty};
+
 #[derive(Debug, Clone)]
 pub struct AsmParams {
     /// Fragments with signal needed to assemble a locus.
@@ -40,6 +42,12 @@ pub struct AsmParams {
     pub mismap: f64,
     /// Preserve read order across a repeat's entry and exit during graph search.
     pub read_threads: bool,
+    /// Bases beyond each window within which the mates of confident anchors are recruited
+    /// into it (the insert's reach), or `None` to use only the window's own reads.
+    pub recruit_reach: Option<i64>,
+    /// Highest MAPQ credited to a recruited mate: its mapping chance is at least that of
+    /// a read at this MAPQ, whatever its anchor's.
+    pub recruit_cap: u8,
 }
 
 /// Phred quality given to a base whose BAM record has none (0xFF).
@@ -60,6 +68,12 @@ pub struct LocusRead {
     pub pos: i64,
     /// Soft clip at a locus end, if any.
     pub clip: Option<Clip>,
+    /// Reference position of each base of `seq` where the read is aligned without a gap
+    /// there, else -1. Empty for an unaligned read.
+    pub ref_pos: Vec<i64>,
+    /// Recruited as the mate of a confident anchor (see `main::recruit_mates`). Its placement
+    /// may be at another copy of a repeat, so it is not counted as evidence.
+    pub recruited: bool,
 }
 
 /// Soft-clipped bases of a read at one side of its alignment, in reference orientation.
@@ -91,6 +105,8 @@ pub struct Found {
     pub qual: f64,
     /// Built on a join of clipped sequences.
     pub joined: bool,
+    /// Novel solid k-mers of the locus's reads, against the chosen haplotype pair.
+    pub novelty: Option<Novelty>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -103,6 +119,8 @@ pub struct AsmCounts {
     pub events: u64,
     pub thread_checks: u64,
     pub thread_pruned: u64,
+    /// Mates recruited into windows (see `main::recruit_mates`).
+    pub recruited: u64,
 }
 
 /// Loci from signal positions: runs of signals with gaps under `signal_gap`, with enough
@@ -694,6 +712,7 @@ pub fn assemble(
     window_start: i64,
     left: &[u8],
     right: &[u8],
+    refk: &ContigKmers,
     p: &AsmParams,
     counts: &mut AsmCounts,
 ) -> Vec<Found> {
@@ -903,6 +922,12 @@ pub fn assemble(
                 d != i64::MIN && (crosses(from) || crosses(to))
             };
             for (r, (l, &f)) in ll.iter().zip(&frags).enumerate() {
+                // A recruited fragment informs the likelihood above, but is not counted as
+                // evidence for or against an allele: support, allele fraction and spanning
+                // reads are thresholds set for fragments observed at the locus.
+                if rows_reads[r].recruited {
+                    continue;
+                }
                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
                 let without = (0..haps.len())
                     .filter(|i| !carriers.contains(i))
@@ -966,7 +991,20 @@ pub fn assemble(
                 gt,
                 gq: ((best - other) * 10.0 / std::f64::consts::LN_10).min(99.0),
                 qual: ((best - reference) * 10.0 / std::f64::consts::LN_10).min(999.0),
+                novelty: None,
             });
+        }
+    }
+    // The chosen pair must explain the locus's solid novel k-mers; the same pair holds every
+    // event of the locus.
+    if !out.is_empty() {
+        let mut pair: Vec<&[u8]> = vec![padded[a].as_slice()];
+        if b != a {
+            pair.push(padded[b].as_slice());
+        }
+        let nov = crate::novel::novelty(reads, refk, &pair);
+        for f in &mut out {
+            f.novelty = Some(nov);
         }
     }
     out
@@ -1002,6 +1040,8 @@ mod tests {
             min_read_mapq: 10,
             mismap: 0.02,
             read_threads: true,
+            recruit_reach: None,
+            recruit_cap: 20,
         }
     }
 
@@ -1011,7 +1051,7 @@ mod tests {
             .enumerate()
             .map(|(i, s)| {
                 let seq = seq[s..(s + 100).min(seq.len())].to_vec();
-                LocusRead { qual: vec![30; seq.len()], mismap: 0.005, seq, frag: frag0 + i as u64, pos: s as i64, clip: None }
+                LocusRead { qual: vec![30; seq.len()], mismap: 0.005, seq, frag: frag0 + i as u64, pos: s as i64, clip: None, ref_pos: Vec::new(), recruited: false }
             })
             .collect()
     }
@@ -1080,7 +1120,7 @@ mod tests {
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&alt, 5, 1000));
         let mut c = AsmCounts::default();
-        let found = assemble(&reads, &window, 1000, &[], &[], &params(), &mut c);
+        let found = assemble(&reads, &window, 1000, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].start, found[0].end), (1250, 1310));
         assert!(found[0].alt.is_empty());
@@ -1097,14 +1137,14 @@ mod tests {
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&snp, 5, 1000));
         let mut c = AsmCounts::default();
-        assert!(assemble(&reads, &window, 0, &[], &[], &params(), &mut c).is_empty());
+        assert!(assemble(&reads, &window, 0, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c).is_empty());
         // SNP plus a 40 bp insertion on one haplotype.
         let mut ins = snp[..300].to_vec();
         ins.extend(random(40, 99));
         ins.extend_from_slice(&snp[300..]);
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&ins, 5, 1000));
-        let found = assemble(&reads, &window, 0, &[], &[], &params(), &mut c);
+        let found = assemble(&reads, &window, 0, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].alt.len() as i64 - (found[0].end - found[0].start), 40);
     }
@@ -1126,6 +1166,8 @@ mod tests {
                 frag,
                 pos: ws + jr as i64 - 60,
                 clip: Some(Clip { right: true, junction: ws + jr as i64, bases: ins[..n].to_vec() }),
+                ref_pos: Vec::new(),
+                recruited: false,
             });
         }
         for (frag, s) in [(11u64, 56usize), (12, 70)] {
@@ -1137,6 +1179,8 @@ mod tests {
                 frag,
                 pos: ws + jr as i64,
                 clip: Some(Clip { right: false, junction: ws + jr as i64, bases: ins[s..].to_vec() }),
+                ref_pos: Vec::new(),
+                recruited: false,
             });
         }
         let (hap, span) = junction_haplotype(&reads, &window, ws, &[], &[]).expect("join");

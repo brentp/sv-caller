@@ -25,6 +25,10 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##INFO=<ID=UNEXP,Number=1,Type=Integer,Description=\"Reads near an assembled event that fit no haplotype\">",
         "##INFO=<ID=BRIDGE,Number=1,Type=Integer,Description=\"Fewest closely fitting reads over any base of an assembled event\">",
         "##INFO=<ID=DEPTHR,Number=1,Type=Float,Description=\"Depth inside over beside a deletion\">",
+        "##INFO=<ID=UNX,Number=1,Type=Integer,Description=\"Solid novel read 31-mers at the locus that no chosen haplotype holds\">",
+        "##INFO=<ID=EXP,Number=1,Type=Integer,Description=\"Solid novel read 31-mers at the locus that a chosen haplotype holds\">",
+        "##INFO=<ID=UFRAG,Number=1,Type=Integer,Description=\"Fragments carrying an unexplained solid novel 31-mer\">",
+        "##INFO=<ID=TR,Number=0,Type=Flag,Description=\"A breakpoint lies in a tandem repeat of at least two copies\">",
         "##INFO=<ID=MEI,Number=1,Type=String,Description=\"Mobile-element family of an insertion called from clips\">",
         "##ALT=<ID=BRK,Description=\"Clipped breakpoint evidence that no call explains\">",
         "##INFO=<ID=LEFT,Number=1,Type=Integer,Description=\"Fragments clipped before the breakpoint\">",
@@ -32,6 +36,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=OneEnd,Description=\"Breakpoint evidence at one end only, no call\">",
         "##FILTER=<ID=NoAllele,Description=\"Clips at both ends, but no allele was assembled\">",
         "##FILTER=<ID=LowSupport,Description=\"Too few supporting fragments\">",
+        "##FILTER=<ID=Unexplained,Description=\"Assembled in a tandem repeat, with more unexplained than explained solid novel 31-mers\">",
         "##FILTER=<ID=Small,Description=\"Net change below the minimum size\">",
         "##FILTER=<ID=RefGenotype,Description=\"Reads favor the reference genotype\">",
         "##FILTER=<ID=LowQual,Description=\"Alternate allele not established\">",
@@ -134,6 +139,12 @@ pub fn record(
     }
     if let Some(r) = c.depth_ratio {
         info.push_str(&format!(";DEPTHR={r:.2}"));
+    }
+    if let Some(n) = c.novelty {
+        info.push_str(&format!(";UNX={};EXP={};UFRAG={}", n.unx, n.exp, n.ufrag));
+    }
+    if c.tr {
+        info.push_str(";TR");
     }
     if let Some(f) = &c.family {
         info.push_str(&format!(";MEI={f}"));

@@ -3,7 +3,19 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fasta::Fasta;
+use crate::novel::Novelty;
 use crate::scan::{ContigEvidence, Gap, Pair, Split, BIN};
+
+/// The unexplained-k-mer filter: an assembled call in a tandem repeat is set aside (FILTER
+/// `Unexplained`) when its solid novel 31-mers that no chosen haplotype holds (UNX) reach
+/// `min_unx`, outnumber those a haplotype holds (EXP), and come from at least `min_ufrag`
+/// fragments. `insertions_only` restricts it to insertions.
+#[derive(Debug, Clone, Copy)]
+pub struct UnxRule {
+    pub min_unx: u32,
+    pub min_ufrag: u32,
+    pub insertions_only: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct CallParams {
@@ -38,6 +50,8 @@ pub struct CallParams {
     /// A breakend whose depth exceeds this multiple of the contig's median depth is
     /// `MaxDepth`.
     pub max_depth_factor: f64,
+    /// The unexplained-k-mer filter, when enabled (see `UnxRule`).
+    pub unx_rule: Option<UnxRule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -76,8 +90,12 @@ pub struct Call {
     pub assembled: bool,
     /// Library family of a mobile-element insertion.
     pub family: Option<String>,
+    /// A breakpoint lies in a tandem repeat of at least two copies (`in_repeat`).
+    pub tr: bool,
     /// Assembled from a join of clipped sequences, whose bridge is checked for gaps only.
     pub joined: bool,
+    /// Novel solid read k-mers at the call's locus, against the haplotypes that explain it.
+    pub novelty: Option<Novelty>,
 }
 
 impl Call {
@@ -104,7 +122,9 @@ impl Call {
             filters: Vec::new(),
             assembled: false,
             family: None,
+            tr: false,
             joined: false,
+            novelty: None,
         }
     }
 
@@ -502,6 +522,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
     let min_bridge = (p.min_bridge_fraction * median).round() as u32;
     let noise = DepthNoise::new(ev);
     for c in calls.iter_mut() {
+        c.tr = in_repeat(fasta, contig, c.start, c.end);
         if !c.assembled {
             // Reads must reach past any tandem repeat around the event to show which allele
             // they carry; inside one, the event's written position is arbitrary.
@@ -575,8 +596,34 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
                 c.filters.push("PairsOnly");
             }
         }
+        if p.unx_rule.is_some_and(|rule| unx_rule_hit(c, rule)) {
+            c.filters.push("Unexplained");
+        }
     }
     calls.sort_by_key(|c| (c.start, c.end, c.svlen));
+}
+
+/// Whether an assembled call in a tandem repeat has more solid novel k-mers that no haplotype
+/// holds than that holds, and at least `min_unx` of them (see `UnxRule`).
+fn unx_rule_hit(c: &Call, rule: UnxRule) -> bool {
+    let Some(n) = c.novelty else { return false };
+    c.assembled
+        && c.tr
+        && n.unx >= rule.min_unx
+        && n.unx >= n.exp
+        && n.ufrag >= rule.min_ufrag
+        && (!rule.insertions_only || c.kind == Kind::Ins)
+}
+
+/// Whether a breakpoint of a call lies in a tandem repeat of at least two copies, by
+/// `repeat_extent` on the reference around it.
+pub fn in_repeat(fasta: &Fasta, contig: &str, start: i64, end: i64) -> bool {
+    let pad = 2_000;
+    let lo = (start - pad).max(0);
+    let window = fasta.fetch(contig, lo, end + pad);
+    let (a, b) = repeat_extent(&window, ((start - lo) as usize).min(window.len()), 100);
+    let (c, d) = repeat_extent(&window, ((end - lo) as usize).min(window.len()), 100);
+    b > a || d > c
 }
 
 #[cfg(test)]
