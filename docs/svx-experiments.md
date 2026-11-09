@@ -2968,3 +2968,38 @@ funnel was made.
 `4bc1085`, `6c6b204`, on v37), not in main. The next candidates from this funnel are the S4 near
 misses (a few missing k-mers break a chain that is otherwise solid) and the S1b window extent (the
 repeat extent found from the signal falls short of the annotated repeat by a median of about 70 bp).
+
+## Near-miss chain repair on v38 (2026-11-08, not adopted)
+
+Implemented a bounded substitution-consensus bridge across weak graph words,
+with independent original-fragment base and junction evidence, solid anchors
+on both sides, ambiguity vetoes and fixed input/work caps. Original reads still
+drive threading, likelihoods, support and filters. This differs from the rejected
+smaller-k fallback: k and minimum word support remain unchanged. Implementation
+`5dd0f56` stays on `t3/repair-near-miss-chains`; [report and audit](experiment-chainrepair.md).
+
+The 23 tests pass, including repair at k=25 and k=71, null/error/conflict cases,
+and unchanged original-read evidence. Disabled mode matches all 51 cached v38
+slice VCFs byte for byte. Both frozen panels have exactly unchanged PASS alleles,
+strict/location truth matches, false-call counts, and miss funnels:
+
+| Scope / caller | Strict found / truth; precision | Location found / truth; precision |
+|---|---|---|
+| chr19 v38 / chain repair | 120/566; 95.58% | 129/570; 96.46% |
+| chr19 Manta | 77/566; 90.00% | 104/570; 96.77% |
+| chr20 v38 / chain repair | 46/160; 97.67% | 46/161; 97.67% |
+| chr20 Manta | 35/160; 96.77% | 43/161; 100.00% |
+
+Precision uses TP-comp/(TP-comp+FP), not found/(found+FP). Manta-found misses
+remain chr19 strict13/location32 and chr20 strict8/location16. Six filtered
+allele keys change across the panels, through candidate competition; none
+changes a truth event's funnel category. Of admitted repair words, only 499
+(chr19) and 190 (chr20) were absent originally, versus 14,439 and 4,109 observed
+singletons; these are per-window counts, not unique genomic recoveries. This
+does not establish recovery of afun's 38 whole-chromosome near misses.
+
+Decision: retain negative research, do not adopt added complexity without a
+measured benefit. No whole-chromosome repair run was triggered by the neutral
+panels. High-quality errors, indels, unspanned gaps and ambiguous repeat anchors
+remain outside this substitution-only mechanism. The window-sizing experiment
+is independent and still pending.

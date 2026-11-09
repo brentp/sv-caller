@@ -1,0 +1,64 @@
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:locus 45011649+286 k=41 reads=101 haps=7
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 0 len 286 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 1 len 270 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 2 len 266 events [(45011796, 20, 0)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 3 len 278 events [] uniquely-best reads 9
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 4 len 280 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 5 len 278 events [] uniquely-best reads 9
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  hap 6 len 284 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.svx-v38.log:  pairs: [(-437.5496517546554, 3, 5), (-486.7258712995819, 2, 3), (-488.5729488431252, 4, 5), (-499.1963311291328, 1, 5), (-507.34244080714933, 3, 3)] reference -609.8
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:locus 45011649+286 k=41 reads=101 haps=7
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 0 len 286 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 1 len 270 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 2 len 266 events [(45011796, 20, 0)] uniquely-best reads 2
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 3 len 278 events [] uniquely-best reads 1
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 4 len 274 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 5 len 278 events [] uniquely-best reads 13
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  hap 6 len 280 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/45011796.chainrepair-v2.log:  pairs: [(-486.7258712995819, 2, 5), (-506.00998450408366, 4, 5), (-507.34244080714933, 5, 5), (-514.9926837370047, 0, 5), (-520.1185648257267, 3, 5)] reference -609.8
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:locus 16967721+320 k=41 reads=108 haps=4
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:  hap 0 len 320 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:  hap 1 len 348 events [(16967884, 0, 28)] uniquely-best reads 12
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:  hap 2 len 350 events [(16967893, 0, 30)] uniquely-best reads 16
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:  hap 3 len 348 events [(16967890, 0, 28)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/16967884.svx-v38.log:  pairs: [(-515.5745332136203, 1, 2), (-609.0508654279271, 2, 3), (-625.643906958459, 1, 1), (-644.8752274526339, 1, 3), (-648.1188802745182, 0, 1)] reference -949.0
+.sv-harness/chainrepair-debug/16967884.chainrepair-v2.log:locus 16967721+320 k=41 reads=108 haps=3
+.sv-harness/chainrepair-debug/16967884.chainrepair-v2.log:  hap 0 len 320 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/16967884.chainrepair-v2.log:  hap 1 len 348 events [(16967884, 0, 28)] uniquely-best reads 14
+.sv-harness/chainrepair-debug/16967884.chainrepair-v2.log:  hap 2 len 349 events [(16967884, 0, 28)] uniquely-best reads 6
+.sv-harness/chainrepair-debug/16967884.chainrepair-v2.log:  pairs: [(-625.643906958459, 1, 1), (-626.2289870773716, 1, 2), (-648.1188802745182, 0, 1), (-766.16029866698, 2, 2), (-777.3111931187573, 0, 2)] reference -949.0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:locus 31547833+308 k=41 reads=111 haps=7
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 0 len 308 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 1 len 316 events [] uniquely-best reads 8
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 2 len 320 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 3 len 316 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 4 len 320 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 5 len 328 events [(31548032, 0, 20)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  hap 6 len 328 events [(31548021, 0, 20)] uniquely-best reads 13
+.sv-harness/chainrepair-debug/31548021.svx-v38.log:  pairs: [(-241.86019544825217, 1, 6), (-351.4245840327553, 5, 6), (-359.7924547644002, 0, 6), (-363.8495970556105, 2, 6), (-415.7436678221701, 1, 5)] reference -701.5
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:locus 12210111+722 k=25 reads=227 haps=6
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 0 len 722 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 1 len 169 events [(12210219, 553, 0)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 2 len 723 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 3 len 1275 events [(12210772, 0, 553)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 4 len 724 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  hap 5 len 1276 events [(12210772, 0, 554)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.svx-v38.log:  pairs: [(-1018.8621479070422, 5, 5), (-1022.305326426662, 0, 5), (-1025.5316266936602, 0, 2), (-1032.0884481740409, 2, 5), (-1032.3053264266618, 3, 5)] reference -1053.2
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:locus 12210111+722 k=25 reads=227 haps=7
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 0 len 722 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 1 len 169 events [(12210219, 553, 0)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 2 len 723 events [] uniquely-best reads 6
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 3 len 722 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 4 len 723 events [] uniquely-best reads 1
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 5 len 1275 events [(12210772, 0, 553)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  hap 6 len 1275 events [(12210542, 0, 553)] uniquely-best reads 0
+.sv-harness/chainrepair-debug/12210772.chainrepair-v2.log:  pairs: [(-1025.5316266936602, 0, 2), (-1033.3480388326552, 2, 6), (-1035.5316266936602, 2, 5), (-1052.0580349908223, 0, 4), (-1053.1814298937443, 0, 0)] reference -1053.2
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:locus 31547833+308 k=41 reads=111 haps=7
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 0 len 308 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 1 len 316 events [] uniquely-best reads 3
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 2 len 320 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 3 len 316 events [] uniquely-best reads 0
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 4 len 320 events [] uniquely-best reads 1
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 5 len 328 events [(31548032, 0, 20)] uniquely-best reads 19
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  hap 6 len 316 events [] uniquely-best reads 4
+.sv-harness/chainrepair-debug/31548021.chainrepair-v2.log:  pairs: [(-415.7436678221701, 1, 5), (-433.8742138864387, 3, 5), (-436.9080105323899, 5, 6), (-453.82561345763816, 1, 4), (-460.64544636117876, 1, 3)] reference -701.5

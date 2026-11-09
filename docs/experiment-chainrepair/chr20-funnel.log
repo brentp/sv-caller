@@ -1,0 +1,32 @@
+== chainrepair-final chr20.wide
+truth events: 161
+strict (Truvari):   found   46  FP   1  recall 0.2857  precision 0.9767
+location-aware:     found   46  FP   1  recall 0.2857  precision 0.9767  (INS FP at a truth INS: 0; unknown-length INS: 0 at truth, 0 not)
+
+where each truth event ended up:
+  strict                         46
+  none                           34
+  filtered:LowSupport            34
+  one-end                        17
+  no-allele                      11
+  wrong-type                      8
+  filtered:Unbridged              6
+  filtered:Small                  3
+  wrong-length                    2
+
+truth class               n    strict ins-locat wrong-len wrong-typ  filtered   one-end no-allele      none
+DEL     1k+ nonTR         7         5         0         0         2         0         0         0         0
+DEL   50-99    TR        15         7         0         2         0         6         0         0         0
+DEL   50-99 nonTR         2         1         0         0         0         1         0         0         0
+DEL 100-299    TR         9         6         0         0         1         1         0         0         1
+DEL 100-299 nonTR         3         2         0         0         0         1         0         0         0
+DEL 300-999    TR         1         0         0         0         0         0         0         0         1
+DEL 300-999 nonTR         5         3         0         0         0         2         0         0         0
+INS     1k+    TR        12         0         0         0         0         5         2         0         5
+INS     1k+ nonTR         3         0         0         0         0         0         0         3         0
+INS   50-99    TR        25         5         0         0         3         9         1         1         6
+INS   50-99 nonTR         4         4         0         0         0         0         0         0         0
+INS 100-299    TR        33         3         0         0         1        11         5         3        10
+INS 100-299 nonTR         7         4         0         0         0         0         0         1         2
+INS 300-999    TR        28         4         0         0         1         7         7         1         8
+INS 300-999 nonTR         7         2         0         0         0         0         2         2         1

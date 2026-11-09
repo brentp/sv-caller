@@ -1,0 +1,26 @@
+   Compiling svx v0.1.0 (/home/brentp/.t3/worktrees/sv-caller/t3-93d7b06c/crates/svx)
+warning: field `gq` is never read
+   --> crates/svx/src/asm.rs:106:9
+    |
+ 92 | pub struct Found {
+    |            ----- field in this struct
+...
+106 |     pub gq: f64,
+    |         ^^
+    |
+    = note: `Found` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `mapq` is never read
+  --> crates/svx/src/scan.rs:53:9
+   |
+48 | pub struct Gap {
+   |            --- field in this struct
+...
+53 |     pub mapq: u8,
+   |         ^^^^
+   |
+   = note: `Gap` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: `svx` (bin "svx") generated 2 warnings
+    Finished `release` profile [optimized] target(s) in 3.54s

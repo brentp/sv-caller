@@ -1,0 +1,10 @@
+{
+  "base": "bdfe6cf9d266582f342a0c2363061e6a48275068",
+  "branch": "t3/repair-near-miss-chains",
+  "target": "/home/brentp/.t3/worktrees/sv-caller/t3-93d7b06c/target",
+  "target_is_symlink": false,
+  "CXX": "clang++-18",
+  "CC": "clang-18",
+  "UV_CACHE_DIR": "/tmp/chainrepair-uv",
+  "final_sha256": "79a564b544607bff79c496c47148f8c5ff27987e689ae896d0c76e059d8daad5"
+}
