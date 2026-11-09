@@ -32,10 +32,17 @@ flat depth and no stretched pairs.
    clustered by both breakpoints; discordant pairs attached to those, or clustered alone
    into imprecise deletions.
 3. Local assembly (`asm.rs`) at runs of signal from at least 3 fragments. The window is
-   extended over any tandem repeat and by 100 bp of flank, at most 1.5 kb, with the
+   extended over any tandem repeat and by 100 bp of flank, at most 3 kb, with the
    smallest k (25 to 71) whose k-mers are unique in it. Reads come from the BAM index:
    primary, MAPQ at least 10, trimmed to their part within 30 bp of the window, plus
-   unmapped mates of confidently placed reads. Best-first search over the read k-mer graph
+   unmapped mates of confidently placed reads. Mates are also recruited (v38): a read with
+   MAPQ at least 20 within the insert median plus two sigmas of the window, in an inward
+   pair facing it, brings in its low-MAPQ mate, fetched by position and name, whose own
+   placement is ignored. Reads from extra repeat copies are often placed with MAPQ 0, so
+   this is how the expanded allele's sequence reaches the graph. A recruited mate is
+   credited with its anchor's mapping chance, capped at MAPQ 20, and informs the
+   likelihood only: it is never counted as support, allele fraction or a spanning read.
+   `--no-recruit-mates` turns this off. Best-first search over the read k-mer graph
    gives up to 16 paths between the window's end k-mers. Reads choose the likeliest
    haplotype pair by quality-aware mismatch costs at their best seeded ungapped placement,
    on haplotypes padded with flanking reference. A mismatch costs ln(3(1 - e)/e) for its

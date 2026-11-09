@@ -2680,3 +2680,37 @@ Scripts (equal-recall curves, the distribution and the candidate simulation, per
 whole-chromosome drivers, call differences) are in the session scratchpad and are not in the
 repository: `scratchpad/unx2/pr_curve.py`, `unx_dist.py`, `diffcalls.py`, `aggcount.py`,
 `cats.py`, `panel.sh`, `whole.sh`.
+
+## Mate recruitment as the default (v38, 2026-11-08, adopted)
+
+v38 = v37 plus mate recruitment on by default (`--no-recruit-mates` gives v37). Recruitment is
+the mrr design, ported to v37 by unx2 (section above): reads with MAPQ at least 20 within the
+insert median plus two sigmas of an assembly window, in inward pairs facing it, bring in their
+mates of MAPQ under 10, fetched by position and name. A recruited mate's own placement is
+ignored. It is credited with its anchor's mapping chance, capped at MAPQ 20, and informs the
+haplotype likelihood only, never support, allele fraction or spanning reads. The novel 31-mer
+accounting (INFO UNX, EXP, UFRAG) is now opt-in (`--unx-info`, implied by `--unx-filter`), so
+the default build does not hold the contig's 31-mer set.
+
+On v36 the same recruitment lost chr19 precision (mrr section); on v37, whose read threading
+prunes paths that switch repeat copies, it raises recall and precision on both contigs under
+both scores. The v38 default build reproduces the unx2 recruitment runs record for record,
+INFO keys of the 31-mer accounting aside (whole chr19 7,553 records, whole chr20 5,665), so the
+whole-chromosome scores are those runs' (evaluations `$W/eval-unx2-rec-chr19`, `-chr20`).
+Cells are found / FP / precision:
+
+| Build | chr19 strict | chr19 location | chr20 strict (held out) | chr20 location (held out) |
+|---|---|---|---|---|
+| svx v37 | 197 / 26 / 87.50% | 212 / 22 / 89.42% | 168 / 24 / 87.03% | 177 / 17 / 90.81% |
+| svx v38 | 204 / 20 / 90.43% | 215 / 18 / 91.39% | 179 / 22 / 88.48% | 187 / 14 / 92.67% |
+| Manta | 138 / 16 / 89.04% | 191 / 9 / 94.48% | 136 / 9 / 93.18% | 170 / 3 / 97.95% |
+
+Panels (label `svx-v38`): chr19 sets 4 strict 120 / 5 / 95.58% and location 129 / 4 / 96.46%
+(v37 117 / 7 / 93.75% and 125 / 6 / 94.64%; Manta 77 / 8 / 90.0% and 104 / 3 / 96.8%); chr20
+wide strict 46 / 1 / 97.67% and location 46 / 1 / 97.67% (v37 40 / 2 / 95.0% and 42 / 1 /
+97.5%; Manta 35 / 1 / 96.8% and 43 / 0 / 100%).
+
+Strict precision on whole chr19 now exceeds Manta's at higher recall; on chr20 and on the
+location-aware score Manta still leads in precision. Whole-chromosome calls take 2:05 (chr19)
+and 1:52 (chr20) at 568 and 593 MB peak RSS, on the shared machine; about 13,700 and 13,400
+mates are recruited. Unit tests: 15 pass.

@@ -712,7 +712,7 @@ pub fn assemble(
     window_start: i64,
     left: &[u8],
     right: &[u8],
-    refk: &ContigKmers,
+    refk: Option<&ContigKmers>,
     p: &AsmParams,
     counts: &mut AsmCounts,
 ) -> Vec<Found> {
@@ -997,7 +997,7 @@ pub fn assemble(
     }
     // The chosen pair must explain the locus's solid novel k-mers; the same pair holds every
     // event of the locus.
-    if !out.is_empty() {
+    if let (false, Some(refk)) = (out.is_empty(), refk) {
         let mut pair: Vec<&[u8]> = vec![padded[a].as_slice()];
         if b != a {
             pair.push(padded[b].as_slice());
@@ -1120,7 +1120,7 @@ mod tests {
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&alt, 5, 1000));
         let mut c = AsmCounts::default();
-        let found = assemble(&reads, &window, 1000, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c);
+        let found = assemble(&reads, &window, 1000, &[], &[], Some(&ContigKmers::new(window.clone())), &params(), &mut c);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].start, found[0].end), (1250, 1310));
         assert!(found[0].alt.is_empty());
@@ -1137,14 +1137,14 @@ mod tests {
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&snp, 5, 1000));
         let mut c = AsmCounts::default();
-        assert!(assemble(&reads, &window, 0, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c).is_empty());
+        assert!(assemble(&reads, &window, 0, &[], &[], Some(&ContigKmers::new(window.clone())), &params(), &mut c).is_empty());
         // SNP plus a 40 bp insertion on one haplotype.
         let mut ins = snp[..300].to_vec();
         ins.extend(random(40, 99));
         ins.extend_from_slice(&snp[300..]);
         let mut reads = tile(&window, 5, 0);
         reads.extend(tile(&ins, 5, 1000));
-        let found = assemble(&reads, &window, 0, &[], &[], &ContigKmers::new(window.clone()), &params(), &mut c);
+        let found = assemble(&reads, &window, 0, &[], &[], Some(&ContigKmers::new(window.clone())), &params(), &mut c);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].alt.len() as i64 - (found[0].end - found[0].start), 40);
     }

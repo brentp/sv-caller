@@ -100,11 +100,15 @@ enum Command {
         /// Apply --unx-filter to insertions only.
         #[arg(long)]
         unx_ins_only: bool,
-        /// Recruit into local assembly the mates of confident reads near a window whose own
-        /// placement is low-MAPQ (see `recruit_mates`). Recruited reads inform the likelihood
-        /// only.
+        /// Write the novel 31-mer accounting of each call (INFO UNX, EXP, UFRAG). Builds the
+        /// contig's 31-mer set, about 0.5 GB for a human chromosome. Implied by --unx-filter.
         #[arg(long)]
-        recruit_mates: bool,
+        unx_info: bool,
+        /// Do not recruit into local assembly the mates of confident reads near a window whose
+        /// own placement is low-MAPQ (see `recruit_mates`). Recruited reads inform the
+        /// likelihood only.
+        #[arg(long)]
+        no_recruit_mates: bool,
         /// Highest MAPQ credited to a recruited mate (its mapping chance is 10^(-MAPQ/10)).
         #[arg(long, default_value_t = RECRUIT_MAPQ)]
         recruit_mapq: u8,
@@ -441,7 +445,7 @@ fn assemble_contig(
     ev: &mut scan::ContigEvidence,
     contig: &str,
     fasta: &fasta::Fasta,
-    refk: &novel::ContigKmers,
+    refk: Option<&novel::ContigKmers>,
     reader: &mut Indexed,
     header: &noodles_sam::Header,
     ap: &AsmParams,
@@ -644,9 +648,11 @@ fn main() -> std::io::Result<()> {
         unx_min,
         unx_min_frag,
         unx_ins_only,
-        recruit_mates,
+        unx_info,
+        no_recruit_mates,
         recruit_mapq,
     } = Cli::parse().command;
+    let unx_info = unx_info || unx_filter;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
     let library = match (no_mei, mei_library.as_deref()) {
@@ -710,7 +716,7 @@ fn main() -> std::io::Result<()> {
         read_threads: !no_read_threads,
         // Anchors within the insert's median plus two sigmas of a window are read, and the
         // mates of confident ones recruited (about 710 bp for the default library).
-        recruit_reach: recruit_mates.then(|| (insert_median + 2.0 * insert_sigma).round() as i64),
+        recruit_reach: (!no_recruit_mates).then(|| (insert_median + 2.0 * insert_sigma).round() as i64),
         recruit_cap: recruit_mapq,
     };
     let mut indexed = bam::io::indexed_reader::Builder::default().build_from_path(&bam_path)?;
@@ -736,22 +742,24 @@ fn main() -> std::io::Result<()> {
             evidence_counts.3 += ev.signals.len();
             let name = &names[ev.tid];
             let t_kmers = Instant::now();
-            if kmers_of.as_ref().is_none_or(|(tid, _)| *tid != ev.tid) {
+            if unx_info && kmers_of.as_ref().is_none_or(|(tid, _)| *tid != ev.tid) {
                 kmers_of = None;
                 kmers_of = Some((ev.tid, novel::ContigKmers::new(fasta.fetch(name, 0, i64::MAX))));
             }
-            let refk = &kmers_of.as_ref().expect("contig k-mers are built above").1;
+            let refk = kmers_of.as_ref().map(|k| &k.1);
             nov_seconds += t_kmers.elapsed().as_secs_f64();
             let mut direct = call::candidates(&ev, &call_params);
             if let Some(lib) = &library {
                 direct.extend(mei::calls(ev.tid, name, &ev, lib, &fasta, mei_symbolic, mei_debug));
             }
             let t_nov = Instant::now();
-            for c in direct.iter_mut() {
-                match direct_novelty(&mut indexed, &sam_header, name, refk, c, &asm_params) {
-                    Ok(n) => c.novelty = n,
-                    Err(e) => {
-                        failure.get_or_insert(e);
+            if let Some(refk) = refk {
+                for c in direct.iter_mut() {
+                    match direct_novelty(&mut indexed, &sam_header, name, refk, c, &asm_params) {
+                        Ok(n) => c.novelty = n,
+                        Err(e) => {
+                            failure.get_or_insert(e);
+                        }
                     }
                 }
             }
