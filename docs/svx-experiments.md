@@ -2875,3 +2875,96 @@ Mate recruitment (v38, previous section) was adopted in the same round and bring
 allele's reads into the ordinary window assembly instead; the nka pass was not re-measured on
 v38. It stays on its branch as the starting point for one-sided candidates and for a held-out
 test of the empty scope.
+
+## Assembly-stage funnel (afun, 2026-11-08)
+
+Question: inside assembly, where are the truth events lost? Measured on v37 (thread-v1, whole chr19,
+development), with the truth used only by diagnostic code. The caller's decisions are unchanged.
+
+**Instrument.** `SVX_AFUN=PREFIX` writes one record per assembly window (k, read set after selection,
+k-mer hashes and counts, haplotypes, events, the chosen pair and the five likeliest pairs, budget and
+threading counters, paths enumerated without threading, emitted events). `SVX_AFUN_REGIONS=BED` limits
+the detailed records to windows near selected truth events and PASS false calls; it selects what is
+written, not what is decided. `scripts/afun-funnel.py` joins the dump against the truth VCF, the BAM
+(samtools, one region per event, ±1 kb) and the reference. Validation: the instrumented whole-chr19 call
+is byte-identical to v37 (same record stream); the instrumented panel build without the flag reproduces
+thread-v1 on chr19 sets 4 (117 strict found, 7 FP; location 125 / 6). Dump: 82 MB, 103 s, 559 MB RSS.
+
+**Stages.** S1b no window holds the event's breakpoints ±100 bp. S1x window too long or no unique k.
+S2 no fragment within 1 kb carries a truth novel 31-mer (both strands; any MAPQ). S3 no such fragment in
+the window's read set. S4 the truth haplotype's non-reference k-mers at the window's k are not all solid
+(count ≥ 2). S5 no enumerated path matches the event (Truvari-like: type, size within 70%, start within
+2 kb, sequence similarity ≥ 0.7). S6 the chosen pair holds no matching haplotype. S7 no matching event
+emitted. pass: the event is found by assembly.
+
+| selected categories, first lost stage | DEL TR | DEL nonTR | INS TR | INS nonTR | total |
+|---|---:|---:|---:|---:|---:|
+| S1b no window holds the breakpoints | 52 | 33 | 39 | 30 | 154 |
+| S1x no unique k / window too long | 15 | 0 | 17 | 0 | 32 |
+| S2 no novel fragment within 1 kb | 7 | 6 | 11 | 0 | 24 |
+| S3 novel fragments not in read set | 2 | 0 | 3 | 1 | 6 |
+| S4 graph: truth k-mers not all solid | 58 | 3 | 274 | 90 | 425 |
+| S5 no matching path | 19 | 2 | 39 | 4 | 64 |
+| S6 pair choice | 4 | 0 | 6 | 0 | 10 |
+| pass (found by assembly) | 21 | 1 | 12 | 0 | 34 |
+| all | 178 | 45 | 401 | 125 | 749 |
+
+Strict control (events called strict, same stages): S1b 30, S1x 1, S2 11, S4 56, S5 15, S6 1, S7 1,
+pass 78 (of 193). Within the 64 selected S5 events: 11 had no path besides the reference, 47 had no
+matching path that was not pruned (not enumerated), and 6 had a matching unthreaded path that threaded
+search pruned (`afun-events.json`, `stage` field).
+
+**S1 is mostly a window-extent effect, not discovery.** With the strict window (containing the whole
+tandem repeat extent plus 100 bp), 503 of 942 events have only an overlapping window. Of those, 344 have
+their breakpoints ±100 bp inside the window, and the median shortfall is about 70 bp: the repeat extent
+found from the signal (`repeat_extent`) is shorter than the TRF annotation. The stage analysis above
+uses the breakpoint window. A window that holds the breakpoints is not the same as one that holds the
+whole annotated repeat, so this is reported as a candidate class, not a fix.
+
+**S4 is the largest assembled-window loss (425 selected).** Per event, median 190 non-reference
+k-mers; the median solid share is 0.31 and the present share (count ≥ 1) is 0.42. The window k is
+71 for 216 of the 425 events and 25 for 138. Three sub-classes:
+- near misses (solid share ≥ 0.9 for 38 events; e.g. 1010 of 1026 k-mers solid, 54 of 74): a few
+  missing k-mers break the chain;
+- thin support (median solid share below 0.5 for 301 events): reads carry part of the sequence;
+- no junction-spanning reads (0-4 reads across an insertion's junction for several 1-4 kb TR
+  insertions, while the insertion interior is covered): reads do not carry the truth junction, so no
+  k choice can recover the allele.
+
+Read selection is not the main S4 loss. Median 86% of novel-carrying fragments reach the window's read
+set. Of unselected carrier records, MAPQ below 10 dominates (carrier records: 76% MAPQ ≥ 10, 23% < 10).
+Keeping all MAPQ (whole-read count, no trimming, `scripts/afun-funnel.py` diagnostics, not a caller
+change) moves the median solid share from 0.32 to 0.38 and completes 15 of 425 chains, against 1 under
+the MAPQ ≥ 10 rule. Recruiting low-MAPQ mates (the `recruit_mates` work) addresses the same reads, but
+on this measure it would close at most about 15 of the 425 S4 events.
+
+**Fallback k (tested, rejected).** When no k makes every window k-mer unique, svx takes the largest k
+whose two anchors are unique (k = 71 in most tandem-repeat windows), the most error-sensitive choice.
+`--small-k-fallback` takes the smallest such k instead (default off, kept as an opt-in flag).
+
+| chr19 sets 4 (570 truth) | strict found / FP / prec | location found / FP / prec |
+|---|---:|---:|
+| thread-v1 (v37) | 117 / 7 / 93.75% | 125 / 6 / 94.64% |
+| afun-base (v37 + instrumentation) | 117 / 7 / 93.75% | 125 / 6 / 94.64% |
+| afun-k1 (`--small-k-fallback`) | 113 / 9 / 91.89% | 120 / 8 / 92.79% |
+| Manta | 77 / 8 / 90.00% | 104 / 3 / 96.8% |
+
+Fewer calls in both metrics: 7 thread-v1 events are lost and 3 gained (by size and position), with
+two more false calls. The flag is not adopted; it is not ported to main, and no whole-chromosome or
+held-out run was made for it.
+
+**The 26 PASS false calls.** Eight have no truth event within 500 bp. For the other 18 the nearby truth
+events of at least 50 bp are mostly lost at S4 (graph) while the false allele is in the chosen pair,
+so the false call competes with an assembled allele that the graph cannot spell at the truth size.
+(Per-call stages are in `afun-funnel.md`.)
+
+**Limits.** S4 requires every non-reference truth k-mer to be solid, which is strict; S1 is reported
+both by the strict window and by the breakpoint window; the strict control's per-class counts are from
+the same join and are not otherwise checked. The join runs on chr19 only (development); no chr20
+funnel was made.
+
+**Where the code is.** The dump (`SVX_AFUN`, `SVX_AFUN_REGIONS`), `scripts/afun-funnel.py` and
+`--small-k-fallback` are on branch `worktree-agent-a8f86662ad309b7a7` (commits `57f0d82`,
+`4bc1085`, `6c6b204`, on v37), not in main. The next candidates from this funnel are the S4 near
+misses (a few missing k-mers break a chain that is otherwise solid) and the S1b window extent (the
+repeat extent found from the signal falls short of the annotated repeat by a median of about 70 bp).
