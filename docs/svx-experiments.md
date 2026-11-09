@@ -2714,3 +2714,164 @@ Strict precision on whole chr19 now exceeds Manta's at higher recall; on chr20 a
 location-aware score Manta still leads in precision. Whole-chromosome calls take 2:05 (chr19)
 and 1:52 (chr20) at 568 and 593 MB peak RSS, on the shared machine; about 13,700 and 13,400
 mates are recruited. Unit tests: 15 pass.
+
+## Novel-k-mer guided assembly (nka, 2026-11-08, v37, not adopted)
+
+Question. The unexplained solid novel 31-mers of a locus (unx section) mark false calls and
+probably missed or truncated alleles. Can the reads that carry them build the missing allele,
+as SVDSS and NovoBreak do? Built on v37 (`f2fb558`).
+
+**Port.** `novel.rs` from the unx branch (`9d103cc`) on v37, with the metrics only (UNX, EXP,
+UFRAG on every assembled and direct call): whole chr19 records are identical to v37 (7,518
+records, 230 PASS, 197 strict found, 26 FP). Peak RSS is 1.06 GB against about 0.55 GB for v37,
+the contig k-mer set being most of the difference.
+
+**UNX on v37, whole chr19 (labelled PASS calls; scratch script, not in the repository).**
+
+| Group | n | UNX 0 | UNX 20+ | median UNX | median UNX/(UNX+EXP) |
+|---|---:|---:|---:|---:|---:|
+| TP, all | 182 | 53% | 26% | 0 | 0.01 |
+| FP, all | 26 | 23% | 58% | 40.5 | 0.86 |
+| TP assembled | 152 | 59% | 18% | 0 | 0.00 |
+| FP assembled | 19 | 32% | 47% | 19 | 0.53 |
+| TP direct | 20 | 20% | 70% | 25 | 0.56 |
+| FP direct | 5 | 0% | 100% | 166 | 0.95 |
+
+**Build.** The window haplotype set is unchanged. When a locus's chosen pair leaves UNX of 10 or
+more (`NKA_MIN_UNX`, stated, not tuned), it is assembled a second time:
+
+1. The fragments that carry the unexplained solid k-mers are taken from the locus, with every
+   read of them, whatever its MAPQ, and unmapped mates placed there.
+2. A de Bruijn graph at k=31 is built over both strands of those reads, with edges from k-mers
+   in two or more fragments. Each unexplained k-mer seeds a walk to the left and to the right
+   through the graph. A walk ends at the first k-mer that is unique in the contig (canonical
+   count one) and lies inside the window: the anchor. Both orientations of each seed are walked,
+   since anchors are forward reference k-mers. Walks are capped at 8 per side, 50,000 steps, and
+   the window length.
+3. For each pair of walks with anchors in order, the window is replaced between the anchors by
+   the spelled sequence (two-sided candidates only; at most 16 per locus).
+4. The new haplotypes join the same pair choice, with the same likelihood and prior. Calls from
+   them carry `NKA=1`. UNX is recomputed for the new pair.
+
+Two points found while building. (a) The first version walked one orientation of each seed, and
+so missed about half the alleles; it now walks both. (b) Offering the new haplotypes before the
+combined-haplotype step changed the candidates of non-NKA events, through the 32-haplotype cap
+and through combinations with new events. The new haplotypes are now kept out of that step, so
+the non-NKA candidate set equals v37's. Records can still change where the chosen pair includes
+an NKA haplotype, since a pair's events come from both of its haplotypes.
+
+**Scopes.** `--nka-scope all` runs at every locus with UNX of 10 or more. `empty` runs only where
+the first chosen pair has no event (new calls). `events` runs only where it has one (changes to
+existing calls). `--no-nka` turns the whole pass off.
+
+**Results.** Cells are found / FP / precision. Strict Truvari, then location-aware.
+
+Whole chromosomes (chr19 development, chr20 held out):
+
+| Build | chr19 strict | chr19 location | chr20 strict | chr20 location |
+|---|---|---|---|---|
+| svx v37 | 197 / 26 / 87.50% | 212 / 22 / 89.42% | 168 / 24 / 87.03% | 177 / 17 / 90.81% |
+| NKA all | 199 / 27 / 87.14% | 215 / 23 / 89.05% | 171 / 24 / 87.23% | 180 / 17 / 90.96% |
+| NKA empty | 197 / 27 / 87.08% | not run | not run | not run |
+| NKA events (default) | 199 / 26 / 87.56% | 215 / 22 / 89.47% | 169 / 24 / 87.10% | 178 / 17 / 90.86% |
+| Manta | 138 / 16 / 89.04% | 191 / 9 / 94.5% | 136 / 9 / 93.18% | 170 / 3 / 97.95% |
+
+Panels (sets 4, chr19 development; chr20 wide, held out):
+
+| Build | chr19 sets 4 strict | chr19 sets 4 location | chr20 wide strict | chr20 wide location |
+|---|---|---|---|---|
+| svx v37 | 117 / 7 / 93.75% | 125 / 6 / 94.64% | 40 / 2 / 95.0% | 42 / 1 / 97.5% |
+| NKA all | 116 / 7 / 93.69% | 125 / 6 / 94.59% | 41 / 2 / 95.12% | 43 / 1 / 97.56% |
+| NKA events (default) | 116 / 7 / 93.69% | 125 / 6 / 94.59% | 40 / 2 / 95.0% | 42 / 1 / 97.5% |
+| Manta | 77 / 8 / 90.0% | 104 / 3 / 96.8% | 35 / 1 / 96.8% | 43 / 0 / 100% |
+
+Funnel (where each truth event ended up; truth events: chr19 986, chr20 804).
+
+| Category | chr19 v37 | chr19 all | chr19 events | chr20 v37 | chr20 all | chr20 events |
+|---|---:|---:|---:|---:|---:|---:|
+| strict | 197 | 199 | 199 | 168 | 171 | 169 |
+| none | 331 | 302 | 323 | 214 | 197 | 216 |
+| filtered:LowSupport | 269 | 299 | 278 | 222 | 244 | 222 |
+| one-end | 66 | 67 | 68 | 50 | 42 | 46 |
+| no-allele | 49 | 42 | 46 | 59 | 54 | 59 |
+| wrong-type | 23 | 25 | 22 | 22 | 22 | 22 |
+| ins-location | 15 | 16 | 16 | 9 | 9 | 9 |
+| wrong-length | 14 | 14 | 14 | 12 | 12 | 12 |
+| filtered:Unbridged | 12 | 13 | 12 | 22 | 26 | 23 |
+| filtered:Small | 9 | 8 | 7 | 25 | 26 | 25 |
+
+Precision of NKA=1 calls (PASS records with `NKA=1`, by Truvari label):
+
+| Run | PASS NKA=1 | TP | FP | all NKA=1 records |
+|---|---:|---:|---:|---:|
+| chr19, all | 2 | 1 | 1 | 69 |
+| chr19, empty | 1 | 0 | 1 | 52 |
+| chr19, events | 1 | 1 | 0 | 17 |
+| chr20, all | 3 | 3 | 0 | 77 |
+| chr20, events | 1 | 1 | 0 | 23 |
+
+v37 false PASS calls replaced by a correct allele: 0 in every variant (chr19: 0 of 26; chr20:
+0 of 24). Most NKA calls are filtered (LowSupport, with SUPPORT of 0 to 4), so they change the
+funnel without changing PASS.
+
+Activity. Whole chr19, loci with UNX of 10 or more: 8,273 of 30,297 (27%), 4,040 haplotypes
+offered, 155 loci choose one, 71 events come from one (all); events scope: 265 loci, 785
+haplotypes, 55 loci choose one, 19 events. Whole chr20 events scope: 243 loci, 958 haplotypes,
+58 loci choose one, 25 events.
+
+Runtime and memory (shared machine, load about 1.5). v37 is about 150 s and 550 MB (brief).
+Metrics-only build 165 s and 1.06 GB. Events 170 s and 1.05 GB; all 209 s and 1.06 GB (chr19).
+Events on chr20 269 s in the caller and 1.44 GB peak. The window pass itself costs about 5 s
+on chr19 in the events scope (assembly 117 s to 122 s). Most of the added time is the
+novelty bookkeeping that runs at every direct call and window (`novelty` line in the log: 25 s
+on chr19, 161 s on chr20), which only feeds INFO and could be made opt-in.
+
+**What helped and what hurt.**
+
+- *Events scope helps on both chromosomes.* Strict found rises 197 to 199 on chr19 with FP
+  unchanged (precision 87.50 to 87.56), and 168 to 169 on held-out chr20 with FP unchanged. This
+  meets the rule (recall up, precision not down, on both contigs). The gains are small (two and
+  one true calls), so they are weak evidence.
+- *New calls (empty scope) do not help on chr19:* no truth event gained, one false call added. On
+  chr20 the all-scope build gains two true calls at loci with no prior event, which chr19 does not
+  show. Since chr19 is the development contig, this is not adopted; it is the first thing to test
+  on a new held-out contig.
+- *All-scope fails the precision rule on chr19:* recall up by two, FP up by one (precision 87.50
+  to 87.14), from a 186 bp deletion called with `NKA=1` that is false.
+- *Panels:* sets 4 loses one true call (an insertion at chr19:6991970, in the same repeat as the
+  locus below) under both scopes, and is neutral otherwise. Chr20 wide is unchanged under events
+  scope.
+- *Wrong allele chosen.* At chr19:6991979, a 96 bp insertion (a v37 true positive) is no longer
+  called under the all-scope and events builds. The window's UNX falls from 31 to 0, and the
+  pair choice moves to a haplotype with a 60 bp insertion in the same repeat, which explains the
+  k-mers. Explaining the novel k-mers does not by itself identify the true allele here; the
+  likelihood did not separate the two lengths.
+- *Funnel:* the all-scope build turns 29 `none` events into `LowSupport` calls (none 331 to 302,
+  LowSupport 269 to 299). Those haplotypes are real enough to be seen but are not supported by
+  reads, so the filters remove them. A support-based rule for them would be a new filter, which
+  this round does not add.
+
+**Not done.** One-sided candidates (an anchor on one side only). A one-anchored contig has no
+complete haplotype, and the only honest representation is an unknown-length `<INS>`, the route
+that `uins` and `lenh` took (not adopted, and their held-out evidence was weak). That is a
+separate experiment and was not attempted here.
+
+**Agent's proposal.** Default `--nka-scope events` (commit `92dc1c6`; the default output equals the
+events run byte for byte). `--nka-scope all` is the full version; `--no-nka` restores v37 calls
+(with the INFO metrics). The events scope is chosen from chr19 decomposition, and held-out chr20
+agrees in sign; the gain is two true calls on chr19 and one on chr20, so the claim is modest.
+
+Branch `worktree-agent-aa18e7911c3c5b395`. Commits: `378b1fc` (port, walk, first build),
+`aac05d1` (both seed orientations, NKA kept out of the combined step), `c30930f` (scope option),
+`92dc1c6` (default events). Code: `crates/svx/src/novel.rs`, `asm.rs` (`assemble_full`, `NkaScope`),
+`main.rs` (second pass in `assemble_contig`, `--no-nka`, `--nka-scope`), `call.rs`, `vcf.rs`
+(`UNX`, `EXP`, `UFRAG`, `NKA`).
+
+**Decision (round review).** Not merged into main. The events scope gains two true calls on
+chr19 and one on chr20 with no new false calls, but it loses one true call on chr19 sets 4 (the
+96 bp insertion above, where explaining the novel k-mers moved the choice to the wrong length),
+doubles peak memory (the contig k-mer set, 1.05 to 1.44 GB) and adds 20 to 120 s per chromosome.
+Mate recruitment (v38, previous section) was adopted in the same round and brings the expanded
+allele's reads into the ordinary window assembly instead; the nka pass was not re-measured on
+v38. It stays on its branch as the starting point for one-sided candidates and for a held-out
+test of the empty scope.
