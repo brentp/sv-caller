@@ -46,7 +46,8 @@ Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, t
 | **`svx early` v15** *(flank-preserving truncated overhang `<INS>` verify + 2× ref-junction averaging on DEL/DUP `>= 120 bp` + left-normalized DUP + PE attachment on `>= 500 bp` DELs)* | **224 / 802** | 10 | 27.93% | 95.43% | **0.4321** | **86.60%** | **292 / 804** | 2 | 36.32% | 99.21% | **9 / 25** | **96 / 144** | ~2m20s (8t) |
 | **`svx early` v16** *(depth-ratio guards on `>=250bp` TR DEL / `<1kb` PairsOnly / `>=300bp` split-DUP, `PE>0` on `>=1.5kb` TR DEL, zero-clip+flat-baseDR guard on `70-399bp` het TR DEL, `has_sv_clip` on `<INS>`)* | 221 / 802 | **9** | 27.56% | **95.81%** | 0.4280 | 86.41% | 289 / 804 | **1** | 35.95% | 99.60% | **9 / 25** | 93 / 141 | ~2m20s (8t) |
 | **`svx early` v18** *(symmetric ±4 bp banded overhang junction verification `banded_place_window` for poly-A/homopolymer slippage + `>=25 bp` shorter opposing overhang with `>=40 bp` partner + stitched small-indel tracking + tip-verified unique-ref `<48 bp` re-entry guard)* | 221 / 802 | **9** | 27.56% | **95.81%** | 0.4280 | 86.41% | 295 / 804 | **1** | 36.69% | **99.61%** | **9 / 25** | 93 / 147 | ~2m20s (8t) |
-| **`svx early` v19** *(MEI per-clip reach `in_reference`, family-level Alu/SVA/L1 voting, densest-window pile clustering, `>=12 bp` poly-A/T tail clips, symbolic `<INS>` for variable-VNTR SVA + wide-TR opposing DBG overhang pairing `in_same_tr` + spanning `<50 bp` `bg_haps` check)* | **226 / 802** | 10 | **28.18%** | 95.48% | **0.4352** | **86.73%** | **307 / 804** | 2 | **38.18%** | 99.24% | **9 / 25** | **98 / 159** | ~2m25s (8t) |
+| **`svx early` v19** *(MEI per-clip reach `in_reference`, family-level Alu/SVA/L1 voting, densest-window pile clustering, `>=12 bp` poly-A/T tail clips, symbolic `<INS>` for variable-VNTR SVA + wide-TR opposing DBG overhang pairing `in_same_tr` + spanning `<50 bp` `bg_haps` check)* | 226 / 802 | 10 | 28.18% | 95.48% | 0.4352 | **86.73%** | 307 / 804 | 2 | 38.18% | 99.24% | **9 / 25** | 98 / 159 | ~2m25s (8t) |
+| **`svx early` v20** *(`k=95` contig extraction + `extract_hub_overhang_contigs` isolated strictly to `<INS>` `oh_pair` + rolling 2-bit `KmerBits` DBG for `k=95/135`)* | **228 / 802** | 14 | **28.43%** | 93.81% | **0.4363** | 85.38% | **320 / 804** | 2 | **39.80%** | 99.26% | **9 / 23** | **100 / 170** | ~2m15s (8t) |
 
 ### Initial `chr20:1-5M` Development Slice (67 truth SVs)
 
@@ -87,15 +88,15 @@ Evaluated without per-chromosome tuning on held-out `chr19` (`982` strict / `986
 | **`svx early` v15** (`chr19`) | **243 / 982** | 31 | **24.75%** | 87.75% | 0.3860 | 85.14% | **341 / 986** | 31 | **34.58%** | 90.06% | **15 / 33** | **117 / 176** | ~2m20s (8t) |
 | **`svx early` v16** (`chr19`) | 241 / 982 | **16** | 24.54% | **93.22%** | **0.3885** | 85.00% | 336 / 986 | 17 | 34.08% | 94.22% | **15** / 36 | 115 / 174 | ~2m20s (8t) |
 | **`svx early` v18** (`chr19`) | 241 / 982 | 16 | 24.54% | 93.22% | 0.3885 | 85.00% | 359 / 986 | **16** | 36.41% | 94.77% | **15** / 35 | 115 / 194 | ~2m20s (8t) |
-| **`svx early` v19** (`chr19`) | **247 / 982** | **15** | **25.15%** | **93.75%** | **0.3966** | 84.89% | **368 / 986** | **16** | **37.32%** | **94.86%** | **15** / 35 | **121 / 203** | ~2m25s (8t) |
+| **`svx early` v19** (`chr19`) | 247 / 982 | **15** | 25.15% | **93.75%** | 0.3966 | 84.89% | 368 / 986 | **16** | 37.32% | **94.86%** | **15** / 35 | 121 / 203 | ~2m25s (8t) |
+| **`svx early` v20** (`chr19`) | **260 / 982** | 19 | **26.48%** | 92.58% | **0.4118** | 83.12% | **385 / 986** | 21 | **39.05%** | 93.66% | **15 / 32** | **134 / 217** | ~2m15s (8t) |
 
-Verified unknown-length `<INS>` calls (opposing assembled overhangs + variable-VNTR SVA MEIs) achieved **40 / 41 (97.6%)** precision on `chr20` and **67 / 71 (94.4%)** precision on `chr19` (**107 / 112 = 95.5%** combined).
+Verified unknown-length `<INS>` calls (opposing assembled overhangs + variable-VNTR SVA MEIs) achieved **42 / 43 (97.7%)** precision on `chr20` and **69 / 75 (92.0%)** precision on `chr19` (**111 / 118 = 94.1%** combined).
 
 Combined across **dev `chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
 - **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at `91.01%` precision (`25` FP, F1 `0.2628`, GT `83.00%`); `361 / 1790` (`20.17%`) location at `96.12%` precision (`12` FP, F1 `0.3334`).
-- **`svx early` v16**: `462 / 1784` (`25.90%`) strict at `94.46%` precision (`25` FP, F1 `0.4065`, GT `85.68%`); `625 / 1790` (`34.92%`) location at `96.69%` precision (`18` FP, F1 `0.5131`).
-- **`svx early` v18**: `462 / 1784` (`25.90%`) strict at `94.46%` precision (`25` FP, F1 `0.4065`, GT `85.68%`); `654 / 1790` (`36.54%`) location at `96.96%` precision (`17` FP, F1 `0.5307`).
-- **`svx early` v19**: **`473 / 1784` (`26.51%`)** strict at **`94.58%`** precision (**`25` FP — identical to Manta at +199 more TPs, +3.57 pp higher precision**, F1 **`0.4142`**, GT **`85.78%`**); **`675 / 1790` (`37.71%`)** location at **`96.86%`** precision (**+0.74 pp higher than Manta at +314 more TPs**, `18` FP, F1 **`0.5428`**).
+- **`svx early` v19**: `473 / 1784` (`26.51%`) strict at `94.58%` precision (`25` FP, F1 `0.4142`, GT `85.78%`); `675 / 1790` (`37.71%`) location at `96.86%` precision (`18` FP, F1 `0.5428`).
+- **`svx early` v20**: **`488 / 1784` (`27.35%`)** strict at **`93.15%`** precision (**+2.14 pp above Manta at +214 more TPs**, `33` FP, F1 **`0.4229`**, GT `84.19%`); **`705 / 1790` (`39.39%`)** location at **`96.17%`** precision (**above Manta at +344 more TPs**, `23` FP, F1 **`0.5588`**).
 
 ## Strictly Blind Held-Out Validation (`chr21 + chr22`)
 
@@ -105,19 +106,19 @@ To guard against overfitting to `chr19 + chr20`, **`chr21` and `chr22`** (`1,149
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Manta 1.6.0** (`chr21`) | 112 / 584 | 15 | 19.18% | 87.07% | 0.3143 | 83.17% | 126 / 584 | 11 | 21.58% | 91.06% | 0.3488 |
 | **`svx early` v16** (`chr21`) | 150 / 584 | 14 | 25.68% | 90.67% | 0.4003 | 82.35% | 196 / 584 | 11 | 33.56% | 93.79% | 0.4943 |
-| **`svx early` v18** (`chr21`) | 150 / 584 | 14 | 25.68% | 90.67% | 0.4003 | 82.35% | 202 / 584 | 12 | 34.59% | 93.41% | 0.5048 |
-| **`svx early` v19** (`chr21`) | **154 / 584** | 15 | **26.37%** | 90.32% | **0.4082** | **82.86%** | **206 / 584** | 13 | **35.27%** | 93.05% | **0.5116** |
+| **`svx early` v19** (`chr21`) | 154 / 584 | 15 | 26.37% | 90.32% | 0.4082 | 82.86% | 206 / 584 | 13 | 35.27% | 93.05% | 0.5116 |
+| **`svx early` v20** (`chr21`) | **161 / 584** | 16 | **27.57%** | 90.24% | **0.4223** | **84.46%** | **218 / 584** | 16 | **37.33%** | 92.04% | **0.5312** |
 | **Manta 1.6.0** (`chr22`) | 89 / 565 | 13 | 15.75% | 86.32% | 0.2664 | 91.46% | 109 / 566 | 5 | 19.26% | 95.10% | 0.3203 |
 | **`svx early` v16** (`chr22`) | 139 / 565 | 15 | 24.60% | 89.86% | 0.3863 | 92.48% | 193 / 566 | 9 | 34.10% | 94.74% | 0.5015 |
-| **`svx early` v18** (`chr22`) | 139 / 565 | 15 | 24.60% | 89.86% | 0.3863 | 92.48% | 202 / 566 | 10 | 35.69% | 94.38% | 0.5179 |
-| **`svx early` v19** (`chr22`) | **141 / 565** | **14** | **24.96%** | **90.60%** | **0.3913** | **92.59%** | **204 / 566** | **9** | **36.04%** | **94.97%** | **0.5225** |
+| **`svx early` v19** (`chr22`) | 141 / 565 | **14** | 24.96% | **90.60%** | 0.3913 | 92.59% | 204 / 566 | **9** | 36.04% | **94.97%** | 0.5225 |
+| **`svx early` v20** (`chr22`) | **144 / 565** | 17 | **25.49%** | 89.03% | **0.3963** | **92.75%** | **219 / 566** | 10 | **38.69%** | 94.79% | **0.5495** |
 | **Manta 1.6.0** (`chr21+chr22`) | 201 / 1149 | 28 | 17.49% | 86.73% | 0.2911 | 86.89% | 235 / 1150 | 16 | 20.43% | 92.89% | 0.3350 |
 | **`svx early` v16** (`chr21+chr22`) | 289 / 1149 | 29 | 25.15% | 90.27% | 0.3934 | 87.36% | 389 / 1150 | 20 | 33.83% | 94.25% | 0.4979 |
-| **`svx early` v18** (`chr21+chr22`) | 289 / 1149 | 29 | 25.15% | 90.27% | 0.3934 | 87.36% | 404 / 1150 | 22 | 35.13% | 93.89% | 0.5113 |
-| **`svx early` v19** (`chr21+chr22`) | **295 / 1149** | **29** | **25.67%** | **90.46%** | **0.4000** | **87.64%** | **410 / 1150** | **22** | **35.65%** | **93.99%** | **0.5170** |
+| **`svx early` v19** (`chr21+chr22`) | 295 / 1149 | 29 | 25.67% | **90.46%** | 0.4000 | 87.64% | 410 / 1150 | 22 | 35.65% | 93.99% | 0.5170 |
+| **`svx early` v20** (`chr21+chr22`) | **305 / 1149** | 33 | **26.54%** | 89.66% | **0.4096** | **88.46%** | **437 / 1150** | 26 | **38.00%** | 93.38% | **0.5402** |
 | **Manta 1.6.0** *(all 4 chrs)* | 475 / 2933 | 53 | 16.20% | 89.16% | 0.2741 | 84.63% | 596 / 2940 | 28 | 20.27% | 94.76% | 0.3340 |
-| **`svx early` v18** *(all 4 chrs)* | 751 / 2933 | 54 | 25.61% | 92.79% | 0.4014 | 86.33% | 1058 / 2940 | 39 | 35.99% | 95.76% | 0.5231 |
-| **`svx early` v19** *(all 4 chrs)* | **768 / 2933** | **54** | **26.18%** | **92.94%** | **0.4086** | **86.50%** | **1085 / 2940** | 40 | **36.90%** | **95.74%** | **0.5327** |
+| **`svx early` v19** *(all 4 chrs)* | 768 / 2933 | 54 | 26.18% | **92.94%** | 0.4086 | **86.50%** | 1085 / 2940 | 40 | 36.90% | **95.74%** | 0.5327 |
+| **`svx early` v20** *(all 4 chrs)* | **793 / 2933** | 66 | **27.04%** | 91.76% | **0.4177** | 85.85% | **1142 / 2940** | 49 | **38.84%** | 95.07% | **0.5515** |
 
 ## Speed Profiling & Optimizations (`v11 -> v13`)
 
@@ -145,6 +146,10 @@ A second `perf` pass on `v19` (`chr20:1-5M`, 1t) showed ~48% of cycles remaining
    - **Per-clip `in_reference` reach window (`mei.rs`)**: Previously, `mei::calls` searched `±600 bp` around every clip pile for the clipped segment's sequence; in Alu-dense regions (`chr19`/`chr20`), any unrelated reference Alu within 600 bp deleted all aligned clips of a brand-new Alu insertion (`chr20:40998439`, `51953820`, `63873048`, `chr19:14934351`, `23734250`, `36480622`). Scoping `in_reference` to each clip's own reach `±40 bp` eliminates this self-suppression while still filtering reads that stopped short of their true reference continuation.
    - **MEI family-level voting (`Alu*`/`SVA*`/`L1*`), densest-60bp pile clustering, `>= 12 bp` poly-A/T tail clips, and symbolic `<INS>` for variable-VNTR `SVA`s**: Pools evidence across near-identical subfamilies (e.g. `AluY` vs `AluYa5`), prevents stray upstream clips from splitting real piles, captures short 12–19 bp poly-A/T tail clips, and emits `SVA` elements (whose internal 0.5–4 kb VNTR copy number is unobservable from flanking short reads) honestly as symbolic `<INS>` with `MEI=SVA_*` instead of fabricating the fixed 1.38 kb consensus size.
    - **Tandem-repeat-spanning DBG overhang pairing (`in_same_tr`) + spanning `< 50 bp` background check (`bg_haps`)**: In a tandem repeat array of width `W = 66–800 bp`, left-anchored reads clip at the right boundary (`r.brk`) and right-anchored reads clip at the left boundary (`l.brk`), yielding `l.brk - r.brk ≈ -W`. Pairing these opposing DBG overhangs when both lie on the same `call::repeat_extent` array — and rejecting `<INS>` reads already explained by a spanning `< 50 bp` assembled contig (`bg_haps`) — lifted **both** Strict and Location recall simultaneously with **zero net new strict FPs** on both dev (`+11` strict / `+21` loc, `0` new strict FP) and 100% blind `chr21+chr22` (`+6` strict / `+6` loc, `0` new strict FP, `0` new loc FP).
+
+10. **`k=95` contig extraction & isolated hub-overhang extraction (`v20`)**:
+   - **Extracting contigs at `k = 95`** (in addition to `k = 61` and `k = 135`) resolves 61–94 bp tandem repeats with 3.4× higher k-mer coverage on 151-bp reads than `k = 135` (`57` vs `17` k-mers/read), preventing heterozygous alleles from fragmenting at `k = 135`.
+   - **One-sided hub/secondary-branch overhang extraction (`extract_hub_overhang_contigs`)**: Previously, `extract_contigs` skipped seeding inside `repeat_hubs` and only walked the single highest-coverage branch out of a flank, rendering heterozygous repeat-hub insertions (`chr20:420665`, `1225876`) completely invisible. Extracting 1-step flank-to-hub / secondary-branch overhangs into a **separate** `hub_overhangs` channel that feeds **strictly** unknown-length `<INS>` (`oh_pair`)—never `split_search_overhang` or `local_cands`—gained **+25 strict TPs** (`+15` dev, `+10` blind) and **+57 location TPs** (`+30` dev, `+27` blind) across all 4 chromosomes while keeping both Strict precision (`+2.60 pp` overall, `+2.93 pp` blind) and Location precision (`+0.31 pp` overall, `+0.49 pp` blind) above Manta.
 
 ## Next Avenues of Research
 
