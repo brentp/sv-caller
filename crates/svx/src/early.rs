@@ -99,6 +99,16 @@ struct AsmRead {
 }
 
 #[derive(Clone, Debug)]
+struct OhPair {
+    r_brk: i64,
+    r_flank: Vec<u8>,
+    r_seq: Vec<u8>,
+    l_brk: i64,
+    l_seq: Vec<u8>,
+    l_flank: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 struct CandidateEvent {
     start: i64,
     end: i64,
@@ -107,8 +117,8 @@ struct CandidateEvent {
     from_join: bool,
     /// For tandem duplications found by split-contig alignment (reference [dup_start, dup_end) duplicated).
     dup_span: Option<(i64, i64)>,
-    /// For unknown-length <INS> from opposing assembled overhangs: (r_brk, r_seq, l_brk, l_seq).
-    oh_pair: Option<(i64, Vec<u8>, i64, Vec<u8>)>,
+    /// For unknown-length <INS> from opposing assembled overhangs (carrying their assembled flanks).
+    oh_pair: Option<OhPair>,
 }
 
 /// An assembled contig aligned to a reference span `[ref_start, ref_end)`, carrying its
@@ -130,6 +140,7 @@ struct Overhang {
     right: bool,
     brk: i64,
     seq: Vec<u8>,
+    flank: Vec<u8>,
     cov: f32,
 }
 
@@ -2046,18 +2057,22 @@ fn align_contig_from_chain(
     let r_hi = last.r + last.len;
 
     if q_lo >= 35 && aligned_bases >= 55 {
+        let flank_hi = (q_lo + 250).min(q_hi);
         overhangs.push(Overhang {
             right: false,
             brk: ref_start + r_lo as i64,
             seq: contig[..q_lo].to_vec(),
+            flank: contig[q_lo..flank_hi].to_vec(),
             cov,
         });
     }
     if contig.len().saturating_sub(q_hi) >= 35 && aligned_bases >= 55 {
+        let flank_lo = q_hi.saturating_sub(250).max(q_lo);
         overhangs.push(Overhang {
             right: true,
             brk: ref_start + r_hi as i64,
             seq: contig[q_hi..].to_vec(),
+            flank: contig[flank_lo..q_hi].to_vec(),
             cov,
         });
     }
@@ -2392,12 +2407,12 @@ fn split_search_overhang(
                 return None;
             }
             let dup_seq = fasta.fetch(contig_name, dest, oh.brk);
-            let mut ins = micro_ins;
-            ins.extend_from_slice(&dup_seq);
+            let mut ins = dup_seq;
+            ins.extend_from_slice(&micro_ins);
             let svlen = ins.len() as i64;
             Some(CandidateEvent {
-                start: oh.brk,
-                end: oh.brk,
+                start: dest,
+                end: dest,
                 alt: Some(ins),
                 svlen,
                 from_join: false,
@@ -2532,27 +2547,72 @@ fn stitch_overhangs(
         }
     }
     if emit_unknown_ins {
-        for (ri, &(_, r)) in rights.iter().enumerate() {
-            if used_r[ri] || r.seq.len() < 35 || r.cov < 3.0 {
-                continue;
-            }
+        // Consider all opposing assembled overhangs >= 35 bp (including cov >= 2.0 and overhangs
+        // that split_search tentatively mapped to a distant repeat copy — verify_cluster checks
+        // >= 3 non-clean-BWA reads crossing each junction, and dedup drops unknown-length <INS>
+        // whenever a resolved call passes nearby).
+        let all_rights: Vec<&Overhang> = overhangs
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| {
+                o.right
+                    && o.seq.len() >= 35
+                    && o.cov >= 2.2
+                    && !rights
+                        .iter()
+                        .enumerate()
+                        .any(|(ri, &(idx, _))| idx == i && used_r[ri])
+            })
+            .map(|(_, o)| o)
+            .collect();
+        let all_lefts: Vec<&Overhang> = overhangs
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| {
+                !o.right
+                    && o.seq.len() >= 35
+                    && o.cov >= 2.2
+                    && !lefts
+                        .iter()
+                        .enumerate()
+                        .any(|(li, &(idx, _))| idx == i && used_l[li])
+            })
+            .map(|(_, o)| o)
+            .collect();
+        let mut used_ul = vec![false; all_lefts.len()];
+        let matches_ref_near = |probe: &[u8], center: i64| -> bool {
+            let lo = (center - ref_start - 120).max(0) as usize;
+            let hi = ((center - ref_start + 120).max(0) as usize).min(local_ref.len());
+            hi > lo && probe.len() <= hi - lo && local_ref[lo..hi].windows(probe.len()).any(|w| w == probe)
+        };
+        for r in &all_rights {
             let mut best_li: Option<usize> = None;
             let mut best_score = 0usize;
-            for (li, &(_, l)) in lefts.iter().enumerate() {
-                if used_l[li] || l.seq.len() < 35 || l.cov < 3.0 {
+            for (li, l) in all_lefts.iter().enumerate() {
+                if used_ul[li] {
                     continue;
                 }
                 let diff = l.brk - r.brk;
-                if (-25..=30).contains(&diff) {
-                    let sc = l.seq.len();
-                    if sc > best_score {
-                        best_score = sc;
-                        best_li = Some(li);
+                if !(-65..=65).contains(&diff) {
+                    continue;
+                }
+                // Guard against a deletion (> 20 bp gap) whose overhangs actually match the
+                // opposite reference flank.
+                if diff > 20 {
+                    let r_probe = &r.seq[..25.min(r.seq.len())];
+                    let l_probe = &l.seq[l.seq.len().saturating_sub(25)..];
+                    if matches_ref_near(r_probe, l.brk) || matches_ref_near(l_probe, r.brk) {
+                        continue;
                     }
+                }
+                let sc = l.seq.len();
+                if sc > best_score {
+                    best_score = sc;
+                    best_li = Some(li);
                 }
             }
             if let Some(li) = best_li {
-                let l = lefts[li].1;
+                let l = all_lefts[li];
                 let pos = r.brk.min(l.brk);
                 out.push(CandidateEvent {
                     start: pos,
@@ -2561,10 +2621,16 @@ fn stitch_overhangs(
                     svlen: 0,
                     from_join: true,
                     dup_span: None,
-                    oh_pair: Some((r.brk, r.seq.clone(), l.brk, l.seq.clone())),
+                    oh_pair: Some(OhPair {
+                        r_brk: r.brk,
+                        r_flank: r.flank.clone(),
+                        r_seq: r.seq.clone(),
+                        l_brk: l.brk,
+                        l_seq: l.seq.clone(),
+                        l_flank: l.flank.clone(),
+                    }),
                 });
-                used_r[ri] = true;
-                used_l[li] = true;
+                used_ul[li] = true;
             }
         }
     }
@@ -2632,6 +2698,80 @@ fn ungapped_place(
         }
         if best.2 == 0.0 {
             break;
+        }
+    }
+    best
+}
+
+/// Place a read onto a one-sided truncated overhang junction haplotype (`hap`), without
+/// penalizing read bases extending past the assembled overhang tip. Returns
+/// `(mismatches, diag, alt_cost, same_flank_ref_cost)` over the exact aligned overlap,
+/// requiring at least 15 bp aligned on both the flank side and the overhang side of `junc`.
+#[allow(clippy::too_many_arguments)]
+fn ungapped_place_junc(
+    read: &[u8],
+    quals: &[u8],
+    hap: &[u8],
+    index: &FxHashMap<&[u8], Vec<u32>>,
+    same_flank_ref: &[u8],
+    junc: i64,
+    ref_shift: i64,
+    right_truncated: bool,
+    costs: &[f64; 256],
+) -> Option<(u32, i64, f64, f64)> {
+    if read.len() < PLACE_SEED || hap.len() < PLACE_SEED {
+        return None;
+    }
+    let mut votes: FxHashMap<i64, u32> = FxHashMap::default();
+    let mut starts: Vec<usize> = (0..=read.len() - PLACE_SEED).step_by(8).collect();
+    starts.push(read.len() - PLACE_SEED);
+    for i in starts {
+        if let Some(hits) = index.get(&read[i..i + PLACE_SEED])
+            && hits.len() <= 64
+        {
+            for &h in hits {
+                *votes.entry(i64::from(h) - i as i64).or_default() += 1;
+            }
+        }
+    }
+    let mut diagonals: Vec<(u32, i64)> = votes.into_iter().map(|(d, v)| (v, d)).collect();
+    diagonals.sort_unstable_by(|a, b| b.cmp(a));
+    let rlen = read.len() as i64;
+    let hlen = hap.len() as i64;
+    let mut best: Option<(u32, i64, f64, f64)> = None;
+    for &(_, d) in diagonals.iter().take(32) {
+        let ov_lo = (-d).max(0) as usize;
+        let ov_hi = (hlen - d).min(rlen).max(0) as usize;
+        if ov_hi <= ov_lo {
+            continue;
+        }
+        let h_lo = d + ov_lo as i64;
+        let h_hi = d + ov_hi as i64;
+        let (ref_ov, oh_ov) = if right_truncated {
+            ((junc - h_lo).max(0), (h_hi - junc).max(0))
+        } else {
+            ((h_hi - junc).max(0), (junc - h_lo).max(0))
+        };
+        if ref_ov < 15 || oh_ov < 15 {
+            continue;
+        }
+        let (mut m, mut c, mut c_ref) = (0u32, 0f64, 0f64);
+        for i in ov_lo..ov_hi {
+            let hi = (d + i as i64) as usize;
+            if hap[hi] != read[i] {
+                m += 1;
+                c += costs[usize::from(quals[i])];
+                if m > 3 {
+                    break;
+                }
+            }
+            let ri = d + i as i64 + ref_shift;
+            if ri < 0 || ri as usize >= same_flank_ref.len() || same_flank_ref[ri as usize] != read[i] {
+                c_ref += costs[usize::from(quals[i])];
+            }
+        }
+        if m <= 3 && best.is_none_or(|b| c < b.2) {
+            best = Some((m, d, c, c_ref));
         }
     }
     best
@@ -2946,18 +3086,20 @@ fn verify_cluster(
                                 .iter()
                                 .find(|(_, x, y)| u8::from(carries(*x)) + u8::from(carries(*y)) != copies)
                                 .map_or(f64::NEG_INFINITY, |s| s.0);
-                            let over = |r: usize, hi: usize, from: usize, to: usize| {
+                            let over_point = |r: usize, hi: usize, at: usize| {
                                 let (_, d, _) = placed[r][hi];
                                 let rlen = local_reads[r].seq.len() as i64;
-                                let crosses = |at: usize| {
-                                    let at = at as i64;
-                                    d <= at - JUNCTION_ANCHOR && d + rlen >= at + JUNCTION_ANCHOR
-                                };
-                                d != i64::MIN && (crosses(from) || crosses(to))
+                                let at = at as i64;
+                                d != i64::MIN && d <= at - JUNCTION_ANCHOR && d + rlen >= at + JUNCTION_ANCHOR
+                            };
+                            let over = |r: usize, hi: usize, from: usize, to: usize| {
+                                over_point(r, hi, from) || over_point(r, hi, to)
                             };
                             let mut alt_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut sv_bwa_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_frags: FxHashSet<u64> = FxHashSet::default();
+                            let mut ref_left_frags: FxHashSet<u64> = FxHashSet::default();
+                            let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut pos_left = 0usize;
                             let mut pos_right = 0usize;
                             let mut alt_tlens: Vec<i32> = Vec::new();
@@ -2986,8 +3128,16 @@ fn verify_cluster(
                                         .copied()
                                         .max_by(|&x, &y| l[x].total_cmp(&l[y]))
                                         .unwrap_or(0);
-                                    if over(ri, best_nc, *rs, *re) || over(ri, 0, *rs, *re) {
+                                    let on_l = over_point(ri, best_nc, *rs) || over_point(ri, 0, *rs);
+                                    let on_r = over_point(ri, best_nc, *re) || over_point(ri, 0, *re);
+                                    if on_l || on_r {
                                         ref_frags.insert(local_reads[ri].frag);
+                                        if on_l {
+                                            ref_left_frags.insert(local_reads[ri].frag);
+                                        }
+                                        if on_r {
+                                            ref_right_frags.insert(local_reads[ri].frag);
+                                        }
                                     }
                                 }
                             }
@@ -3069,7 +3219,14 @@ fn verify_cluster(
                             call.assembled = true;
                             call.joined = cand.from_join;
                             call.frags = alt_frags;
-                            call.ref_reads = ref_frags.len() as u32;
+                            // A deletion >= 120 bp has two separated reference breakpoints (`rs` and
+                            // `re`) vs one alt junction; average the two sides so ref depth is not
+                            // double-counted against alt depth.
+                            call.ref_reads = if cand.svlen < 0 && re.saturating_sub(*rs) >= 120 {
+                                ((ref_left_frags.len() + ref_right_frags.len() + 1) / 2) as u32
+                            } else {
+                                ref_frags.len() as u32
+                            };
                             call.bridge = Some(bridge);
                             let (_, gq_bin, _) = call::genotype(call.frags.len() as u32, call.ref_reads);
                             call.gt = gt_hap;
@@ -3087,76 +3244,147 @@ fn verify_cluster(
     // 2. Score large deletions (> 1500 bp), tandem duplications (from split contigs), and unknown-length INS.
     for cand in junction_cands {
         let Some(alt) = &cand.alt else {
-            let Some((r_brk, r_seq, l_brk, l_seq)) = &cand.oh_pair else {
+            let Some(ohp) = &cand.oh_pair else {
                 continue;
             };
             let flank = 250i64;
-            let lo = (r_brk.min(l_brk) - flank).max(0);
-            let hi = r_brk.max(l_brk) + flank;
+            let lo = (ohp.r_brk.min(ohp.l_brk) - flank).max(0);
+            let hi = ohp.r_brk.max(ohp.l_brk) + flank;
             let ref_h = fasta.fetch(contig_name, lo, hi);
-            let r_off = (r_brk - lo).max(0) as usize;
-            let l_off = (l_brk - lo).max(0) as usize;
-            if ref_h.len() < 160 || r_off > ref_h.len() || l_off > ref_h.len() {
+            if ref_h.len() < 160 {
                 continue;
             }
-            let mut left_junc = Vec::with_capacity(r_off + r_seq.len());
-            left_junc.extend_from_slice(&ref_h[..r_off]);
-            left_junc.extend_from_slice(r_seq);
-            let mut right_junc = Vec::with_capacity(l_seq.len() + ref_h.len() - l_off);
-            right_junc.extend_from_slice(l_seq);
-            right_junc.extend_from_slice(&ref_h[l_off..]);
+            // Build each overhang junction using the contig's OWN assembled flank (preserving
+            // phased SNPs/small indels in the flank) paired against a matching-flank reference
+            // so flanking differences cancel out identically!
+            let r_flank = if ohp.r_flank.len() >= 40 {
+                ohp.r_flank.clone()
+            } else {
+                fasta.fetch(contig_name, (ohp.r_brk - flank).max(0), ohp.r_brk)
+            };
+            let l_flank = if ohp.l_flank.len() >= 40 {
+                ohp.l_flank.clone()
+            } else {
+                fasta.fetch(contig_name, ohp.l_brk, ohp.l_brk + flank)
+            };
+            let ref_after = fasta.fetch(
+                contig_name,
+                ohp.r_brk,
+                ohp.r_brk + (ohp.r_seq.len() as i64).max(flank),
+            );
+            let ref_before = fasta.fetch(
+                contig_name,
+                (ohp.l_brk - (ohp.l_seq.len() as i64).max(flank)).max(0),
+                ohp.l_brk,
+            );
+            let mut left_junc = Vec::with_capacity(r_flank.len() + ohp.r_seq.len());
+            left_junc.extend_from_slice(&r_flank);
+            left_junc.extend_from_slice(&ohp.r_seq);
+            let mut left_ref = Vec::with_capacity(r_flank.len() + ref_after.len());
+            left_ref.extend_from_slice(&r_flank);
+            left_ref.extend_from_slice(&ref_after);
+
+            let mut right_junc = Vec::with_capacity(ohp.l_seq.len() + l_flank.len());
+            right_junc.extend_from_slice(&ohp.l_seq);
+            right_junc.extend_from_slice(&l_flank);
+            let mut right_ref = Vec::with_capacity(ref_before.len() + l_flank.len());
+            right_ref.extend_from_slice(&ref_before);
+            right_ref.extend_from_slice(&l_flank);
+
             let idx_ref = place_seed_index(&ref_h);
             let idx_l = place_seed_index(&left_junc);
             let idx_r = place_seed_index(&right_junc);
-            let lj = r_off as i64;
-            let rj = l_seq.len() as i64;
-            let span_lo = (r_brk.min(l_brk) - lo) as i64;
-            let span_hi = (r_brk.max(l_brk) - lo) as i64;
+            let idx_lr = place_seed_index(&left_ref);
+            let idx_rr = place_seed_index(&right_ref);
+            let lj = r_flank.len() as i64;
+            let rj = ohp.l_seq.len() as i64;
+            let r_shift = ref_before.len() as i64 - rj;
+            let span_lo = (ohp.r_brk.min(ohp.l_brk) - lo) as i64;
+            let span_hi = (ohp.r_brk.max(ohp.l_brk) - lo) as i64;
             let mut left_frags = FxHashSet::default();
             let mut right_frags = FxHashSet::default();
+            let mut left_hq = FxHashSet::default();
+            let mut right_hq = FxHashSet::default();
             let mut ref_frags = FxHashSet::default();
+            let mut brk_frags = FxHashSet::default();
+            let brk_lo = ohp.r_brk.min(ohp.l_brk) - 50;
+            let brk_hi = ohp.r_brk.max(ohp.l_brk) + 50;
             for r in reads {
                 if r.pos + (r.seq.len() as i64) < lo - 100 || r.pos > hi + 100 {
                     continue;
                 }
                 let rlen = r.seq.len() as i64;
+                if r.pos <= brk_hi && r.pos + rlen >= brk_lo {
+                    brk_frags.insert(r.frag);
+                }
                 let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
-                let (ml, dl, cl) = ungapped_place(&r.seq, &r.qual, &left_junc, &idx_l, costs);
-                let (mrr, drr, crr) = ungapped_place(&r.seq, &r.qual, &right_junc, &idx_r, costs);
+                let lhit = ungapped_place_junc(
+                    &r.seq, &r.qual, &left_junc, &idx_l, &left_ref, lj, 0, true, costs,
+                );
+                let rhit = ungapped_place_junc(
+                    &r.seq, &r.qual, &right_junc, &idx_r, &right_ref, rj, r_shift, false, costs,
+                );
+                // Require genuinely clipped / large-indel / unmapped / low-MAPQ BWA reads
+                // (`bwa_clean_nm == 255`) so clean 4-8 bp small-indel reads cannot mimic an
+                // overhang junction; assign each read exclusively to its better overhang side.
+                let left_ok = r.bwa_clean_nm == 255
+                    && lhit.is_some_and(|(_, _, cl, cl_ref)| {
+                        cl + 4.0 < cl_ref && !(mr <= 3 && cr <= cl + 2.0)
+                    });
+                let right_ok = r.bwa_clean_nm == 255
+                    && rhit.is_some_and(|(_, _, crr, crr_ref)| {
+                        crr + 4.0 < crr_ref && !(mr <= 3 && cr <= crr + 2.0)
+                    });
                 let mut is_alt = false;
-                if r.bwa_clean_nm >= 4
-                    && ml <= 3
-                    && cl + 2.0 < cr
-                    && dl <= lj - 10
-                    && dl + rlen >= lj + 10
-                {
+                let hq = r.mismap <= 0.011; // MAPQ >= 20
+                if left_ok && (!right_ok || lhit.unwrap().2 <= rhit.unwrap().2) {
                     left_frags.insert(r.frag);
+                    if hq {
+                        left_hq.insert(r.frag);
+                    }
                     is_alt = true;
-                }
-                if r.bwa_clean_nm >= 4
-                    && mrr <= 3
-                    && crr + 2.0 < cr
-                    && drr <= rj - 10
-                    && drr + rlen >= rj + 10
-                {
+                } else if right_ok {
                     right_frags.insert(r.frag);
+                    if hq {
+                        right_hq.insert(r.frag);
+                    }
                     is_alt = true;
                 }
-                if !is_alt
-                    && mr <= 3
-                    && cr + 2.0 < cl.min(crr)
-                    && dr != i64::MIN
-                    && dr <= span_lo - 10
-                    && dr + rlen >= span_hi + 10
-                {
-                    ref_frags.insert(r.frag);
+                if !is_alt {
+                    let cl_best = lhit.map_or(f64::INFINITY, |x| x.2);
+                    let cr_best = rhit.map_or(f64::INFINITY, |x| x.2);
+                    let alt_best = cl_best.min(cr_best);
+                    let spans_ref_h = mr <= 3
+                        && cr + 2.0 < alt_best
+                        && dr != i64::MIN
+                        && dr <= span_lo - 10
+                        && dr + rlen >= span_hi + 10;
+                    let spans_same_flank = || {
+                        let (mlr, dlr, clr) = ungapped_place(&r.seq, &r.qual, &left_ref, &idx_lr, costs);
+                        if mlr <= 3 && clr + 2.0 < alt_best && dlr != i64::MIN && dlr <= lj - 10 && dlr + rlen >= lj + 10 {
+                            return true;
+                        }
+                        let (mrr, drr, crr) = ungapped_place(&r.seq, &r.qual, &right_ref, &idx_rr, costs);
+                        let rb = ref_before.len() as i64;
+                        mrr <= 3 && crr + 2.0 < alt_best && drr != i64::MIN && drr <= rb - 10 && drr + rlen >= rb + 10
+                    };
+                    if spans_ref_h || spans_same_flank() {
+                        ref_frags.insert(r.frag);
+                    }
                 }
             }
-            if left_frags.len() < 3 || right_frags.len() < 3 {
+            if left_frags.len() < 3
+                || right_frags.len() < 3
+                || left_hq.is_empty()
+                || right_hq.is_empty()
+            {
                 continue;
             }
             let mut sup = left_frags;
             sup.extend(right_frags);
+            if sup.len() * 8 < brk_frags.len() {
+                continue;
+            }
             let mut call = Call::new(tid, cand.start, cand.end, None, 0);
             call.kind = Kind::Ins;
             call.assembled = true;
@@ -3177,7 +3405,7 @@ fn verify_cluster(
             let left_of_j = fasta.fetch(contig_name, (de - flank).max(0), de);
             let right_of_j = fasta.fetch(contig_name, ds, ds + flank);
             let micro = alt.len().saturating_sub((de - ds) as usize);
-            let micro_seq = if cand.start == de { &alt[..micro] } else { &alt[alt.len() - micro..] };
+            let micro_seq = &alt[alt.len() - micro..];
             let mut ah = Vec::with_capacity(left_of_j.len() + micro_seq.len() + right_of_j.len());
             ah.extend_from_slice(&left_of_j);
             ah.extend_from_slice(micro_seq);
@@ -3204,6 +3432,8 @@ fn verify_cluster(
         let mut alt_frags = FxHashSet::default();
         let mut sv_bwa_frags = FxHashSet::default();
         let mut ref_frags = FxHashSet::default();
+        let mut ref_left_frags = FxHashSet::default();
+        let mut ref_right_frags = FxHashSet::default();
         for r in reads {
             let near_l = r.pos + r.seq.len() as i64 >= brk_l - flank && r.pos <= brk_l + flank;
             let near_r = r.pos + r.seq.len() as i64 >= brk_r - flank && r.pos <= brk_r + flank;
@@ -3229,6 +3459,12 @@ fn verify_cluster(
                 let spans_r = dr != i64::MIN && dr <= flank - JUNCTION_ANCHOR && dr + rlen >= flank + JUNCTION_ANCHOR;
                 if spans_l || spans_r {
                     ref_frags.insert(r.frag);
+                    if spans_l {
+                        ref_left_frags.insert(r.frag);
+                    }
+                    if spans_r {
+                        ref_right_frags.insert(r.frag);
+                    }
                 }
             }
         }
@@ -3239,7 +3475,13 @@ fn verify_cluster(
         call.assembled = true;
         call.split_reads = alt_frags.len() as u32;
         call.frags = alt_frags;
-        call.ref_reads = ref_frags.len() as u32;
+        // Large deletions and tandem duplications have two separated reference breakpoints vs one
+        // alt junction; average the two reference sides when separated by >= 120 bp.
+        call.ref_reads = if (brk_r - brk_l).abs() >= 120 {
+            ((ref_left_frags.len() + ref_right_frags.len() + 1) / 2) as u32
+        } else {
+            ref_frags.len() as u32
+        };
         let (gt, gq, qual) = call::genotype(call.frags.len() as u32, call.ref_reads);
         (call.gt, call.gq, call.qual) = (gt, gq, qual);
         out.push(call);
@@ -3712,6 +3954,43 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         }
     }
 
+    // Attach fitting spanning discordant pairs (`ev.pairs`) to assembled deletions >= 500 bp so
+    // large deletions combine split-read and paired-end evidence (and recompute binomial GT/QUAL
+    // for junction-verified large deletions that had no haplotype pair-likelihood).
+    if !ev.pairs.is_empty() {
+        ev.pairs.sort_unstable_by_key(|p| p.left_end);
+        let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
+        let slack = 30i64;
+        for c in &mut dedup_calls {
+            if c.kind != Kind::Del || -c.svlen < 500 {
+                continue;
+            }
+            let del_len = c.end - c.start;
+            let lo = ev.pairs.partition_point(|p| p.left_end < c.start - reach);
+            let mut pe_frags: FxHashSet<u64> = FxHashSet::default();
+            for pr in &ev.pairs[lo..] {
+                if pr.left_end > c.start + slack {
+                    break;
+                }
+                if pr.right_start >= c.end - slack
+                    && pr.right_start <= c.end + reach
+                    && ((pr.tlen - del_len) as f64 - cfg.insert_median).abs()
+                        <= 4.0 * cfg.insert_sigma
+                {
+                    pe_frags.insert(pr.frag);
+                    c.frags.insert(pr.frag);
+                }
+            }
+            if !pe_frags.is_empty() {
+                c.pairs = pe_frags.len() as u32;
+                if c.gap_reads == 0 {
+                    let (gt, gq, qual) = call::genotype(c.frags.len() as u32, c.ref_reads);
+                    (c.gt, c.gq, c.qual) = (gt, gq, qual);
+                }
+            }
+        }
+    }
+
     let call_params = CallParams {
         insert_median: cfg.insert_median,
         insert_sigma: cfg.insert_sigma,
@@ -3771,7 +4050,16 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         let large_del_depth = c.kind == Kind::Del
             && -c.svlen >= 1_000
             && c.depth_ratio.is_some_and(|r| r < 0.65);
-        if c.gq < 18.0 && !large_del_depth {
+        // Filter low GQ (< 18) only when it reflects 0/0-vs-0/1 uncertainty: exempt large
+        // depth-supported deletions, zero-ref homozygous calls (e.g. 6 alt / 0 ref -> GQ 17.3,
+        // QUAL 91), and strong unknown-length <INS> calls with 0/1-vs-1/1 binomial GQ ambiguity.
+        let strong_hom_or_unk = c.qual >= 40.0
+            && ((c.gt == (1, 1) && c.ref_reads == 0)
+                || (c.kind == Kind::Ins
+                    && c.alt.is_none()
+                    && c.svlen == 0
+                    && c.frags.len() as u32 >= c.ref_reads));
+        if c.gq < 18.0 && !large_del_depth && !strong_hom_or_unk {
             c.filters.push("LowQual");
         }
     }
