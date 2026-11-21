@@ -117,7 +117,11 @@ pub fn record(
         }
     };
     let filter = if c.filters.is_empty() { "PASS".to_owned() } else { c.filters.join(";") };
-    let mut info = format!("SVTYPE={svtype};SVLEN={};END={end}", c.svlen);
+    let mut info = if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
+        format!("SVTYPE={svtype};END={end}")
+    } else {
+        format!("SVTYPE={svtype};SVLEN={};END={end}", c.svlen)
+    };
     if !c.precise() {
         info.push_str(";IMPRECISE");
     }

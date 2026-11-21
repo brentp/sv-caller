@@ -157,9 +157,9 @@ enum Command {
         /// Assemble every tile unconditionally, skipping the activity pre-check.
         #[arg(long)]
         all_tiles: bool,
-        /// Emit unknown-length <INS> calls when opposing assembled overhangs do not overlap.
+        /// Disable unknown-length <INS> calls from verified opposing assembled overhangs.
         #[arg(long)]
-        emit_unknown_ins: bool,
+        no_unknown_ins: bool,
     },
 }
 
@@ -697,7 +697,7 @@ fn main() -> std::io::Result<()> {
             hap_prior,
             mismap,
             all_tiles,
-            emit_unknown_ins,
+            no_unknown_ins,
         } => {
             return early::run(early::EarlyConfig {
                 bam,
@@ -717,7 +717,7 @@ fn main() -> std::io::Result<()> {
                 hap_prior,
                 mismap,
                 all_tiles,
-                emit_unknown_ins,
+                emit_unknown_ins: !no_unknown_ins,
             });
         }
         Command::Call {

@@ -107,6 +107,8 @@ struct CandidateEvent {
     from_join: bool,
     /// For tandem duplications found by split-contig alignment (reference [dup_start, dup_end) duplicated).
     dup_span: Option<(i64, i64)>,
+    /// For unknown-length <INS> from opposing assembled overhangs: (r_brk, r_seq, l_brk, l_seq).
+    oh_pair: Option<(i64, Vec<u8>, i64, Vec<u8>)>,
 }
 
 /// An assembled contig aligned to a reference span `[ref_start, ref_end)`, carrying its
@@ -1752,7 +1754,7 @@ fn align_contig_from_chain(
             let last_net = last.2.len() as i64 - (last.1 - last.0) as i64;
             let dist = rs.saturating_sub(last.1);
             let opposite = last_net.signum() != net.signum() && rs >= last.1;
-            let same_sign_close = last_net.signum() == net.signum() && rs >= last.1 && dist <= 25;
+            let same_sign_close = last_net.signum() == net.signum() && rs >= last.1 && dist <= 45;
             let cancels = opposite && dist <= 500 && (last_net + net).abs() < 48;
             if cancels || same_sign_close {
                 last.2.extend_from_slice(&reference[last.1..rs]);
@@ -1803,6 +1805,7 @@ fn align_contig_from_chain(
                     svlen: net,
                     from_join: false,
                     dup_span: None,
+                    oh_pair: None,
                 },
                 qs - q_lo,
                 qe - q_lo,
@@ -1943,6 +1946,7 @@ fn split_search_overhang(
                 svlen,
                 from_join: false,
                 dup_span: None,
+                oh_pair: None,
             })
         } else if dest + 45 < oh.brk {
             // Tandem Duplication: [dest, oh.brk) duplicated!
@@ -1961,6 +1965,7 @@ fn split_search_overhang(
                 svlen,
                 from_join: false,
                 dup_span: Some((dest, oh.brk)),
+                oh_pair: None,
             })
         } else {
             None
@@ -1982,6 +1987,7 @@ fn split_search_overhang(
                 svlen,
                 from_join: false,
                 dup_span: None,
+                oh_pair: None,
             })
         } else if dest_end > oh.brk + 45 {
             // Tandem Duplication: [oh.brk, dest_end) duplicated!
@@ -2000,6 +2006,7 @@ fn split_search_overhang(
                 svlen,
                 from_join: false,
                 dup_span: Some((oh.brk, dest_end)),
+                oh_pair: None,
             })
         } else {
             None
@@ -2009,12 +2016,21 @@ fn split_search_overhang(
 
 fn stitch_overhangs(
     overhangs: &[Overhang],
+    consumed: &[bool],
     local_ref: &[u8],
     ref_start: i64,
     emit_unknown_ins: bool,
 ) -> Vec<CandidateEvent> {
-    let rights: Vec<&Overhang> = overhangs.iter().filter(|o| o.right && o.cov >= 2.5).collect();
-    let lefts: Vec<&Overhang> = overhangs.iter().filter(|o| !o.right && o.cov >= 2.5).collect();
+    let rights: Vec<(usize, &Overhang)> = overhangs
+        .iter()
+        .enumerate()
+        .filter(|&(i, o)| !consumed[i] && o.right && o.cov >= 2.5)
+        .collect();
+    let lefts: Vec<(usize, &Overhang)> = overhangs
+        .iter()
+        .enumerate()
+        .filter(|&(i, o)| !consumed[i] && !o.right && o.cov >= 2.5)
+        .collect();
     let mut out = Vec::new();
     let mut used_r = vec![false; rights.len()];
     let mut used_l = vec![false; lefts.len()];
@@ -2022,8 +2038,8 @@ fn stitch_overhangs(
     let occurrences = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).filter(|w| *w == needle).count();
     let min_o = ((200.0 * local_ref.len().max(1000) as f64).ln() / 4f64.ln()).ceil() as usize;
 
-    for (ri, r) in rights.iter().enumerate() {
-        for (li, l) in lefts.iter().enumerate() {
+    for (ri, &(_, r)) in rights.iter().enumerate() {
+        for (li, &(_, l)) in lefts.iter().enumerate() {
             if used_l[li] {
                 continue;
             }
@@ -2068,6 +2084,7 @@ fn stitch_overhangs(
                             svlen,
                             from_join: true,
                             dup_span: None,
+                            oh_pair: None,
                         });
                         used_r[ri] = true;
                         used_l[li] = true;
@@ -2078,29 +2095,39 @@ fn stitch_overhangs(
         }
     }
     if emit_unknown_ins {
-        for (ri, r) in rights.iter().enumerate() {
-            if used_r[ri] || r.seq.len() < 45 || r.cov < 3.5 {
+        for (ri, &(_, r)) in rights.iter().enumerate() {
+            if used_r[ri] || r.seq.len() < 35 || r.cov < 3.0 {
                 continue;
             }
-            for (li, l) in lefts.iter().enumerate() {
-                if used_l[li] || l.seq.len() < 45 || l.cov < 3.5 {
+            let mut best_li: Option<usize> = None;
+            let mut best_score = 0usize;
+            for (li, &(_, l)) in lefts.iter().enumerate() {
+                if used_l[li] || l.seq.len() < 35 || l.cov < 3.0 {
                     continue;
                 }
                 let diff = l.brk - r.brk;
                 if (-25..=30).contains(&diff) {
-                    let pos = r.brk.min(l.brk);
-                    out.push(CandidateEvent {
-                        start: pos,
-                        end: pos,
-                        alt: None,
-                        svlen: 0,
-                        from_join: true,
-                        dup_span: None,
-                    });
-                    used_r[ri] = true;
-                    used_l[li] = true;
-                    break;
+                    let sc = l.seq.len();
+                    if sc > best_score {
+                        best_score = sc;
+                        best_li = Some(li);
+                    }
                 }
+            }
+            if let Some(li) = best_li {
+                let l = lefts[li].1;
+                let pos = r.brk.min(l.brk);
+                out.push(CandidateEvent {
+                    start: pos,
+                    end: pos,
+                    alt: None,
+                    svlen: 0,
+                    from_join: true,
+                    dup_span: None,
+                    oh_pair: Some((r.brk, r.seq.clone(), l.brk, l.seq.clone())),
+                });
+                used_r[ri] = true;
+                used_l[li] = true;
             }
         }
     }
@@ -2602,23 +2629,83 @@ fn verify_cluster(
     // 2. Score large deletions (> 1500 bp), tandem duplications (from split contigs), and unknown-length INS.
     for cand in junction_cands {
         let Some(alt) = &cand.alt else {
+            let Some((r_brk, r_seq, l_brk, l_seq)) = &cand.oh_pair else {
+                continue;
+            };
+            let flank = 250i64;
+            let lo = (r_brk.min(l_brk) - flank).max(0);
+            let hi = r_brk.max(l_brk) + flank;
+            let ref_h = fasta.fetch(contig_name, lo, hi);
+            let r_off = (r_brk - lo).max(0) as usize;
+            let l_off = (l_brk - lo).max(0) as usize;
+            if ref_h.len() < 160 || r_off > ref_h.len() || l_off > ref_h.len() {
+                continue;
+            }
+            let mut left_junc = Vec::with_capacity(r_off + r_seq.len());
+            left_junc.extend_from_slice(&ref_h[..r_off]);
+            left_junc.extend_from_slice(r_seq);
+            let mut right_junc = Vec::with_capacity(l_seq.len() + ref_h.len() - l_off);
+            right_junc.extend_from_slice(l_seq);
+            right_junc.extend_from_slice(&ref_h[l_off..]);
+            let idx_ref = place_seed_index(&ref_h);
+            let idx_l = place_seed_index(&left_junc);
+            let idx_r = place_seed_index(&right_junc);
+            let lj = r_off as i64;
+            let rj = l_seq.len() as i64;
+            let span_lo = (r_brk.min(l_brk) - lo) as i64;
+            let span_hi = (r_brk.max(l_brk) - lo) as i64;
+            let mut left_frags = FxHashSet::default();
+            let mut right_frags = FxHashSet::default();
+            let mut ref_frags = FxHashSet::default();
+            for r in reads {
+                if r.pos + (r.seq.len() as i64) < lo - 100 || r.pos > hi + 100 {
+                    continue;
+                }
+                let rlen = r.seq.len() as i64;
+                let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
+                let (ml, dl, cl) = ungapped_place(&r.seq, &r.qual, &left_junc, &idx_l, costs);
+                let (mrr, drr, crr) = ungapped_place(&r.seq, &r.qual, &right_junc, &idx_r, costs);
+                let mut is_alt = false;
+                if r.bwa_clean_nm >= 4
+                    && ml <= 3
+                    && cl + 2.0 < cr
+                    && dl <= lj - 10
+                    && dl + rlen >= lj + 10
+                {
+                    left_frags.insert(r.frag);
+                    is_alt = true;
+                }
+                if r.bwa_clean_nm >= 4
+                    && mrr <= 3
+                    && crr + 2.0 < cr
+                    && drr <= rj - 10
+                    && drr + rlen >= rj + 10
+                {
+                    right_frags.insert(r.frag);
+                    is_alt = true;
+                }
+                if !is_alt
+                    && mr <= 3
+                    && cr + 2.0 < cl.min(crr)
+                    && dr != i64::MIN
+                    && dr <= span_lo - 10
+                    && dr + rlen >= span_hi + 10
+                {
+                    ref_frags.insert(r.frag);
+                }
+            }
+            if left_frags.len() < 3 || right_frags.len() < 3 {
+                continue;
+            }
+            let mut sup = left_frags;
+            sup.extend(right_frags);
             let mut call = Call::new(tid, cand.start, cand.end, None, 0);
             call.kind = Kind::Ins;
             call.assembled = true;
             call.joined = true;
-            let mut sup = FxHashSet::default();
-            let mut ref_n = 0u32;
-            for r in reads {
-                if (r.pos - cand.start).abs() <= 200 {
-                    if r.pos <= cand.start - 20 && r.pos + r.seq.len() as i64 >= cand.start + 20 {
-                        ref_n += 1;
-                    } else {
-                        sup.insert(r.frag);
-                    }
-                }
-            }
+            call.split_reads = sup.len() as u32;
             call.frags = sup;
-            call.ref_reads = ref_n;
+            call.ref_reads = ref_frags.len() as u32;
             let (gt, gq, qual) = call::genotype(call.frags.len() as u32, call.ref_reads);
             (call.gt, call.gq, call.qual) = (gt, gq, qual);
             out.push(call);
@@ -2657,6 +2744,7 @@ fn verify_cluster(
         let idx_l = place_seed_index(&lref);
         let idx_r = place_seed_index(&rref);
         let mut alt_frags = FxHashSet::default();
+        let mut sv_bwa_frags = FxHashSet::default();
         let mut ref_frags = FxHashSet::default();
         for r in reads {
             let near_l = r.pos + r.seq.len() as i64 >= brk_l - flank && r.pos <= brk_l + flank;
@@ -2669,12 +2757,15 @@ fn verify_cluster(
             let (_, dr, cr) = ungapped_place(&r.seq, &r.qual, &rref, &idx_r, costs);
             let cref = cl.min(cr);
             let rlen = r.seq.len() as i64;
-            if ma < MAX_MISMATCHES
+            if ma <= 3
                 && ca + 2.0 < cref
                 && da <= j_from as i64 - JUNCTION_ANCHOR
                 && da + rlen >= j_to as i64 + JUNCTION_ANCHOR
             {
                 alt_frags.insert(r.frag);
+                if r.bwa_clean_nm >= 4 {
+                    sv_bwa_frags.insert(r.frag);
+                }
             } else if cref + 2.0 < ca {
                 let spans_l = dl != i64::MIN && dl <= flank - JUNCTION_ANCHOR && dl + rlen >= flank + JUNCTION_ANCHOR;
                 let spans_r = dr != i64::MIN && dr <= flank - JUNCTION_ANCHOR && dr + rlen >= flank + JUNCTION_ANCHOR;
@@ -2684,6 +2775,9 @@ fn verify_cluster(
             }
         }
         let mut call = Call::new(tid, cand.start, cand.end, Some(alt.clone()), cand.svlen);
+        if sv_bwa_frags.len() < 2 {
+            call.filters.push("LowSupport");
+        }
         call.assembled = true;
         call.split_reads = alt_frags.len() as u32;
         call.frags = alt_frags;
@@ -2986,17 +3080,19 @@ fn process_chunk(
                 aligned_contigs.push(ac);
             }
         }
-        for oh in &overhangs {
+        let mut oh_consumed = vec![false; overhangs.len()];
+        for (oi, oh) in overhangs.iter().enumerate() {
             if let Some(ev) = split_search_overhang(oh, contig_name, fasta) {
                 if ev.dup_span.is_some() {
                     stats.split_dup_candidates.fetch_add(1, Ordering::Relaxed);
                 } else {
                     stats.split_del_candidates.fetch_add(1, Ordering::Relaxed);
                 }
+                oh_consumed[oi] = true;
                 candidates.push(ev);
             }
         }
-        let joined = stitch_overhangs(&overhangs, &local_ref, ref_lo, cfg.emit_unknown_ins);
+        let joined = stitch_overhangs(&overhangs, &oh_consumed, &local_ref, ref_lo, cfg.emit_unknown_ins);
         stats.join_candidates.fetch_add(joined.len() as u64, Ordering::Relaxed);
         candidates.extend(joined);
 
@@ -3180,6 +3276,13 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     };
     call::finish(&mut dedup_calls, &ev, &chrom, &fasta, &call_params);
 
+    // Exempt verified unknown-length <INS> calls (svlen == 0, alt == None) from `Small`.
+    for c in &mut dedup_calls {
+        if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
+            c.filters.retain(|&f| f != "Small");
+        }
+    }
+
     // Homozygous 1/1 deletion depth guard, complex TR replacement guard, and low-GQ guard:
     // - A genuine 1/1 deletion >= 200 bp has near-zero depth, never >= 0.60 of flanking depth.
     // - A tandem-repeat deletion with an >= 80 bp complex ALT replacement (e.g. 215->138 bp) is
@@ -3258,6 +3361,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     for d in direct_calls {
         let already = dedup_calls.iter().any(|a| {
             a.kind == d.kind
+                && a.svlen != 0
                 && a.start - 200 <= d.end
                 && d.start - 200 <= a.end
                 && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
@@ -3269,7 +3373,41 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             dedup_calls.push(d);
         }
     }
-    dedup_calls.sort_by_key(|c| (c.tid, c.start, c.end));
+    // Drop unknown-length <INS> calls that are already explained by a resolved PASS INS (or MEI)
+    // within 250 bp so we never emit a duplicate symbolic record beside a sequence-resolved call.
+    let resolved_ins: Vec<i64> = dedup_calls
+        .iter()
+        .filter(|c| c.filters.is_empty() && c.kind == Kind::Ins && c.svlen > 0)
+        .map(|c| c.start)
+        .collect();
+    dedup_calls.retain(|c| {
+        if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
+            !resolved_ins.iter().any(|&p| (p - c.start).abs() <= 250)
+        } else {
+            true
+        }
+    });
+    // Sort by exact emitted VCF position (accounting for vcf::record's common-prefix trimming)
+    // so tabix indexing never fails on adjacent shifted records.
+    dedup_calls.sort_by_cached_key(|c| {
+        let pos = if let Some(alt) = c
+            .alt
+            .as_ref()
+            .filter(|a| c.end - c.start <= 10_000 && a.len() as i64 <= 10_000)
+        {
+            let mut r = fasta.fetch(&chrom, c.start, c.end);
+            let mut a = alt.clone();
+            while !r.is_empty() && !a.is_empty() && r.last() == a.last() {
+                r.pop();
+                a.pop();
+            }
+            let common = r.iter().zip(&a).take_while(|(x, y)| x == y).count();
+            c.start + common as i64
+        } else {
+            c.start
+        };
+        (c.tid, pos, c.end)
+    });
 
     let mut w = BufWriter::new(File::create(&cfg.out)?);
     vcf::header(&mut w, &contigs, &cfg.sample)?;

@@ -40,7 +40,8 @@ Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, t
 | **`svx early` v6** *(`merge_pair` `ref_ovl` guard, safe bubbles, +`k=61`)* | 216 / 802 | 35 | 26.93% | 85.29% | 0.4094 | 86.70% | 241 / 804 | 24 | 29.98% | 89.92% | 10 / 42 | 90 / 112 | 5m01s (8t) |
 | **`svx early` v7** *(raw unmerged verify, clipped merge check, `GQ>=18`)* | 216 / 802 | 25 | 26.93% | 89.04% | 0.4136 | 86.21% | 237 / 804 | 17 | 29.48% | 92.54% | 11 / 43 | 91 / 109 | 4m53s (8t) |
 | **`svx early` v8** *(BWA clean-NM, unlabeled-delta, two-sided TR origin, relaxed bg)* | 208 / 802 | 10 | 25.94% | 95.15% | 0.4076 | 87.24% | 221 / 804 | 4 | 27.49% | 98.06% | 17 / 49 | 89 / 99 | 4m26s (8t) |
-| **`svx early` v9** *(full-span `<20bp` bg guard + DEL-scoped shift check)* | **217 / 802** | **10** | **27.06%** | **95.31%** | **0.4215** | 83.25% | **233 / 804** | **2** | **28.98%** | **99.06%** | **9 / 41** | **90 / 103** | **4m21s (8t)** |
+| **`svx early` v9** *(full-span `<20bp` bg guard + DEL-scoped shift check)* | **217 / 802** | **10** | **27.06%** | **95.31%** | **0.4215** | 83.25% | 233 / 804 | **2** | 28.98% | 99.06% | **9 / 41** | **90** / 103 | **4m21s (8t)** |
+| **`svx early` v11** *(+ verified opposing-overhang `<INS>`, `same_sign_close<=45`, `junction_cands` `ma<=3`+`svBWA>=2`, sorted trimmed VCF)* | 216 / 802 | **10** | 26.93% | 95.28% | 0.4200 | 83.17% | **264 / 804** | **2** | **32.84%** | **99.15%** | **9 / 29** | 89 / **121** | 4m22s (8t) |
 
 ### Initial `chr20:1-5M` Development Slice (67 truth SVs)
 
@@ -70,16 +71,19 @@ Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, t
 
 ## Held-Out Generalization (`chr19`)
 
-Evaluated without any tuning on held-out `chr19` (`982` strict / `986` location truth SVs, GC-rich and Alu/TR-dense):
+Evaluated without per-chromosome tuning on held-out `chr19` (`982` strict / `986` location truth SVs, GC-rich and Alu/TR-dense):
 
-| Caller | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Manta-only (strict / loc) | v9-only (strict / loc) | Wall Time |
+| Caller | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Manta-only (strict / loc) | Early-only (strict / loc) | Wall Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Manta 1.6.0** (`chr19`) | 138 / 982 | 16 | 14.05% | 89.04% | 0.2427 | 82.31% | 191 / 986 | 9 | 19.37% | 94.48% | — | — | ~5m |
-| **`svx early` v9** (`chr19`) | **235 / 982** | 29 | **23.93%** | 88.02% | **0.3763** | **84.51%** | **253 / 986** | 24 | **25.66%** | 90.08% | **19 / 53** | **113 / 114** | 4m17s (8t) |
+| **`svx early` v9** (`chr19`) | **235 / 982** | 29 | **23.93%** | 88.02% | **0.3763** | 84.51% | 253 / 986 | 24 | 25.66% | 90.08% | **19** / 53 | **113** / 114 | 4m17s (8t) |
+| **`svx early` v11** (`chr19`) | 234 / 982 | **26** | 23.83% | **89.08%** | 0.3760 | **85.38%** | **322 / 986** | 24 | **32.66%** | 91.46% | **19 / 45** | 112 / **168** | 4m18s (8t) |
+
+Verified unknown-length `<INS>` calls from opposing assembled overhangs (`>= 3` independently verified non-clean-BWA reads crossing each overhang junction) achieved **22 / 22 (100.0%)** precision on `chr20` and **41 / 43 (95.3%)** precision on `chr19` (**63 / 65 = 96.9%** combined) with zero Truvari strict FP impact.
 
 Combined across **`chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
-- **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at **`91.01%`** precision (`25` FP); `361 / 1790` (`20.17%`) location at **`96.08%`** precision (`12` FP).
-- **`svx early` v9**: **`452 / 1784` (`25.34%`)** strict at **`91.43%`** precision (`39` FP, **+178 strict TPs** and **+0.42 pp higher combined strict precision** than Manta); **`486 / 1790` (`27.15%`)** location at `94.25%` precision (`26` FP, **+125 location TPs**).
+- **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at `91.01%` precision (`25` FP); `361 / 1790` (`20.17%`) location at `96.08%` precision (`12` FP).
+- **`svx early` v11**: **`450 / 1784` (`25.22%`)** strict at **`92.00%`** precision (`36` FP, **+176 strict TPs** and **+0.99 pp higher combined strict precision** than Manta, beating Manta on strict precision on *both* `chr20` and held-out `chr19`); **`586 / 1790` (`32.74%`)** location at `94.95%` precision (`26` FP, **+225 location TPs**).
 
 ## Next Avenues of Research
 
