@@ -134,15 +134,18 @@ enum Command {
         sample: String,
         #[arg(long, default_value_t = 8)]
         threads: usize,
-        #[arg(long, default_value_t = 380.0)]
+        /// Median insert size (0 = auto-estimate from BAM).
+        #[arg(long, default_value_t = 0.0)]
         insert_median: f64,
-        #[arg(long, default_value_t = 165.0)]
+        /// Insert size standard deviation (0 = auto-estimate from BAM).
+        #[arg(long, default_value_t = 0.0)]
         insert_sigma: f64,
-        #[arg(long, default_value_t = 151)]
+        /// Read length in bp (0 = auto-estimate from BAM).
+        #[arg(long, default_value_t = 0)]
         read_length: i64,
         #[arg(long, default_value_t = 50)]
         min_len: i64,
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 3)]
         min_support: usize,
         #[arg(long, default_value_t = 0.25)]
         min_allele_fraction: f64,

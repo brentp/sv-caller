@@ -3527,6 +3527,7 @@ fn verify_cluster(
     aligned_contigs: &[AlignedContig],
     candidates: &[CandidateEvent],
     cfg: &EarlyConfig,
+    est_median_depth: f64,
     costs: &[f64; 256],
 ) -> Vec<Call> {
     if candidates.is_empty() {
@@ -3885,10 +3886,13 @@ fn verify_cluster(
                                         // base-level depth drop (DR >= 0.65) is a repeat-alignment
                                         // or repeat-expansion copy jump.
                                         let mut no_clip_flat = false;
+                                        let af_est = alt_frags.len() as f64
+                                            / (alt_frags.len() + ref_frags.len()).max(1) as f64;
                                         if cand.svlen <= -70
                                             && cand.svlen > -400
                                             && gt_hap != (1, 1)
                                             && !ref_frags.is_empty()
+                                            && af_est >= 0.25
                                             && sv_clip_frags.is_empty()
                                         {
                                             let ds = cand.start;
@@ -3914,7 +3918,9 @@ fn verify_cluster(
                                             }
                                             let in_d = in_b as f64 / (de - ds).max(1) as f64;
                                             let fl_d = (fl_b + fr_b) as f64 / 600.0;
-                                            if fl_d >= 5.0 && in_d / fl_d >= 0.65 {
+                                            if fl_d >= (0.20 * est_median_depth).max(3.0)
+                                                && in_d / fl_d >= 0.65
+                                            {
                                                 no_clip_flat = true;
                                             }
                                         }
@@ -4142,8 +4148,10 @@ fn verify_cluster(
                     }
                 }
             }
-            if left_frags.len() < 3
-                || right_frags.len() < 3
+            let min_side =
+                ((0.5 * cfg.min_support_fraction * est_median_depth).floor() as usize).max(2);
+            if left_frags.len() < min_side
+                || right_frags.len() < min_side
                 || left_hq.is_empty()
                 || right_hq.is_empty()
             {
@@ -4156,7 +4164,8 @@ fn verify_cluster(
             } else {
                 brk_frags.len()
             };
-            if sup.len() * 8 < brk_n {
+            let min_brk_frac = (cfg.min_allele_fraction * 0.5).clamp(0.02, 0.125);
+            if (sup.len() as f64) < min_brk_frac * (brk_n as f64) {
                 continue;
             }
             let mut call = Call::new(tid, cand.start, cand.end, None, 0);
@@ -4287,6 +4296,7 @@ fn process_chunk(
     chunk_end: i64,
     contig_len: i64,
     cfg: &EarlyConfig,
+    est_median_depth: f64,
     stats: &TileStats,
 ) -> std::io::Result<ChunkOut> {
     let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(bam_path)?;
@@ -4540,12 +4550,16 @@ fn process_chunk(
         stats.tiles_active.fetch_add(1, Ordering::Relaxed);
         let approx_depth = (asm_reads.iter().map(|r| r.seq.len()).sum::<usize>() as f64)
             / ((hi - lo).max(1) as f64);
-        if approx_depth > 200.0 {
+        if approx_depth > (6.0 * est_median_depth).max(200.0) {
             t_start += TILE_STEP;
             continue;
         }
         let ref_index = build_ref_seed_index(&local_ref);
-        let min_solid = if approx_depth > 55.0 { 3 } else { 2 };
+        let min_solid = if approx_depth > (1.8 * est_median_depth).max(55.0) {
+            3
+        } else {
+            2
+        };
         let (contigs, hub_contigs, cycle_contigs) =
             assemble_tile(&asm_reads, min_solid, &local_ref, &ref_index, stats);
         if contigs.is_empty() && hub_contigs.is_empty() && cycle_contigs.is_empty() {
@@ -4654,6 +4668,7 @@ fn process_chunk(
                     &aligned_contigs,
                     &cluster,
                     cfg,
+                    est_median_depth,
                     &costs,
                 ));
             }
@@ -4682,7 +4697,88 @@ fn parse_region(spec: &str, contig_len: i64) -> (String, i64, i64) {
     (spec.to_owned(), 0, contig_len)
 }
 
-pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
+/// Quickly sample up to 24 evenly-spaced 4 kb windows across `[reg_start, reg_end)` to estimate
+/// chromosome/region median depth, insert-size distribution, and read length before assembly.
+fn sample_bam_stats(
+    reader: &mut bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>,
+    header: &noodles_sam::Header,
+    chrom: &str,
+    reg_start: i64,
+    reg_end: i64,
+) -> std::io::Result<(f64, Option<(f64, f64)>, Option<i64>)> {
+    let span = (reg_end - reg_start).max(1);
+    let win_len = 4_000i64.min(span);
+    let n_wins = if span <= win_len { 1 } else { 24.min((span / win_len) as usize) };
+    let mut depths: Vec<f64> = Vec::with_capacity(n_wins);
+    let mut tlens: Vec<i64> = Vec::new();
+    let mut rlens: Vec<i64> = Vec::new();
+    for wi in 0..n_wins {
+        let ws = if n_wins == 1 {
+            reg_start
+        } else {
+            reg_start + ((span - win_len) * wi as i64) / (n_wins as i64 - 1)
+        };
+        let we = (ws + win_len).min(reg_end);
+        let region: noodles_core::Region = format!("{chrom}:{}-{}", ws + 1, we)
+            .parse()
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let mut bases = 0usize;
+        for rec in reader.query(header, &region)?.records() {
+            let rec = rec?;
+            let flags = u16::from(rec.flags());
+            if flags & (scan::UNMAPPED | scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
+                continue;
+            }
+            let rlen = rec.sequence().len();
+            bases += rlen;
+            if rlens.len() < 4096 {
+                rlens.push(rlen as i64);
+            }
+            let mapq = rec.mapping_quality().map_or(255, u8::from);
+            if mapq >= 20
+                && flags & scan::PAIRED != 0
+                && flags & scan::REVERSE == 0
+                && flags & scan::MATE_REVERSE != 0
+                && tlens.len() < 4096
+            {
+                let tl = i64::from(rec.template_length());
+                if (50..=2_000).contains(&tl) {
+                    tlens.push(tl);
+                }
+            }
+        }
+        let d = bases as f64 / (we - ws).max(1) as f64;
+        if d >= 0.5 {
+            depths.push(d);
+        }
+    }
+    depths.sort_by(f64::total_cmp);
+    let est_depth = if depths.is_empty() {
+        30.0
+    } else {
+        depths[depths.len() / 2]
+    };
+    let est_insert = if tlens.len() >= 100 {
+        tlens.sort_unstable();
+        let med = tlens[tlens.len() / 2] as f64;
+        let mut devs: Vec<f64> = tlens.iter().map(|&t| (t as f64 - med).abs()).collect();
+        devs.sort_by(f64::total_cmp);
+        let mad = devs[devs.len() / 2];
+        let sigma = (1.4826 * mad).max(25.0);
+        Some((med, sigma))
+    } else {
+        None
+    };
+    let est_rlen = if !rlens.is_empty() {
+        rlens.sort_unstable();
+        Some(rlens[rlens.len() / 2])
+    } else {
+        None
+    };
+    Ok((est_depth, est_insert, est_rlen))
+}
+
+pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
     let started = Instant::now();
     let fasta = Fasta::open(&cfg.reference)?;
     let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(&cfg.bam)?;
@@ -4700,6 +4796,17 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         .map(|(i, (_, l))| (i, *l as i64))
         .ok_or_else(|| std::io::Error::other(format!("contig not found in BAM: {target_chrom}")))?;
     let (chrom, reg_start, reg_end) = parse_region(&cfg.region, contig_len);
+    let (est_median_depth, est_insert, est_rlen) =
+        sample_bam_stats(&mut reader, &header, &chrom, reg_start, reg_end)?;
+    if cfg.insert_median <= 0.0 {
+        cfg.insert_median = est_insert.map_or(380.0, |(m, _)| m);
+    }
+    if cfg.insert_sigma <= 0.0 {
+        cfg.insert_sigma = est_insert.map_or(165.0, |(_, s)| s);
+    }
+    if cfg.read_length <= 0 {
+        cfg.read_length = est_rlen.unwrap_or(151);
+    }
 
     let mut chunks: Vec<(i64, i64)> = Vec::new();
     let mut s = reg_start;
@@ -4723,7 +4830,16 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
                 }
                 let (cs, ce) = chunks[idx];
                 let res = process_chunk(
-                    &cfg.bam, &fasta, &chrom, tid, cs, ce, contig_len, &cfg, &stats,
+                    &cfg.bam,
+                    &fasta,
+                    &chrom,
+                    tid,
+                    cs,
+                    ce,
+                    contig_len,
+                    &cfg,
+                    est_median_depth,
+                    &stats,
                 );
                 results.lock().unwrap().push(res);
             });
@@ -4842,105 +4958,21 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     call::finish(&mut dedup_calls, &ev, &chrom, &fasta, &call_params);
 
     // Exempt verified unknown-length <INS> calls (svlen == 0, alt == None) from `Small`, and
-    // exempt strongly-supported assembled calls (`SUP >= 6`) whose every base is covered by at
-    // least 1 closely-fitting read (`BRIDGE >= 1`) from `Unbridged` (0-coverage gaps remain filtered).
+    // exempt depth-scaled supported assembled calls whose every base is covered by at least 1
+    // closely-fitting read (`BRIDGE >= 1`) from `Unbridged` (0-coverage gaps remain filtered).
+    let eff_min_sup = call::min_support(&ev, &call_params);
     for c in &mut dedup_calls {
         if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
             c.filters.retain(|&f| f != "Small");
         }
-        if c.assembled && c.frags.len() >= 6 && c.bridge.is_some_and(|b| b >= 1) {
+        if c.assembled && c.frags.len() >= eff_min_sup.max(4) && c.bridge.is_some_and(|b| b >= 1) {
             c.filters.retain(|&f| f != "Unbridged");
-        }
-    }
-
-    // Homozygous / zero-ref deletion depth guard, complex TR replacement guard, and low-GQ guard:
-    // - A genuine 1/1 (or 0-ref-read) deletion >= 200 bp has near-zero depth, never >= 0.60 of flanks.
-    // - A tandem-repeat SV with >= 40 bp complex REF+ALT replacement is an unaligned repeat shift.
-    // - Low genotype quality (GQ < 18) outside large (> 1 kb) depth-supported deletions.
-    for c in &mut dedup_calls {
-        if !c.filters.is_empty() {
-            continue;
-        }
-        if c.kind == Kind::Del
-            && (c.gt == (1, 1) || c.ref_reads == 0)
-            && -c.svlen >= 200
-            && c.depth_ratio.is_some_and(|r| r >= 0.60)
-        {
-            c.filters.push("FlatDepth");
-        }
-        // A tandem-repeat deletion >= 250 bp must show at least a modest depth drop (< 0.78);
-        // flat/elevated depth in a >= 250 bp TR deletion signals a repeat expansion copy jump.
-        if c.filters.is_empty()
-            && c.kind == Kind::Del
-            && c.tr
-            && -c.svlen >= 250
-            && c.depth_ratio.is_some_and(|r| r >= 0.78)
-        {
-            c.filters.push("FlatDepth");
-        }
-        // A tandem-repeat deletion >= 1.5 kb without any spanning discordant pairs is a repeat
-        // copy jump rather than a genuine kilobase deletion.
-        if c.filters.is_empty()
-            && c.kind == Kind::Del
-            && c.tr
-            && -c.svlen >= 1_500
-            && c.pairs == 0
-        {
-            c.filters.push("RepeatShift");
-        }
-        // A split-overhang tandem duplication >= 300 bp must show elevated copy-number depth
-        // inside [start, start + svlen) relative to flanking bins (DR >= 1.20; het expects 1.5x).
-        if c.filters.is_empty()
-            && c.kind == Kind::Ins
-            && c.assembled
-            && c.gap_reads == 0
-            && c.split_reads > 0
-            && c.svlen >= 300
-        {
-            let mean_bin = |a: i64, b: i64| -> f64 {
-                let lo = (a.max(0) / BIN) as usize;
-                let hi = ((b.max(a) / BIN) as usize).min(ev.depth.len());
-                if hi <= lo {
-                    return 0.0;
-                }
-                let s: u64 = ev.depth[lo..hi].iter().map(|&v| u64::from(v)).sum();
-                s as f64 / (hi - lo) as f64
-            };
-            let dup_end = c.start + c.svlen;
-            let inside = mean_bin(c.start, dup_end);
-            let fl_l = mean_bin(c.start - 800, c.start - 200);
-            let fl_r = mean_bin(dup_end + 200, dup_end + 800);
-            let flank = 0.5 * (fl_l + fl_r);
-            if flank > 0.0 && inside / flank < 1.20 {
-                c.filters.push("FlatDepth");
-            }
-        }
-        if c.tr
-            && c.alt
-                .as_ref()
-                .is_some_and(|a| a.len().min((c.end - c.start).max(0) as usize) >= 40)
-        {
-            c.filters.push("RepeatShift");
-        }
-        let large_del_depth = c.kind == Kind::Del
-            && -c.svlen >= 1_000
-            && c.depth_ratio.is_some_and(|r| r < 0.65);
-        // Filter low GQ (< 18) only when it reflects 0/0-vs-0/1 uncertainty: exempt large
-        // depth-supported deletions, zero-ref homozygous calls (e.g. 6 alt / 0 ref -> GQ 17.3,
-        // QUAL 91), and strong unknown-length <INS> calls with 0/1-vs-1/1 binomial GQ ambiguity.
-        let strong_hom_or_unk = c.qual >= 40.0
-            && ((c.gt == (1, 1) && c.ref_reads == 0)
-                || (c.kind == Kind::Ins
-                    && c.alt.is_none()
-                    && c.svlen == 0
-                    && c.frags.len() as u32 >= c.ref_reads));
-        if c.gq < 18.0 && !large_del_depth && !strong_hom_or_unk {
-            c.filters.push("LowQual");
         }
     }
 
     // Opposite-sign cancelling tandem-repeat pair guard: two separate contigs in the same repeat
     // misaligned with roughly equal DEL and INS within 450 bp cancel out to a small net change.
+    // Run before FlatDepth so a FlatDepth-filtered partner still cancels its mirror call.
     dedup_calls.sort_by_key(|c| (c.start, c.end));
     let mut mark_shift = vec![false; dedup_calls.len()];
     for i in 0..dedup_calls.len() {
@@ -4971,6 +5003,86 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         }
     }
 
+    // Relative-depth and quality guards (all depth-ratio checks are conditioned on germline-like
+    // allele fraction >= 0.25 so low-VAF somatic calls are not falsely rejected for flat depth):
+    for c in &mut dedup_calls {
+        if !c.filters.is_empty() {
+            continue;
+        }
+        let af = c.frags.len() as f64 / (c.frags.len() + c.ref_reads as usize).max(1) as f64;
+        if c.kind == Kind::Del
+            && (c.gt == (1, 1) || c.ref_reads == 0)
+            && -c.svlen >= 200
+            && c.depth_ratio.is_some_and(|r| r >= 0.60)
+        {
+            c.filters.push("FlatDepth");
+        }
+        // A germline-like tandem-repeat deletion >= 250 bp must show at least a modest depth drop
+        // (< 0.78); flat/elevated depth signals a repeat expansion copy jump.
+        if c.filters.is_empty()
+            && c.kind == Kind::Del
+            && c.tr
+            && af >= 0.25
+            && -c.svlen >= 250
+            && c.depth_ratio.is_some_and(|r| r >= 0.78)
+        {
+            c.filters.push("FlatDepth");
+        }
+        // A tandem-repeat deletion >= 1.5 kb without any spanning discordant pairs is a repeat
+        // copy jump rather than a genuine kilobase deletion.
+        if c.filters.is_empty()
+            && c.kind == Kind::Del
+            && c.tr
+            && -c.svlen >= 1_500
+            && c.pairs == 0
+        {
+            c.filters.push("RepeatShift");
+        }
+        // A germline-like split-overhang tandem duplication >= 300 bp must show elevated
+        // copy-number depth inside [start, start + svlen) relative to flanking bins (DR >= 1.20).
+        if c.filters.is_empty()
+            && c.kind == Kind::Ins
+            && c.assembled
+            && c.gap_reads == 0
+            && c.split_reads > 0
+            && af >= 0.25
+            && c.svlen >= 300
+        {
+            let mean_bin = |a: i64, b: i64| -> f64 {
+                let lo = (a.max(0) / BIN) as usize;
+                let hi = ((b.max(a) / BIN) as usize).min(ev.depth.len());
+                if hi <= lo {
+                    return 0.0;
+                }
+                let s: u64 = ev.depth[lo..hi].iter().map(|&v| u64::from(v)).sum();
+                s as f64 / (hi - lo) as f64
+            };
+            let dup_end = c.start + c.svlen;
+            let inside = mean_bin(c.start, dup_end);
+            let fl_l = mean_bin(c.start - 800, c.start - 200);
+            let fl_r = mean_bin(dup_end + 200, dup_end + 800);
+            let flank = 0.5 * (fl_l + fl_r);
+            if flank > 0.0 && inside / flank < 1.20 {
+                c.filters.push("FlatDepth");
+            }
+        }
+        if c.tr
+            && c.alt
+                .as_ref()
+                .is_some_and(|a| a.len().min((c.end - c.start).max(0) as usize) >= 40)
+        {
+            c.filters.push("RepeatShift");
+        }
+        let large_del_depth = c.kind == Kind::Del
+            && -c.svlen >= 1_000
+            && c.depth_ratio.is_some_and(|r| r < 0.65);
+        // Filter low GQ (< 18) only when QUAL is also marginal (< 30, genuine 0/0-vs-0/1
+        // uncertainty), never when QUAL >= 30 (which only reflects 0/1-vs-1/1 zygosity ties).
+        if c.gq < 18.0 && c.qual < 30.0 && !large_del_depth {
+            c.filters.push("LowQual");
+        }
+    }
+
     // Supplement with built-in MEI calling (Alu/L1/SVA/HERVK) + pair-only long deletions (>= 1 kb).
     let mei_lib = mei::Library::human();
     let mut direct_calls = mei::calls(tid, &chrom, &ev, &mei_lib, &fasta, false, None);
@@ -4981,13 +5093,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         if d.kind == Kind::Ins && d.alt.is_none() && d.svlen == 0 {
             d.filters.retain(|&f| f != "Small");
         }
-        let strong_hom_or_unk = d.qual >= 40.0
-            && ((d.gt == (1, 1) && d.ref_reads == 0)
-                || (d.kind == Kind::Ins
-                    && d.alt.is_none()
-                    && d.svlen == 0
-                    && d.frags.len() as u32 >= d.ref_reads));
-        if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 && !strong_hom_or_unk {
+        if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 && d.qual < 30.0 {
             d.filters.push("LowQual");
         }
         // Sub-kilobase pair-only (IMPRECISE) deletions lack split/assembly confirmation and sit
@@ -5066,11 +5172,14 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     let pairs_seen = stats.pairs_seen.load(Ordering::Relaxed);
     let pairs_merged = stats.pairs_merged.load(Ordering::Relaxed);
     eprintln!(
-        "[{:>6.1}s] early {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), wrote {} calls ({} PASS)",
+        "[{:>6.1}s] early {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), wrote {} calls ({} PASS)",
         started.elapsed().as_secs_f64(),
         reg_start + 1,
         reg_end,
         ev.median_depth(),
+        cfg.insert_median,
+        cfg.insert_sigma,
+        cfg.read_length,
         stats.tiles_active.load(Ordering::Relaxed),
         stats.tiles_total.load(Ordering::Relaxed),
         stats.tiles_fast_ref.load(Ordering::Relaxed),
