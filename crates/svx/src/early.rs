@@ -140,6 +140,7 @@ struct AlignedContig {
 
 #[derive(Clone)]
 struct Overhang {
+    contig_id: u32,
     right: bool,
     brk: i64,
     seq: Vec<u8>,
@@ -1894,6 +1895,61 @@ fn extract_hub_overhang_contigs(unitigs: &[Unitig], k: usize) -> Vec<(Vec<u8>, f
     out
 }
 
+/// Extract novel hub-to-hub junction contigs inside SCC cycles (e.g. tandem-duplication back-edges
+/// `D -> D` or `D -> J -> D` where `D` is marked as a `repeat_hub` by Tarjan SCC and therefore
+/// skipped by `extract_contigs`). Filtered immediately by `!is_exact_substring(local_ref)` so
+/// ordinary reference repeat transitions are discarded in O(1); used strictly for tandem
+/// duplication detection (`split_search_overhang` with `dup_span.is_some()`), never for deletions.
+fn extract_hub_cycle_contigs(
+    unitigs: &[Unitig],
+    k: usize,
+    local_ref: &[u8],
+    ref_index: &FxHashMap<&[u8], Vec<u32>>,
+) -> Vec<(Vec<u8>, f32)> {
+    let ovl = k - 1;
+    let hubs = repeat_hubs(unitigs);
+    let mut out: Vec<(Vec<u8>, f32)> = Vec::new();
+    for (i, u) in unitigs.iter().enumerate() {
+        if !hubs[i] || u.mean_cov < 2.5 || u.seq.len() <= ovl {
+            continue;
+        }
+        let take_u = u.seq.len().min(250);
+        let u_tail = &u.seq[u.seq.len() - take_u..];
+        for &v in &u.out_edges {
+            if !hubs[v] || unitigs[v].mean_cov < 2.5 || unitigs[v].seq.len() <= ovl {
+                continue;
+            }
+            let v_ext = (unitigs[v].seq.len() - ovl).min(250);
+            let mut seq = Vec::with_capacity(u_tail.len() + v_ext);
+            seq.extend_from_slice(u_tail);
+            seq.extend_from_slice(&unitigs[v].seq[ovl..ovl + v_ext]);
+            let cov = u.mean_cov.min(unitigs[v].mean_cov);
+            if seq.len() >= 110 && !is_exact_substring(&seq, local_ref, ref_index) {
+                out.push((seq, cov));
+            }
+            // If `v` is a short junction bridge (e.g. micro-insertion/SNP at dup breakpoint),
+            // take one more step `u -> v -> w` inside the SCC.
+            if v != i && v_ext < 60 {
+                for &w in &unitigs[v].out_edges {
+                    if !hubs[w] || unitigs[w].mean_cov < 2.5 || unitigs[w].seq.len() <= ovl {
+                        continue;
+                    }
+                    let w_ext = (unitigs[w].seq.len() - ovl).min(250);
+                    let mut seq2 = Vec::with_capacity(u_tail.len() + v_ext + w_ext);
+                    seq2.extend_from_slice(u_tail);
+                    seq2.extend_from_slice(&unitigs[v].seq[ovl..ovl + v_ext]);
+                    seq2.extend_from_slice(&unitigs[w].seq[ovl..ovl + w_ext]);
+                    let cov2 = cov.min(unitigs[w].mean_cov);
+                    if seq2.len() >= 110 && !is_exact_substring(&seq2, local_ref, ref_index) {
+                        out.push((seq2, cov2));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Fast O(1)-amortized check whether `needle` occurs verbatim in `haystack` using `seed_index`.
 fn is_exact_substring(
     needle: &[u8],
@@ -1979,9 +2035,9 @@ fn assemble_tile(
     local_ref: &[u8],
     ref_index: &FxHashMap<&[u8], Vec<u32>>,
     stats: &TileStats,
-) -> (Vec<(Vec<u8>, f32)>, Vec<(Vec<u8>, f32)>) {
+) -> (Vec<(Vec<u8>, f32)>, Vec<(Vec<u8>, f32)>, Vec<(Vec<u8>, f32)>) {
     if reads.len() < 4 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let (ec_seqs, fixes) = error_correct_reads(reads, min_solid);
     if fixes > 0 {
@@ -1992,6 +2048,7 @@ fn assemble_tile(
     let mut prev_seqs: Vec<Vec<u8>> = Vec::new();
     let mut all_contigs: Vec<(Vec<u8>, f32)> = Vec::new();
     let mut hub_contigs: Vec<(Vec<u8>, f32)> = Vec::new();
+    let mut cycle_contigs: Vec<(Vec<u8>, f32)> = Vec::new();
     let mut last_k = 0usize;
     let mut last_unitigs: Vec<Unitig> = Vec::new();
     let mut read_idx: Option<ReadIndex<'_>> = None;
@@ -2032,7 +2089,7 @@ fn assemble_tile(
             }
             if is_simple_ref_or_snp {
                 stats.tiles_fast_ref.fetch_add(1, Ordering::Relaxed);
-                return (Vec::new(), Vec::new());
+                return (Vec::new(), Vec::new(), Vec::new());
             }
         }
 
@@ -2109,6 +2166,7 @@ fn assemble_tile(
         if k == 61 || k == 95 {
             all_contigs.extend(extract_contigs(&unitigs, k, 350, &ec_seqs, &mut read_idx));
             hub_contigs.extend(extract_hub_overhang_contigs(&unitigs, k));
+            cycle_contigs.extend(extract_hub_cycle_contigs(&unitigs, k, local_ref, ref_index));
         }
         prev_seqs = next_prev;
         last_unitigs = unitigs;
@@ -2117,6 +2175,7 @@ fn assemble_tile(
     if last_k > 0 && last_k != 61 && last_k != 95 {
         all_contigs.extend(extract_contigs(&last_unitigs, last_k, 400, &ec_seqs, &mut read_idx));
         hub_contigs.extend(extract_hub_overhang_contigs(&last_unitigs, last_k));
+        cycle_contigs.extend(extract_hub_cycle_contigs(&last_unitigs, last_k, local_ref, ref_index));
     }
     all_contigs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut deduped: Vec<(Vec<u8>, f32)> = Vec::new();
@@ -2130,7 +2189,9 @@ fn assemble_tile(
     }
     hub_contigs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
     hub_contigs.dedup_by(|a, b| a.0 == b.0);
-    (deduped, hub_contigs)
+    cycle_contigs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+    cycle_contigs.dedup_by(|a, b| a.0 == b.0);
+    (deduped, hub_contigs, cycle_contigs)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2389,6 +2450,7 @@ fn align_contig_from_chain(
     reference: &[u8],
     ref_start: i64,
     chain: &[Anchor],
+    contig_id: u32,
     overhangs: &mut Vec<Overhang>,
 ) -> Option<AlignedContig> {
     if chain.is_empty() {
@@ -2405,9 +2467,16 @@ fn align_contig_from_chain(
     let r_lo = first.r;
     let r_hi = last.r + last.len;
 
-    if q_lo >= 25 && aligned_bases >= 55 {
+    // A floating middle-aligned island with >= 50 bp unaligned on BOTH ends AND < 50% of the
+    // contig aligned is a paralogous/chimeric contig and must not emit overhangs.
+    let left_oh_len = q_lo;
+    let right_oh_len = contig.len().saturating_sub(q_hi);
+    let floating_island =
+        left_oh_len >= 50 && right_oh_len >= 50 && aligned_bases * 2 < contig.len();
+    if left_oh_len >= 25 && !floating_island && aligned_bases >= 55 {
         let flank_hi = (q_lo + 250).min(q_hi);
         overhangs.push(Overhang {
+            contig_id,
             right: false,
             brk: ref_start + r_lo as i64,
             seq: contig[..q_lo].to_vec(),
@@ -2415,9 +2484,10 @@ fn align_contig_from_chain(
             cov,
         });
     }
-    if contig.len().saturating_sub(q_hi) >= 25 && aligned_bases >= 55 {
+    if right_oh_len >= 25 && !floating_island && aligned_bases >= 55 {
         let flank_lo = q_hi.saturating_sub(250).max(q_lo);
         overhangs.push(Overhang {
+            contig_id,
             right: true,
             brk: ref_start + r_hi as i64,
             seq: contig[q_hi..].to_vec(),
@@ -2815,6 +2885,45 @@ fn split_search_overhang(
     }
 }
 
+/// Check whether `[ds, de)` already has an adjacent tandem copy immediately upstream or
+/// downstream in reference (>= 50% shared 15-mers). Inside an existing multi-copy VNTR, a single
+/// unit-boundary junction cannot distinguish a 1-copy duplication from a multi-copy expansion or a
+/// copy-specific SNP, so SCC cycle duplications are restricted to non-tandem spans.
+fn is_adjacent_tandem_copy(contig_name: &str, fasta: &Fasta, ds: i64, de: i64) -> bool {
+    let dup_len = de - ds;
+    if dup_len < 15 {
+        return false;
+    }
+    let lo = (ds - dup_len - 20).max(0);
+    let hi = de + dup_len + 20;
+    let win = fasta.fetch(contig_name, lo, hi);
+    let s = (ds - lo) as usize;
+    let e = (de - lo).min(win.len() as i64) as usize;
+    if e < s + 15 {
+        return false;
+    }
+    const K: usize = 15;
+    let mut span_kmers: FxHashSet<&[u8]> = FxHashSet::default();
+    for w in win[s..e].windows(K) {
+        span_kmers.insert(w);
+    }
+    if span_kmers.is_empty() {
+        return false;
+    }
+    let shared_pct = |side: &[u8]| -> usize {
+        let mut seen: FxHashSet<&[u8]> = FxHashSet::default();
+        for w in side.windows(K) {
+            if span_kmers.contains(w) {
+                seen.insert(w);
+            }
+        }
+        seen.len() * 100 / span_kmers.len()
+    };
+    let up = &win[..(s + 20).min(win.len())];
+    let dn = &win[e.saturating_sub(20)..];
+    shared_pct(up) >= 50 || shared_pct(dn) >= 50
+}
+
 fn stitch_overhangs(
     overhangs: &[Overhang],
     hub_overhangs: &[Overhang],
@@ -2842,7 +2951,7 @@ fn stitch_overhangs(
 
     for (ri, &(_, r)) in rights.iter().enumerate() {
         for (li, &(_, l)) in lefts.iter().enumerate() {
-            if used_l[li] {
+            if used_l[li] || l.contig_id == r.contig_id {
                 continue;
             }
             let diff = l.brk - r.brk;
@@ -3058,7 +3167,7 @@ fn stitch_overhangs(
             let mut best_li: Option<usize> = None;
             let mut best_key: (bool, usize) = (false, 0);
             for (li, l) in all_lefts.iter().enumerate() {
-                if used_ul[li] {
+                if used_ul[li] || l.contig_id == r.contig_id {
                     continue;
                 }
                 if r.seq.len().max(l.seq.len()) < 40 {
@@ -4437,8 +4546,9 @@ fn process_chunk(
         }
         let ref_index = build_ref_seed_index(&local_ref);
         let min_solid = if approx_depth > 55.0 { 3 } else { 2 };
-        let (contigs, hub_contigs) = assemble_tile(&asm_reads, min_solid, &local_ref, &ref_index, stats);
-        if contigs.is_empty() && hub_contigs.is_empty() {
+        let (contigs, hub_contigs, cycle_contigs) =
+            assemble_tile(&asm_reads, min_solid, &local_ref, &ref_index, stats);
+        if contigs.is_empty() && hub_contigs.is_empty() && cycle_contigs.is_empty() {
             t_start += TILE_STEP;
             continue;
         }
@@ -4447,13 +4557,16 @@ fn process_chunk(
         let mut candidates: Vec<CandidateEvent> = Vec::new();
         let mut overhangs: Vec<Overhang> = Vec::new();
 
+        let mut next_cid = 1u32;
         for (cseq, cov) in &contigs {
             if is_exact_substring(cseq, &local_ref, &ref_index) {
                 continue;
             }
             stats.contigs_nonref.fetch_add(1, Ordering::Relaxed);
             let chain = chain_contig(cseq, &local_ref, &ref_index);
-            if let Some(ac) = align_contig_from_chain(cseq, *cov, &local_ref, ref_lo, &chain, &mut overhangs) {
+            let cid = next_cid;
+            next_cid += 1;
+            if let Some(ac) = align_contig_from_chain(cseq, *cov, &local_ref, ref_lo, &chain, cid, &mut overhangs) {
                 for (ev, _, _) in &ac.events {
                     candidates.push(ev.clone());
                 }
@@ -4467,8 +4580,17 @@ fn process_chunk(
                     continue;
                 }
                 let chain = chain_contig(cseq, &local_ref, &ref_index);
-                let _ = align_contig_from_chain(cseq, *cov, &local_ref, ref_lo, &chain, &mut hub_overhangs);
+                let cid = next_cid;
+                next_cid += 1;
+                let _ = align_contig_from_chain(cseq, *cov, &local_ref, ref_lo, &chain, cid, &mut hub_overhangs);
             }
+        }
+        let mut cycle_overhangs: Vec<Overhang> = Vec::new();
+        for (cseq, cov) in &cycle_contigs {
+            let chain = chain_contig(cseq, &local_ref, &ref_index);
+            let cid = next_cid;
+            next_cid += 1;
+            let _ = align_contig_from_chain(cseq, *cov, &local_ref, ref_lo, &chain, cid, &mut cycle_overhangs);
         }
         let mut oh_consumed = vec![false; overhangs.len()];
         for (oi, oh) in overhangs.iter().enumerate() {
@@ -4479,6 +4601,15 @@ fn process_chunk(
                     stats.split_del_candidates.fetch_add(1, Ordering::Relaxed);
                 }
                 oh_consumed[oi] = true;
+                candidates.push(ev);
+            }
+        }
+        for oh in &cycle_overhangs {
+            if let Some(ev) = split_search_overhang(oh, contig_name, fasta)
+                && let Some((ds, de)) = ev.dup_span
+                && !is_adjacent_tandem_copy(contig_name, fasta, ds, de)
+            {
+                stats.split_dup_candidates.fetch_add(1, Ordering::Relaxed);
                 candidates.push(ev);
             }
         }
@@ -5055,12 +5186,12 @@ mod tests {
         let mut reads = tile_reads(&reference, 1);
         reads.extend(tile_reads(&del_hap, 10_000));
         let stats = TileStats::default();
-        let (contigs, _) = assemble_tile(&reads, 2, &reference, &idx, &stats);
+        let (contigs, _, _) = assemble_tile(&reads, 2, &reference, &idx, &stats);
         let mut evs = Vec::new();
         let mut ohs = Vec::new();
         for (c, cov) in &contigs {
             let chain = chain_contig(c, &reference, &idx);
-            if let Some(ac) = align_contig_from_chain(c, *cov, &reference, 0, &chain, &mut ohs) {
+            if let Some(ac) = align_contig_from_chain(c, *cov, &reference, 0, &chain, 1, &mut ohs) {
                 evs.extend(ac.events.into_iter().map(|(e, _, _)| e));
             }
         }
@@ -5071,12 +5202,12 @@ mod tests {
 
         let mut reads = tile_reads(&reference, 1);
         reads.extend(tile_reads(&ins_hap, 20_000));
-        let (contigs, _) = assemble_tile(&reads, 2, &reference, &idx, &stats);
+        let (contigs, _, _) = assemble_tile(&reads, 2, &reference, &idx, &stats);
         let mut evs = Vec::new();
         let mut ohs = Vec::new();
         for (c, cov) in &contigs {
             let chain = chain_contig(c, &reference, &idx);
-            if let Some(ac) = align_contig_from_chain(c, *cov, &reference, 0, &chain, &mut ohs) {
+            if let Some(ac) = align_contig_from_chain(c, *cov, &reference, 0, &chain, 1, &mut ohs) {
                 evs.extend(ac.events.into_iter().map(|(e, _, _)| e));
             }
         }
@@ -5128,12 +5259,12 @@ mod tests {
         let mut reads = tile_merged(&ref_hap, 1);
         reads.extend(tile_merged(&alt_hap, 10_000));
         let stats = TileStats::default();
-        let (contigs, _) = assemble_tile(&reads, 2, &ref_hap, &idx, &stats);
+        let (contigs, _, _) = assemble_tile(&reads, 2, &ref_hap, &idx, &stats);
         let mut evs = Vec::new();
         let mut ohs = Vec::new();
         for (c, cov) in &contigs {
             let chain = chain_contig(c, &ref_hap, &idx);
-            if let Some(ac) = align_contig_from_chain(c, *cov, &ref_hap, 0, &chain, &mut ohs) {
+            if let Some(ac) = align_contig_from_chain(c, *cov, &ref_hap, 0, &chain, 1, &mut ohs) {
                 evs.extend(ac.events.into_iter().map(|(e, _, _)| e));
             }
         }
@@ -5165,7 +5296,7 @@ mod tests {
         let idx = build_ref_seed_index(&ref_hap);
         let chain = chain_contig(&alt_hap, &ref_hap, &idx);
         let mut ohs = Vec::new();
-        let ac = align_contig_from_chain(&alt_hap, 15.0, &ref_hap, 0, &chain, &mut ohs)
+        let ac = align_contig_from_chain(&alt_hap, 15.0, &ref_hap, 0, &chain, 1, &mut ohs)
             .expect("contig should align across dense repeat");
         assert!(
             ac.events.iter().any(|(e, _, _)| e.svlen == 240),
