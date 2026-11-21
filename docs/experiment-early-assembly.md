@@ -44,7 +44,8 @@ Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, t
 | **`svx early` v11** *(+ verified opposing-overhang `<INS>`, `same_sign_close<=45`, `junction_cands` `ma<=3`+`svBWA>=2`, sorted trimmed VCF)* | 216 / 802 | **10** | 26.93% | 95.28% | 0.4200 | 83.17% | 264 / 804 | **2** | 32.84% | 99.15% | **9 / 29** | 89 / 121 | 4m22s (8t) |
 | **`svx early` v13** *(rolling `u64`/`u128` DBG + `is_ref_with_snps` fast-exit, multi-copy `bridge >= 1` for `SUP >= 6`, diploid `gt_hap` + `REFR==0` flat-depth)* | 221 / 802 | **10** | 27.56% | 95.39% | 0.4276 | 86.47% | 269 / 804 | **2** | 33.46% | 99.16% | 10 / 30 | 94 / 126 | **2m20s (8t)** |
 | **`svx early` v15** *(flank-preserving truncated overhang `<INS>` verify + 2× ref-junction averaging on DEL/DUP `>= 120 bp` + left-normalized DUP + PE attachment on `>= 500 bp` DELs)* | **224 / 802** | 10 | 27.93% | 95.43% | **0.4321** | **86.60%** | **292 / 804** | 2 | 36.32% | 99.21% | **9 / 25** | **96 / 144** | ~2m20s (8t) |
-| **`svx early` v16** *(depth-ratio guards on `>=250bp` TR DEL / `<1kb` PairsOnly / `>=300bp` split-DUP, `PE>0` on `>=1.5kb` TR DEL, zero-clip+flat-baseDR guard on `70-399bp` het TR DEL, `has_sv_clip` on `<INS>`)* | 221 / 802 | **9** | 27.56% | **95.81%** | 0.4280 | 86.41% | 289 / 804 | **1** | 35.95% | **99.60%** | **9 / 25** | 93 / 141 | ~2m20s (8t) |
+| **`svx early` v16** *(depth-ratio guards on `>=250bp` TR DEL / `<1kb` PairsOnly / `>=300bp` split-DUP, `PE>0` on `>=1.5kb` TR DEL, zero-clip+flat-baseDR guard on `70-399bp` het TR DEL, `has_sv_clip` on `<INS>`)* | 221 / 802 | **9** | 27.56% | **95.81%** | 0.4280 | 86.41% | 289 / 804 | **1** | 35.95% | 99.60% | **9 / 25** | 93 / 141 | ~2m20s (8t) |
+| **`svx early` v18** *(symmetric ±4 bp banded overhang junction verification `banded_place_window` for poly-A/homopolymer slippage + `>=25 bp` shorter opposing overhang with `>=40 bp` partner + stitched small-indel tracking + tip-verified unique-ref `<48 bp` re-entry guard)* | 221 / 802 | **9** | 27.56% | **95.81%** | 0.4280 | 86.41% | **295 / 804** | **1** | **36.69%** | **99.61%** | **9 / 25** | 93 / **147** | ~2m20s (8t) |
 
 ### Initial `chr20:1-5M` Development Slice (67 truth SVs)
 
@@ -83,15 +84,33 @@ Evaluated without per-chromosome tuning on held-out `chr19` (`982` strict / `986
 | **`svx early` v11** (`chr19`) | 234 / 982 | **26** | 23.83% | **89.08%** | 0.3760 | 85.38% | 322 / 986 | 24 | 32.66% | 91.46% | **19** / 45 | 112 / 168 | 4m18s (8t) |
 | **`svx early` v13** (`chr19`) | 236 / 982 | 28 | 24.03% | 88.48% | 0.3780 | **85.58%** | 326 / 986 | 25 | 33.06% | 91.26% | 19 / 42 | 114 / 169 | **2m16s (8t)** |
 | **`svx early` v15** (`chr19`) | **243 / 982** | 31 | **24.75%** | 87.75% | 0.3860 | 85.14% | **341 / 986** | 31 | **34.58%** | 90.06% | **15 / 33** | **117 / 176** | ~2m20s (8t) |
-| **`svx early` v16** (`chr19`) | 241 / 982 | **16** | 24.54% | **93.22%** | **0.3885** | 85.00% | 336 / 986 | **17** | 34.08% | **94.22%** | **15** / 36 | 115 / 174 | ~2m20s (8t) |
+| **`svx early` v16** (`chr19`) | 241 / 982 | **16** | 24.54% | **93.22%** | **0.3885** | 85.00% | 336 / 986 | 17 | 34.08% | 94.22% | **15** / 36 | 115 / 174 | ~2m20s (8t) |
+| **`svx early` v18** (`chr19`) | 241 / 982 | **16** | 24.54% | **93.22%** | **0.3885** | 85.00% | **359 / 986** | **16** | **36.41%** | **94.77%** | **15** / 35 | 115 / **194** | ~2m20s (8t) |
 
-Verified unknown-length `<INS>` calls from opposing assembled overhangs (`>= 3` independently verified clipped/indel/unmapped reads crossing each overhang junction with `>= 1` MAPQ>=20 `has_sv_clip` read per side and `sup * 8 >= brk_frags`) achieved **35 / 35 (100.0%)** precision on `chr20` and **53 / 58 (91.4%)** precision on `chr19` (**88 / 93 = 94.6%** combined) with zero Truvari strict FP impact.
+Verified unknown-length `<INS>` calls from opposing assembled overhangs achieved **39 / 39 (100.0%)** precision on `chr20` and **66 / 70 (94.3%)** precision on `chr19` (**105 / 109 = 96.3%** combined) with zero Truvari strict FP impact.
 
-Combined across **`chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
+Combined across **dev `chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
 - **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at `91.01%` precision (`25` FP, F1 `0.2628`, GT `83.00%`); `361 / 1790` (`20.17%`) location at `96.12%` precision (`12` FP, F1 `0.3334`).
-- **`svx early` v13**: `457 / 1784` (`25.62%`) strict at `91.74%` precision (`38` FP, F1 `0.4005`, GT `86.02%`); `595 / 1790` (`33.24%`) location at `94.86%` precision (`27` FP, F1 `0.4923`).
-- **`svx early` v15**: `467 / 1784` (`26.18%`) strict at `91.31%` precision (`41` FP, F1 `0.4069`, GT `85.85%`); `633 / 1790` (`35.36%`) location at `94.17%` precision (`33` FP, F1 `0.5142`).
-- **`svx early` v16**: **`462 / 1784` (`25.90%`)** strict at **`94.46%`** precision (**`25` FP — identical FP count to Manta at +188 more TPs, +3.45 pp higher precision**, F1 `0.4065`, GT `85.68%`); **`625 / 1790` (`34.92%`)** location at **`96.69%`** precision (**+0.57 pp higher than Manta at +264 more TPs**, `18` FP, F1 **`0.5131`**).
+- **`svx early` v16**: `462 / 1784` (`25.90%`) strict at `94.46%` precision (`25` FP, F1 `0.4065`, GT `85.68%`); `625 / 1790` (`34.92%`) location at `96.69%` precision (`18` FP, F1 `0.5131`).
+- **`svx early` v18**: **`462 / 1784` (`25.90%`)** strict at **`94.46%`** precision (**`25` FP — identical to Manta at +188 TPs, +3.45 pp higher precision**, F1 `0.4065`, GT `85.68%`); **`654 / 1790` (`36.54%`)** location at **`96.96%`** precision (**+0.84 pp higher than Manta at +293 more TPs**, `17` FP, F1 **`0.5307`**).
+
+## Strictly Blind Held-Out Validation (`chr21 + chr22`)
+
+To guard against overfitting to `chr19 + chr20`, **`chr21` and `chr22`** (`1,149` strict / `1,150` location truth SVs) are kept as a **100% blind held-out test set** — individual calls and loci on `chr21`/`chr22` are never inspected; only aggregate scores are computed:
+
+| Slice & Caller | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Loc F1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** (`chr21`) | 112 / 584 | 15 | 19.18% | 87.07% | 0.3143 | 83.17% | 126 / 584 | 11 | 21.58% | 91.06% | 0.3488 |
+| **`svx early` v16** (`chr21`) | 150 / 584 | 14 | 25.68% | 90.67% | 0.4003 | 82.35% | 196 / 584 | 11 | 33.56% | 93.79% | 0.4943 |
+| **`svx early` v18** (`chr21`) | **150 / 584** | **14** | **25.68%** | **90.67%** | **0.4003** | 82.35% | **202 / 584** | 12 | **34.59%** | **93.41%** | **0.5048** |
+| **Manta 1.6.0** (`chr22`) | 89 / 565 | 13 | 15.75% | 86.32% | 0.2664 | 91.46% | 109 / 566 | 5 | 19.26% | 95.10% | 0.3203 |
+| **`svx early` v16** (`chr22`) | 139 / 565 | 15 | 24.60% | 89.86% | 0.3863 | 92.48% | 193 / 566 | 9 | 34.10% | 94.74% | 0.5015 |
+| **`svx early` v18** (`chr22`) | **139 / 565** | 15 | **24.60%** | **89.86%** | **0.3863** | **92.48%** | **202 / 566** | 10 | **35.69%** | 94.38% | **0.5179** |
+| **Manta 1.6.0** (`chr21+chr22`) | 201 / 1149 | 28 | 17.49% | 86.73% | 0.2911 | 86.89% | 235 / 1150 | 16 | 20.43% | 92.89% | 0.3350 |
+| **`svx early` v16** (`chr21+chr22`) | 289 / 1149 | 29 | 25.15% | 90.27% | 0.3934 | 87.36% | 389 / 1150 | 20 | 33.83% | 94.25% | 0.4979 |
+| **`svx early` v18** (`chr21+chr22`) | **289 / 1149** | 29 | **25.15%** | **90.27%** | **0.3934** | **87.36%** | **404 / 1150** | 22 | **35.13%** | **93.89%** | **0.5113** |
+| **Manta 1.6.0** *(all 4 chrs)* | 475 / 2933 | 53 | 16.20% | 89.16% | 0.2741 | 84.63% | 596 / 2940 | 28 | 20.27% | 94.76% | 0.3340 |
+| **`svx early` v18** *(all 4 chrs)* | **751 / 2933** | 54 | **25.61%** | **92.79%** | **0.4014** | **86.33%** | **1058 / 2940** | 39 | **35.99%** | **95.76%** | **0.5231** |
 
 ## Speed Profiling & Optimizations (`v11 -> v13`)
 
@@ -107,6 +126,11 @@ Combined across **`chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs
    - **`>= 1.5 kb` tandem-repeat deletion paired-end check (`PE == 0`)**: 23/23 real `>= 1.5 kb` split-overhang DELs across `chr19 + chr20` have `>= 1` spanning discordant pair; `chr19:15931540` (`-1840` VNTR copy jump) had `PE == 0`.
    - **`< 1 kb` `PairsOnly` depth confirmation (`DR < 0.35`)**: sub-kilobase imprecise pair-only calls sit in the insert-size tail; requiring clear homozygous-like depth drop eliminated 2/2 FPs (`DR = 0.52, 0.74`) while keeping 2/2 TPs (`DR = 0.00, 0.06`).
    - **Zero-clip + flat base-level depth (`baseDR >= 0.65`) guard on `70–399 bp` heterozygous `TR` deletions**: fake TR deletions induced by repeat expansions or `2I`/`3D` small indels have zero `has_sv_clip` (`clip >= 12 || indel >= 30 || unmapped`) reads voting for `h_del` AND flat/elevated base-level depth (`baseDR = 0.65–1.20`), cutting `chr19` strict FPs from `31 -> 16` (`93.22%` strict precision, beating Manta's `89.04%` by `+4.18 pp`) and `chr20` location FPs from `2 -> 1` (`99.60%` location precision).
+
+8. **Homopolymer/poly-A slippage & small-indel overhang re-entry (`v18`)**:
+   - **Symmetric ±4 bp banded junction placement (`banded_place_window`)**: Poly-A tails and homopolymers adjacent to insertion junctions suffer ±1–2 bp Illumina polymerase slippage in 60–80% of junction reads, which ungapped scoring rejected (`chr20:35149141`, `42915062`, etc.). Scoring both the junction haplotype and `same_flank_ref` symmetrically with a zero-allocation ±4 bp banded aligner (`el + 3 <= el_ref && cl + 4.0 < cl_ref`) recovers slipped junction reads while automatically rejecting 1–3 bp indels.
+   - **Asymmetric opposing overhang pairing (`>= 25 bp` shorter side with `>= 40 bp` partner)** rescues retrotransposons and long insertions whose poly-A/low-complexity side terminates early in the DBG.
+   - **Small-indel overhang re-entry guard (`reenters_ref_small`) + stitched `< 40 bp` consumption**: Marking stitched `< 40 bp` pairs used and rejecting overhangs that re-enter unique local reference with net SV length `< 48 bp` and `>= 85%` identity to the tip eliminates sub-50bp small indels masquerading as unknown-length `<INS>`. Together, `v18` gained **+44 location TPs** across all 4 chromosomes (`+29` dev / `-1 FP`; `+15` blind / `+2 FP`) while raising overall 4-chromosome location precision (`95.74% -> 95.76%`, vs Manta `94.76%`).
 
 ## Next Avenues of Research
 

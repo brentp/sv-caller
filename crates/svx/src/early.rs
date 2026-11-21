@@ -2067,7 +2067,7 @@ fn align_contig_from_chain(
     let r_lo = first.r;
     let r_hi = last.r + last.len;
 
-    if q_lo >= 35 && aligned_bases >= 55 {
+    if q_lo >= 25 && aligned_bases >= 55 {
         let flank_hi = (q_lo + 250).min(q_hi);
         overhangs.push(Overhang {
             right: false,
@@ -2077,7 +2077,7 @@ fn align_contig_from_chain(
             cov,
         });
     }
-    if contig.len().saturating_sub(q_hi) >= 35 && aligned_bases >= 55 {
+    if contig.len().saturating_sub(q_hi) >= 25 && aligned_bases >= 55 {
         let flank_lo = q_hi.saturating_sub(250).max(q_lo);
         overhangs.push(Overhang {
             right: true,
@@ -2549,30 +2549,100 @@ fn stitch_overhangs(
                             dup_span: None,
                             oh_pair: None,
                         });
-                        used_r[ri] = true;
-                        used_l[li] = true;
-                        break;
                     }
+                    // Always mark stitched pairs used (even if svlen < 40) so a resolved
+                    // sub-40bp small indel never falls through into unknown-length <INS>.
+                    used_r[ri] = true;
+                    used_l[li] = true;
+                    break;
                 }
             }
         }
     }
     if emit_unknown_ins {
-        // Consider all opposing assembled overhangs >= 35 bp (including cov >= 2.0 and overhangs
-        // that split_search tentatively mapped to a distant repeat copy — verify_cluster checks
-        // >= 3 non-clean-BWA reads crossing each junction, and dedup drops unknown-length <INS>
-        // whenever a resolved call passes nearby).
+        // Check if an overhang re-enters unique downstream (for right overhang) or upstream (for
+        // left overhang) local reference with net SV length < 48 bp AND stays aligned to reference
+        // (>= 85% identity) all the way to its tip. This proves a sub-50bp small indel or net
+        // deletion while never rejecting a real >= 50 bp insertion whose chain broke early at a
+        // flanking SNP (which diverges from reference into the insertion toward the tip).
+        let reenters_ref_small = |oh: &Overhang| -> bool {
+            const PROBE: usize = 18;
+            if oh.seq.len() < PROBE {
+                return false;
+            }
+            let unique_pos = |needle: &[u8]| -> Option<usize> {
+                let mut found: Option<usize> = None;
+                for (p, w) in local_ref.windows(PROBE).enumerate() {
+                    if w == needle {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(p);
+                    }
+                }
+                found
+            };
+            let mut qi = 0usize;
+            while qi + PROBE <= oh.seq.len() {
+                if let Some(rp_rel) = unique_pos(&oh.seq[qi..qi + PROBE]) {
+                    let rp = ref_start + rp_rel as i64;
+                    if oh.right {
+                        if rp >= oh.brk - 20 && rp <= oh.brk + 200 {
+                            let net_svlen = qi as i64 - (rp - oh.brk);
+                            if net_svlen < 48 {
+                                let rem = oh.seq.len() - qi;
+                                if rp_rel + rem <= local_ref.len() {
+                                    let eq = oh.seq[qi..]
+                                        .iter()
+                                        .zip(&local_ref[rp_rel..rp_rel + rem])
+                                        .filter(|(a, b)| a == b)
+                                        .count();
+                                    if eq * 100 >= rem * 85 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let rp_end = rp + PROBE as i64;
+                        if rp_end <= oh.brk + 20 && rp_end >= oh.brk - 200 {
+                            let tail_len = (oh.seq.len() - (qi + PROBE)) as i64;
+                            let net_svlen = tail_len - (oh.brk - rp_end);
+                            if net_svlen < 48 {
+                                let pref = qi + PROBE;
+                                if rp_rel + PROBE >= pref {
+                                    let r_lo = rp_rel + PROBE - pref;
+                                    let eq = oh.seq[..pref]
+                                        .iter()
+                                        .zip(&local_ref[r_lo..r_lo + pref])
+                                        .filter(|(a, b)| a == b)
+                                        .count();
+                                    if eq * 100 >= pref * 85 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                qi += 4;
+            }
+            false
+        };
+        // Consider opposing assembled overhangs (shorter >= 25 bp when partner >= 40 bp) that
+        // do not re-enter unique reference with net svlen < 48 bp.
         let all_rights: Vec<&Overhang> = overhangs
             .iter()
             .enumerate()
             .filter(|&(i, o)| {
                 o.right
-                    && o.seq.len() >= 35
+                    && o.seq.len() >= 25
                     && o.cov >= 2.2
                     && !rights
                         .iter()
                         .enumerate()
                         .any(|(ri, &(idx, _))| idx == i && used_r[ri])
+                    && !reenters_ref_small(o)
             })
             .map(|(_, o)| o)
             .collect();
@@ -2581,12 +2651,13 @@ fn stitch_overhangs(
             .enumerate()
             .filter(|&(i, o)| {
                 !o.right
-                    && o.seq.len() >= 35
+                    && o.seq.len() >= 25
                     && o.cov >= 2.2
                     && !lefts
                         .iter()
                         .enumerate()
                         .any(|(li, &(idx, _))| idx == i && used_l[li])
+                    && !reenters_ref_small(o)
             })
             .map(|(_, o)| o)
             .collect();
@@ -2601,6 +2672,9 @@ fn stitch_overhangs(
             let mut best_score = 0usize;
             for (li, l) in all_lefts.iter().enumerate() {
                 if used_ul[li] {
+                    continue;
+                }
+                if r.seq.len().max(l.seq.len()) < 40 {
                     continue;
                 }
                 let diff = l.brk - r.brk;
@@ -2714,10 +2788,74 @@ fn ungapped_place(
     best
 }
 
+/// Stack-allocated ±4 bp banded edit-distance / mismatch-cost alignment of `query` against
+/// `target` centered at `t_start`. Tolerates ±1–4 bp homopolymer / poly-A slippage near
+/// insertion junctions without heap allocations, and scores reference symmetrically so 1–3 bp
+/// indels cannot masquerade as SVs.
+fn banded_place_window(
+    query: &[u8],
+    quals: &[u8],
+    target: &[u8],
+    t_start: i64,
+    costs: &[f64; 256],
+) -> (u32, f64) {
+    const W: usize = 4;
+    const B: usize = 2 * W + 1;
+    const GAP_COST: f64 = 6.0;
+    const INF_E: u32 = 1_000_000;
+    let mut prev = [(0u32, 0.0f64); B];
+    let tlen = target.len() as i64;
+    for (i, (&qb, &qq)) in query.iter().zip(quals).enumerate() {
+        let mut cur = [(INF_E, f64::INFINITY); B];
+        let mm_c = costs[usize::from(qq)];
+        for b in 0..B {
+            let ti = t_start + i as i64 + (b as i64 - W as i64);
+            if ti >= 0 && ti < tlen {
+                let (pe, pc) = prev[b];
+                if pe < INF_E {
+                    let (se, sc) = if target[ti as usize] == qb {
+                        (0, 0.0)
+                    } else {
+                        (1, mm_c)
+                    };
+                    if pc + sc < cur[b].1 {
+                        cur[b] = (pe + se, pc + sc);
+                    }
+                }
+            }
+            // Insertion in query (consumes query[i], target stays -> band b+1 -> b).
+            if b + 1 < B && prev[b + 1].0 < INF_E {
+                let (ie, ic) = (prev[b + 1].0 + 1, prev[b + 1].1 + GAP_COST);
+                if ic < cur[b].1 {
+                    cur[b] = (ie, ic);
+                }
+            }
+        }
+        // Deletion in query (consumes target[ti], query stays -> band b-1 -> b).
+        for b in 1..B {
+            if cur[b - 1].0 < INF_E {
+                let (de, dc) = (cur[b - 1].0 + 1, cur[b - 1].1 + GAP_COST);
+                if dc < cur[b].1 {
+                    cur[b] = (de, dc);
+                }
+            }
+        }
+        prev = cur;
+    }
+    let mut best = (INF_E, f64::INFINITY);
+    for &(e, c) in &prev {
+        if c < best.1 {
+            best = (e, c);
+        }
+    }
+    best
+}
+
 /// Place a read onto a one-sided truncated overhang junction haplotype (`hap`), without
-/// penalizing read bases extending past the assembled overhang tip. Returns
-/// `(mismatches, diag, alt_cost, same_flank_ref_cost)` over the exact aligned overlap,
-/// requiring at least 15 bp aligned on both the flank side and the overhang side of `junc`.
+/// penalizing read bases extending past the assembled overhang tip. Uses fast ungapped check
+/// first and falls back to ±4 bp banded alignment to tolerate homopolymer / poly-A slippage
+/// near insertion junctions (scoring `same_flank_ref` symmetrically).
+/// Returns `(alt_edits, diag, alt_cost, ref_edits, same_flank_ref_cost)`.
 #[allow(clippy::too_many_arguments)]
 fn ungapped_place_junc(
     read: &[u8],
@@ -2729,7 +2867,7 @@ fn ungapped_place_junc(
     ref_shift: i64,
     right_truncated: bool,
     costs: &[f64; 256],
-) -> Option<(u32, i64, f64, f64)> {
+) -> Option<(u32, i64, f64, u32, f64)> {
     if read.len() < PLACE_SEED || hap.len() < PLACE_SEED {
         return None;
     }
@@ -2749,8 +2887,8 @@ fn ungapped_place_junc(
     diagonals.sort_unstable_by(|a, b| b.cmp(a));
     let rlen = read.len() as i64;
     let hlen = hap.len() as i64;
-    let mut best: Option<(u32, i64, f64, f64)> = None;
-    for &(_, d) in diagonals.iter().take(32) {
+    let mut best: Option<(u32, i64, f64, u32, f64)> = None;
+    for (rank, &(_, d)) in diagonals.iter().take(32).enumerate() {
         let ov_lo = (-d).max(0) as usize;
         let ov_hi = (hlen - d).min(rlen).max(0) as usize;
         if ov_hi <= ov_lo {
@@ -2766,7 +2904,7 @@ fn ungapped_place_junc(
         if ref_ov < 15 || oh_ov < 15 {
             continue;
         }
-        let (mut m, mut c, mut c_ref) = (0u32, 0f64, 0f64);
+        let (mut m, mut c) = (0u32, 0f64);
         for i in ov_lo..ov_hi {
             let hi = (d + i as i64) as usize;
             if hap[hi] != read[i] {
@@ -2776,13 +2914,36 @@ fn ungapped_place_junc(
                     break;
                 }
             }
-            let ri = d + i as i64 + ref_shift;
-            if ri < 0 || ri as usize >= same_flank_ref.len() || same_flank_ref[ri as usize] != read[i] {
-                c_ref += costs[usize::from(quals[i])];
-            }
         }
-        if m <= 3 && best.is_none_or(|b| c < b.2) {
-            best = Some((m, d, c, c_ref));
+        if m <= 3 {
+            let (e_ref, c_ref) = banded_place_window(
+                &read[ov_lo..ov_hi],
+                &quals[ov_lo..ov_hi],
+                same_flank_ref,
+                d + ov_lo as i64 + ref_shift,
+                costs,
+            );
+            if best.is_none_or(|b| c < b.2) {
+                best = Some((m, d, c, e_ref, c_ref));
+            }
+        } else if rank < 6 {
+            let (e_alt, c_alt) = banded_place_window(
+                &read[ov_lo..ov_hi],
+                &quals[ov_lo..ov_hi],
+                hap,
+                d + ov_lo as i64,
+                costs,
+            );
+            if e_alt <= 4 && best.is_none_or(|b| c_alt < b.2) {
+                let (e_ref, c_ref) = banded_place_window(
+                    &read[ov_lo..ov_hi],
+                    &quals[ov_lo..ov_hi],
+                    same_flank_ref,
+                    d + ov_lo as i64 + ref_shift,
+                    costs,
+                );
+                best = Some((e_alt, d, c_alt, e_ref, c_ref));
+            }
         }
     }
     best
@@ -3383,12 +3544,12 @@ fn verify_cluster(
                 // (`bwa_clean_nm == 255`) so clean 4-8 bp small-indel reads cannot mimic an
                 // overhang junction; assign each read exclusively to its better overhang side.
                 let left_ok = r.bwa_clean_nm == 255
-                    && lhit.is_some_and(|(_, _, cl, cl_ref)| {
-                        cl + 4.0 < cl_ref && !(mr <= 3 && cr <= cl + 2.0)
+                    && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| {
+                        el + 3 <= el_ref && cl + 4.0 < cl_ref && !(mr <= 3 && cr <= cl + 2.0)
                     });
                 let right_ok = r.bwa_clean_nm == 255
-                    && rhit.is_some_and(|(_, _, crr, crr_ref)| {
-                        crr + 4.0 < crr_ref && !(mr <= 3 && cr <= crr + 2.0)
+                    && rhit.is_some_and(|(er, _, crr, er_ref, crr_ref)| {
+                        er + 3 <= er_ref && crr + 4.0 < crr_ref && !(mr <= 3 && cr <= crr + 2.0)
                     });
                 let mut is_alt = false;
                 let hq = r.mismap <= 0.011 && r.has_sv_clip; // MAPQ >= 20 with clip>=12 or indel>=30 or unmapped
