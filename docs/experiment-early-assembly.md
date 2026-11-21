@@ -118,7 +118,12 @@ To guard against overfitting to `chr19 + chr20`, **`chr21` and `chr22`** (`1,149
 | **`svx early` v20** (`chr21+chr22`) | **305 / 1149** | 33 | **26.54%** | 89.66% | **0.4096** | **88.46%** | **437 / 1150** | 26 | **38.00%** | 93.38% | **0.5402** |
 | **Manta 1.6.0** *(all 4 chrs)* | 475 / 2933 | 53 | 16.20% | 89.16% | 0.2741 | 84.63% | 596 / 2940 | 28 | 20.27% | 94.76% | 0.3340 |
 | **`svx early` v19** *(all 4 chrs)* | 768 / 2933 | 54 | 26.18% | **92.94%** | 0.4086 | **86.50%** | 1085 / 2940 | 40 | 36.90% | **95.74%** | 0.5327 |
-| **`svx early` v20** *(all 4 chrs)* | **793 / 2933** | 66 | **27.04%** | 91.76% | **0.4177** | 85.85% | **1142 / 2940** | 49 | **38.84%** | 95.07% | **0.5515** |
+| **`svx early` v20** *(all 4 chrs)* | 793 / 2933 | 66 | 27.04% | 91.76% | 0.4177 | 85.85% | 1142 / 2940 | 49 | 38.84% | 95.07% | 0.5515 |
+| **`svx early` v21** (`chr21+chr22`) | **308 / 1149** | **26** | **26.81%** | **91.72%** | **0.4149** | 87.85% | **438 / 1150** | **22** | **38.09%** | **94.33%** | **0.5426** |
+| **`svx early` v21** (`chr19+chr20`, dev) | **500 / 1784** | 30 | **28.03%** | **93.87%** | **0.4317** | 84.31% | **717 / 1790** | 22 | **40.06%** | **96.38%** | **0.5659** |
+| **`svx early` v21** *(all 4 chrs)* | **808 / 2933** | **56** | **27.55%** | **93.03%** | **0.4251** | 85.68% | **1155 / 2940** | **44** | **39.29%** | **95.58%** | **0.5568** |
+
+Manta-only (found by Manta, missed by `svx early` v21), Strict / Location: dev `22 / 52`, blind `30 / 25`, all 4 `52 / 77`; `svx`-only `379 / 616`.
 
 ## Speed Profiling & Optimizations (`v11 -> v13`)
 
@@ -150,6 +155,10 @@ A second `perf` pass on `v19` (`chr20:1-5M`, 1t) showed ~48% of cycles remaining
 10. **`k=95` contig extraction & isolated hub-overhang extraction (`v20`)**:
    - **Extracting contigs at `k = 95`** (in addition to `k = 61` and `k = 135`) resolves 61–94 bp tandem repeats with 3.4× higher k-mer coverage on 151-bp reads than `k = 135` (`57` vs `17` k-mers/read), preventing heterozygous alleles from fragmenting at `k = 135`.
    - **One-sided hub/secondary-branch overhang extraction (`extract_hub_overhang_contigs`)**: Previously, `extract_contigs` skipped seeding inside `repeat_hubs` and only walked the single highest-coverage branch out of a flank, rendering heterozygous repeat-hub insertions (`chr20:420665`, `1225876`) completely invisible. Extracting 1-step flank-to-hub / secondary-branch overhangs into a **separate** `hub_overhangs` channel that feeds **strictly** unknown-length `<INS>` (`oh_pair`)—never `split_search_overhang` or `local_cands`—gained **+25 strict TPs** (`+15` dev, `+10` blind) and **+57 location TPs** (`+30` dev, `+27` blind) across all 4 chromosomes while keeping both Strict precision (`+2.60 pp` overall, `+2.93 pp` blind) and Location precision (`+0.31 pp` overall, `+0.49 pp` blind) above Manta.
+
+11. **Contig chaining across dense tandem-repeat anchor clouds (`v21`)**:
+   - `chain_contig` only looked back 128 anchors in its DP. Inside a 2–20 bp period repeat, every 15-mer seed hits many repeat copies, so hundreds of short anchors pile up between the unique left and right flanks. The left flank then fell out of the 128-anchor window, the chain broke, and the contig was emitted as a one-sided overhang (or not at all) instead of as a resolved insertion (`chr20:61383629 +304`, `chr19:20880325 +114`, both 1/1 with 30+ supporting reads, both Manta-only before). The fix also always considers the last 64 anchors `>= 40 bp` as predecessors (14 lines). Results: dev **+12 strict TPs / −2 strict FPs** (0 TPs lost), blind `chr21+chr22` **+3 strict TPs / −7 strict FPs**, **+1 loc TP / −4 loc FPs**. Some spurious TR calls also disappeared, because contigs now span the whole repeat.
+   - **Tried and rejected in the same round**: (a) a symmetric ±4 bp banded fallback in `ungapped_place` added 8 strict FPs on dev (inflated alt support for TR copy-jump deletions) and lost 3 TPs; (b) median-midpoint sizing in `call::pair_calls` cut genotype quality on 2 real large pair-only deletions (wider window → more REF reads), losing 2 TPs; (c) unrolling self-loop unitigs and raising `flank_budget` 350→700 added nothing beyond the chaining fix. All three were reverted.
 
 ## Next Avenues of Research
 

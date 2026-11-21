@@ -2230,15 +2230,15 @@ fn chain_contig(
     let mut prev = vec![usize::MAX; n];
     let mut best_end = 0usize;
     let mut best_score = f64::NEG_INFINITY;
+    let mut large_anchors: Vec<usize> = Vec::new();
 
     for i in 0..n {
         let a = anchors[i];
         dp[i] = a.len as f64;
-        let lo = i.saturating_sub(128);
-        for j in (lo..i).rev() {
+        let mut try_prev = |j: usize| {
             let b = anchors[j];
             if b.q >= a.q || b.r >= a.r {
-                continue;
+                return;
             }
             let b_qend = b.q + b.len;
             let b_rend = b.r + b.len;
@@ -2246,13 +2246,13 @@ fn chain_contig(
             let ovl_r = b_rend.saturating_sub(a.r);
             let ovl = ovl_q.max(ovl_r);
             if ovl >= a.len {
-                continue;
+                return;
             }
             let added = (a.len - ovl) as f64;
             let dq = (a.q + ovl).saturating_sub(b_qend);
             let dr = (a.r + ovl).saturating_sub(b_rend);
             if dq > 4000 || dr > 6000 {
-                continue;
+                return;
             }
             let indel = dq.abs_diff(dr) as f64;
             let gap_min = dq.min(dr) as f64;
@@ -2267,6 +2267,20 @@ fn chain_contig(
                 dp[i] = cand;
                 prev[i] = j;
             }
+        };
+        let lo = i.saturating_sub(128);
+        for j in (lo..i).rev() {
+            try_prev(j);
+        }
+        // Also always consider earlier large anchors (>= 40 bp) so a cloud of > 128 short
+        // tandem-repeat anchors cannot sever the chain between unique left and right flanks.
+        for &j in large_anchors.iter().rev().take(64) {
+            if j < lo {
+                try_prev(j);
+            }
+        }
+        if a.len >= 40 {
+            large_anchors.push(i);
         }
         if dp[i] > best_score {
             best_score = dp[i];
@@ -5126,6 +5140,37 @@ mod tests {
         assert!(
             evs.iter().any(|e| e.svlen == -80 && (e.start - 400).abs() <= 120),
             "expected -80 TR DEL, got {evs:?}"
+        );
+    }
+
+    #[test]
+    fn chain_contig_bridges_dense_tandem_repeat_anchor_cloud() {
+        // 20-bp repeat unit with 18 reference copies and 30 alt copies (+240 bp INS) produces
+        // > 200 intervening repeat anchors between the unique flanks; chaining must still join them.
+        let left = random(500, 101);
+        let unit = random(20, 202);
+        let right = random(500, 303);
+        let mut ref_hap = left.clone();
+        for _ in 0..18 {
+            ref_hap.extend_from_slice(&unit);
+        }
+        ref_hap.extend_from_slice(&right);
+
+        let mut alt_hap = left.clone();
+        for _ in 0..30 {
+            alt_hap.extend_from_slice(&unit);
+        }
+        alt_hap.extend_from_slice(&right);
+
+        let idx = build_ref_seed_index(&ref_hap);
+        let chain = chain_contig(&alt_hap, &ref_hap, &idx);
+        let mut ohs = Vec::new();
+        let ac = align_contig_from_chain(&alt_hap, 15.0, &ref_hap, 0, &chain, &mut ohs)
+            .expect("contig should align across dense repeat");
+        assert!(
+            ac.events.iter().any(|(e, _, _)| e.svlen == 240),
+            "expected +240 TR INS, got {:?}",
+            ac.events
         );
     }
 }
