@@ -21,7 +21,6 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Call germline or somatic SVs from a coordinate-sorted, indexed BAM.
-    #[command(visible_alias = "early")]
     Call {
         /// Coordinate-sorted, indexed BAM (tumor BAM in somatic mode).
         #[arg(long)]

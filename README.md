@@ -31,7 +31,7 @@ The compiled binary is written to `target/release/svx`.
 
 ## Subcommands
 
-`svx` has a single calling subcommand: **`svx call`** (also available under the alias `svx early`).
+`svx` has a single calling subcommand: **`svx call`**.
 
 Library statistics (median depth, insert-size median/sigma, and read length) are estimated automatically per contig from the BAM, and depth-dependent thresholds scale automatically across sequencing depths.
 
