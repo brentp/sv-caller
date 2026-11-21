@@ -41,7 +41,8 @@ Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, t
 | **`svx early` v7** *(raw unmerged verify, clipped merge check, `GQ>=18`)* | 216 / 802 | 25 | 26.93% | 89.04% | 0.4136 | 86.21% | 237 / 804 | 17 | 29.48% | 92.54% | 11 / 43 | 91 / 109 | 4m53s (8t) |
 | **`svx early` v8** *(BWA clean-NM, unlabeled-delta, two-sided TR origin, relaxed bg)* | 208 / 802 | 10 | 25.94% | 95.15% | 0.4076 | 87.24% | 221 / 804 | 4 | 27.49% | 98.06% | 17 / 49 | 89 / 99 | 4m26s (8t) |
 | **`svx early` v9** *(full-span `<20bp` bg guard + DEL-scoped shift check)* | **217 / 802** | **10** | **27.06%** | **95.31%** | **0.4215** | 83.25% | 233 / 804 | **2** | 28.98% | 99.06% | **9 / 41** | **90** / 103 | **4m21s (8t)** |
-| **`svx early` v11** *(+ verified opposing-overhang `<INS>`, `same_sign_close<=45`, `junction_cands` `ma<=3`+`svBWA>=2`, sorted trimmed VCF)* | 216 / 802 | **10** | 26.93% | 95.28% | 0.4200 | 83.17% | **264 / 804** | **2** | **32.84%** | **99.15%** | **9 / 29** | 89 / **121** | 4m22s (8t) |
+| **`svx early` v11** *(+ verified opposing-overhang `<INS>`, `same_sign_close<=45`, `junction_cands` `ma<=3`+`svBWA>=2`, sorted trimmed VCF)* | 216 / 802 | **10** | 26.93% | 95.28% | 0.4200 | 83.17% | 264 / 804 | **2** | 32.84% | 99.15% | **9 / 29** | 89 / 121 | 4m22s (8t) |
+| **`svx early` v13** *(rolling `u64`/`u128` DBG + `is_ref_with_snps` fast-exit, multi-copy `bridge >= 1` for `SUP >= 6`, diploid `gt_hap` + `REFR==0` flat-depth)* | **221 / 802** | **10** | **27.56%** | **95.39%** | **0.4276** | **86.47%** | **269 / 804** | **2** | **33.46%** | **99.16%** | 10 / 30 | **94 / 126** | **2m20s (8t)** |
 
 ### Initial `chr20:1-5M` Development Slice (67 truth SVs)
 
@@ -77,13 +78,18 @@ Evaluated without per-chromosome tuning on held-out `chr19` (`982` strict / `986
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Manta 1.6.0** (`chr19`) | 138 / 982 | 16 | 14.05% | 89.04% | 0.2427 | 82.31% | 191 / 986 | 9 | 19.37% | 94.48% | — | — | ~5m |
 | **`svx early` v9** (`chr19`) | **235 / 982** | 29 | **23.93%** | 88.02% | **0.3763** | 84.51% | 253 / 986 | 24 | 25.66% | 90.08% | **19** / 53 | **113** / 114 | 4m17s (8t) |
-| **`svx early` v11** (`chr19`) | 234 / 982 | **26** | 23.83% | **89.08%** | 0.3760 | **85.38%** | **322 / 986** | 24 | **32.66%** | 91.46% | **19 / 45** | 112 / **168** | 4m18s (8t) |
+| **`svx early` v11** (`chr19`) | 234 / 982 | **26** | 23.83% | **89.08%** | 0.3760 | 85.38% | 322 / 986 | 24 | 32.66% | 91.46% | **19** / 45 | 112 / 168 | 4m18s (8t) |
+| **`svx early` v13** (`chr19`) | **236 / 982** | 28 | **24.03%** | 88.48% | **0.3780** | **85.58%** | **326 / 986** | 25 | **33.06%** | 91.26% | **19 / 42** | **114 / 169** | **2m16s (8t)** |
 
 Verified unknown-length `<INS>` calls from opposing assembled overhangs (`>= 3` independently verified non-clean-BWA reads crossing each overhang junction) achieved **22 / 22 (100.0%)** precision on `chr20` and **41 / 43 (95.3%)** precision on `chr19` (**63 / 65 = 96.9%** combined) with zero Truvari strict FP impact.
 
 Combined across **`chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
 - **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at `91.01%` precision (`25` FP); `361 / 1790` (`20.17%`) location at `96.08%` precision (`12` FP).
-- **`svx early` v11**: **`450 / 1784` (`25.22%`)** strict at **`92.00%`** precision (`36` FP, **+176 strict TPs** and **+0.99 pp higher combined strict precision** than Manta, beating Manta on strict precision on *both* `chr20` and held-out `chr19`); **`586 / 1790` (`32.74%`)** location at `94.95%` precision (`26` FP, **+225 location TPs**).
+- **`svx early` v13**: **`457 / 1784` (`25.62%`)** strict at **`91.74%`** precision (`38` FP, **+183 strict TPs** and **+0.73 pp higher combined strict precision** than Manta); **`595 / 1790` (`33.24%`)** location at `94.86%` precision (`27` FP, **+234 location TPs**), running in **~2m20s per chromosome** (1.88× speedup over `v11`, ~2× faster than Manta).
+
+## Speed Profiling & Optimizations (`v11 -> v13`)
+
+`perf` profiling on `chr20:1-5M` identified two dominant CPU hotspots: `encode_kmer25` inside `error_correct_reads` (**41.9%** of cycles, re-encoding all 25 bases per window), `memchr` via `w.contains(&b'N')` (**7.3%**), and byte-slice hashing/`memcmp` in `build_unitig_graph` at `k=31/61`. Replacing `error_correct_reads` with a rolling 2-bit shift + all-solid fast exit, adding exact 2-bit `u64` (`k<=32`) and `u128` (`k<=64`) DBG builders, splitting on `N` once, and extending `fast_ref` to handle homozygous SNPs (`is_ref_with_snps`) and `<= 20 bp` small-indel bubbles at `k=31/61` cut whole-`chr20` runtime from **262.5s → 139.9s (1.88× faster)** while increasing recall and GT concordance.
 
 ## Next Avenues of Research
 
