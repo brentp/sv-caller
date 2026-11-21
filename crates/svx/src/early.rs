@@ -2629,8 +2629,8 @@ fn stitch_overhangs(
             }
             false
         };
-        // Consider opposing assembled overhangs (shorter >= 25 bp when partner >= 40 bp) that
-        // do not re-enter unique reference with net svlen < 48 bp.
+        // Consider opposing assembled overhangs (shorter >= 25 bp when partner >= 40 bp) that do
+        // not re-enter unique reference with net svlen < 48 bp.
         let all_rights: Vec<&Overhang> = overhangs
             .iter()
             .enumerate()
@@ -2667,9 +2667,26 @@ fn stitch_overhangs(
             let hi = ((center - ref_start + 120).max(0) as usize).min(local_ref.len());
             hi > lo && probe.len() <= hi - lo && local_ref[lo..hi].windows(probe.len()).any(|w| w == probe)
         };
+        // In a tandem-repeat expansion of reference width W (66..800 bp), left-anchored reads clip
+        // at the right repeat boundary (r.brk) and right-anchored reads clip at the left boundary
+        // (l.brk), so `diff = l.brk - r.brk ≈ -W`. Allow this negative span ONLY when both
+        // breakpoints sit on the same reference tandem repeat array.
+        let in_same_tr = |l_brk: i64, r_brk: i64| -> bool {
+            if local_ref.is_empty() {
+                return false;
+            }
+            let mid = ((l_brk + r_brk) / 2 - ref_start).clamp(0, (local_ref.len() - 1) as i64) as usize;
+            let (ra, rb) = call::repeat_extent(local_ref, mid, 120);
+            if rb <= ra + 30 {
+                return false;
+            }
+            let tr_lo = ref_start + ra as i64;
+            let tr_hi = ref_start + rb as i64;
+            l_brk >= tr_lo - 45 && r_brk <= tr_hi + 45
+        };
         for r in &all_rights {
             let mut best_li: Option<usize> = None;
-            let mut best_score = 0usize;
+            let mut best_key: (bool, usize) = (false, 0);
             for (li, l) in all_lefts.iter().enumerate() {
                 if used_ul[li] {
                     continue;
@@ -2678,7 +2695,9 @@ fn stitch_overhangs(
                     continue;
                 }
                 let diff = l.brk - r.brk;
-                if !(-65..=65).contains(&diff) {
+                let is_local = (-65..=65).contains(&diff);
+                let is_wide_tr = !is_local && (-800..-65).contains(&diff) && in_same_tr(l.brk, r.brk);
+                if !is_local && !is_wide_tr {
                     continue;
                 }
                 // Guard against a deletion (> 20 bp gap) whose overhangs actually match the
@@ -2690,9 +2709,9 @@ fn stitch_overhangs(
                         continue;
                     }
                 }
-                let sc = l.seq.len();
-                if sc > best_score {
-                    best_score = sc;
+                let key = (is_local, l.seq.len());
+                if best_li.is_none() || key > best_key {
+                    best_key = key;
                     best_li = Some(li);
                 }
             }
@@ -3512,28 +3531,72 @@ fn verify_cluster(
             let idx_r = place_seed_index(&right_junc);
             let idx_lr = place_seed_index(&left_ref);
             let idx_rr = place_seed_index(&right_ref);
+            // Collect assembled contigs that span BOTH breakpoints with NO >= 45 bp insertion
+            // (reference+SNPs, < 48 bp small indels, or deletions). Any read already cleanly
+            // explained by such a spanning non-SV/small-indel contig must NOT count as evidence
+            // for an unknown-length >= 50 bp `<INS>`!
+            let oh_min = ohp.r_brk.min(ohp.l_brk);
+            let oh_max = ohp.r_brk.max(ohp.l_brk);
+            let mut bg_haps: Vec<Vec<u8>> = Vec::new();
+            for ac in aligned_contigs {
+                if ac.ref_start <= oh_min - 30
+                    && ac.ref_end >= oh_max + 30
+                    && !ac.events.iter().any(|(e, _, _)| e.svlen >= 50)
+                {
+                    if let Some((h, _, _, _)) = embed_contig_exact(ac, contig_name, fasta, lo, hi)
+                        && h.len() < ref_h.len() + 50
+                        && h != ref_h
+                        && !bg_haps.contains(&h)
+                        && bg_haps.len() < 4
+                    {
+                        bg_haps.push(h);
+                    }
+                }
+            }
+            let bg_idxs: Vec<FxHashMap<&[u8], Vec<u32>>> =
+                bg_haps.iter().map(|h| place_seed_index(h)).collect();
             let lj = r_flank.len() as i64;
             let rj = ohp.l_seq.len() as i64;
             let r_shift = ref_before.len() as i64 - rj;
-            let span_lo = (ohp.r_brk.min(ohp.l_brk) - lo) as i64;
-            let span_hi = (ohp.r_brk.max(ohp.l_brk) - lo) as i64;
+            let span_lo = (oh_min - lo) as i64;
+            let span_hi = (oh_max - lo) as i64;
             let mut left_frags = FxHashSet::default();
             let mut right_frags = FxHashSet::default();
             let mut left_hq = FxHashSet::default();
             let mut right_hq = FxHashSet::default();
             let mut ref_frags = FxHashSet::default();
+            let mut ref_l_frags = FxHashSet::default();
+            let mut ref_r_frags = FxHashSet::default();
             let mut brk_frags = FxHashSet::default();
-            let brk_lo = ohp.r_brk.min(ohp.l_brk) - 50;
-            let brk_hi = ohp.r_brk.max(ohp.l_brk) + 50;
+            let mut brk_l_frags = FxHashSet::default();
+            let mut brk_r_frags = FxHashSet::default();
+            let wide_pair = (ohp.r_brk - ohp.l_brk).abs() >= 120;
+            let brk_lo = oh_min - 50;
+            let brk_hi = oh_max + 50;
             for r in reads {
                 if r.pos + (r.seq.len() as i64) < lo - 100 || r.pos > hi + 100 {
                     continue;
                 }
                 let rlen = r.seq.len() as i64;
-                if r.pos <= brk_hi && r.pos + rlen >= brk_lo {
+                if wide_pair {
+                    if r.pos <= ohp.r_brk + 50 && r.pos + rlen >= ohp.r_brk - 50 {
+                        brk_r_frags.insert(r.frag);
+                    }
+                    if r.pos <= ohp.l_brk + 50 && r.pos + rlen >= ohp.l_brk - 50 {
+                        brk_l_frags.insert(r.frag);
+                    }
+                } else if r.pos <= brk_hi && r.pos + rlen >= brk_lo {
                     brk_frags.insert(r.frag);
                 }
                 let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
+                let (mut bg_m, mut bg_c) = (mr, cr);
+                for (bh, bidx) in bg_haps.iter().zip(&bg_idxs) {
+                    let (mb, _, cb) = ungapped_place(&r.seq, &r.qual, bh, bidx, costs);
+                    if cb < bg_c {
+                        bg_m = mb;
+                        bg_c = cb;
+                    }
+                }
                 let lhit = ungapped_place_junc(
                     &r.seq, &r.qual, &left_junc, &idx_l, &left_ref, lj, 0, true, costs,
                 );
@@ -3541,15 +3604,15 @@ fn verify_cluster(
                     &r.seq, &r.qual, &right_junc, &idx_r, &right_ref, rj, r_shift, false, costs,
                 );
                 // Require genuinely clipped / large-indel / unmapped / low-MAPQ BWA reads
-                // (`bwa_clean_nm == 255`) so clean 4-8 bp small-indel reads cannot mimic an
-                // overhang junction; assign each read exclusively to its better overhang side.
+                // (`bwa_clean_nm == 255`) not already explained by reference or a spanning
+                // non-SV/<48bp assembled contig; assign each read exclusively to its better side.
                 let left_ok = r.bwa_clean_nm == 255
                     && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| {
-                        el + 3 <= el_ref && cl + 4.0 < cl_ref && !(mr <= 3 && cr <= cl + 2.0)
+                        el + 3 <= el_ref && cl + 4.0 < cl_ref && !(bg_m <= 3 && bg_c <= cl + 2.0)
                     });
                 let right_ok = r.bwa_clean_nm == 255
                     && rhit.is_some_and(|(er, _, crr, er_ref, crr_ref)| {
-                        er + 3 <= er_ref && crr + 4.0 < crr_ref && !(mr <= 3 && cr <= crr + 2.0)
+                        er + 3 <= er_ref && crr + 4.0 < crr_ref && !(bg_m <= 3 && bg_c <= crr + 2.0)
                     });
                 let mut is_alt = false;
                 let hq = r.mismap <= 0.011 && r.has_sv_clip; // MAPQ >= 20 with clip>=12 or indel>=30 or unmapped
@@ -3570,21 +3633,32 @@ fn verify_cluster(
                     let cl_best = lhit.map_or(f64::INFINITY, |x| x.2);
                     let cr_best = rhit.map_or(f64::INFINITY, |x| x.2);
                     let alt_best = cl_best.min(cr_best);
-                    let spans_ref_h = mr <= 3
+                    let spans_ref_h = !wide_pair
+                        && mr <= 3
                         && cr + 2.0 < alt_best
                         && dr != i64::MIN
                         && dr <= span_lo - 10
                         && dr + rlen >= span_hi + 10;
-                    let spans_same_flank = || {
-                        let (mlr, dlr, clr) = ungapped_place(&r.seq, &r.qual, &left_ref, &idx_lr, costs);
-                        if mlr <= 3 && clr + 2.0 < alt_best && dlr != i64::MIN && dlr <= lj - 10 && dlr + rlen >= lj + 10 {
-                            return true;
-                        }
-                        let (mrr, drr, crr) = ungapped_place(&r.seq, &r.qual, &right_ref, &idx_rr, costs);
-                        let rb = ref_before.len() as i64;
-                        mrr <= 3 && crr + 2.0 < alt_best && drr != i64::MIN && drr <= rb - 10 && drr + rlen >= rb + 10
-                    };
-                    if spans_ref_h || spans_same_flank() {
+                    let (mlr, dlr, clr) = ungapped_place(&r.seq, &r.qual, &left_ref, &idx_lr, costs);
+                    let sp_l = mlr <= 3
+                        && clr + 2.0 < alt_best
+                        && dlr != i64::MIN
+                        && dlr <= lj - 10
+                        && dlr + rlen >= lj + 10;
+                    let (mrr, drr, crr) = ungapped_place(&r.seq, &r.qual, &right_ref, &idx_rr, costs);
+                    let rb = ref_before.len() as i64;
+                    let sp_r = mrr <= 3
+                        && crr + 2.0 < alt_best
+                        && drr != i64::MIN
+                        && drr <= rb - 10
+                        && drr + rlen >= rb + 10;
+                    if sp_l {
+                        ref_l_frags.insert(r.frag);
+                    }
+                    if sp_r {
+                        ref_r_frags.insert(r.frag);
+                    }
+                    if spans_ref_h || sp_l || sp_r {
                         ref_frags.insert(r.frag);
                     }
                 }
@@ -3598,7 +3672,12 @@ fn verify_cluster(
             }
             let mut sup = left_frags;
             sup.extend(right_frags);
-            if sup.len() * 8 < brk_frags.len() {
+            let brk_n = if wide_pair {
+                (brk_l_frags.len() + brk_r_frags.len() + 1) / 2
+            } else {
+                brk_frags.len()
+            };
+            if sup.len() * 8 < brk_n {
                 continue;
             }
             let mut call = Call::new(tid, cand.start, cand.end, None, 0);
@@ -3607,7 +3686,11 @@ fn verify_cluster(
             call.joined = true;
             call.split_reads = sup.len() as u32;
             call.frags = sup;
-            call.ref_reads = ref_frags.len() as u32;
+            call.ref_reads = if wide_pair {
+                ((ref_l_frags.len() + ref_r_frags.len() + 1) / 2) as u32
+            } else {
+                ref_frags.len() as u32
+            };
             let (gt, gq, qual) = call::genotype(call.frags.len() as u32, call.ref_reads);
             (call.gt, call.gq, call.qual) = (gt, gq, qual);
             out.push(call);
@@ -3874,21 +3957,27 @@ fn process_chunk(
             }
             if owned && mapq >= 20 {
                 chunk_spans.push(ScanSpan { start: pos, end: ref_end, frag });
-                // Collect >=20 bp end soft clips for built-in MEI calling.
+                // Collect >=20 bp end soft clips (plus >=12 bp poly-A/T tail clips) for built-in MEI calling.
                 let non_h: Vec<(u8, u32)> = ops.iter().copied().filter(|&(op, _)| op != b'H').collect();
                 if let Some(&(b'S', len)) = non_h.first()
-                    && len >= 20
+                    && len >= 12
                     && let Some(cseq) = seq.get(..len as usize)
                 {
-                    chunk_clips.push(ScanClip { pos, right: false, seq: cseq.to_vec(), frag });
+                    let is_tail = cseq.iter().rev().take(14).filter(|&&b| b == b'A').count() >= 10;
+                    if len >= 20 || is_tail {
+                        chunk_clips.push(ScanClip { pos, right: false, seq: cseq.to_vec(), frag });
+                    }
                 }
                 if let Some(&(b'S', len)) = non_h.last()
-                    && len >= 20
+                    && len >= 12
                     && non_h.len() > 1
                     && seq.len() >= len as usize
                 {
                     let cseq = &seq[seq.len() - len as usize..];
-                    chunk_clips.push(ScanClip { pos: ref_end, right: true, seq: cseq.to_vec(), frag });
+                    let is_tail = cseq.iter().take(14).filter(|&&b| b == b'T').count() >= 10;
+                    if len >= 20 || is_tail {
+                        chunk_clips.push(ScanClip { pos: ref_end, right: true, seq: cseq.to_vec(), frag });
+                    }
                 }
             }
             let tlen = i64::from(rec.template_length());
@@ -4371,7 +4460,16 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     direct_calls.extend(pair_calls);
     call::finish(&mut direct_calls, &ev, &chrom, &fasta, &call_params);
     for d in &mut direct_calls {
-        if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 {
+        if d.kind == Kind::Ins && d.alt.is_none() && d.svlen == 0 {
+            d.filters.retain(|&f| f != "Small");
+        }
+        let strong_hom_or_unk = d.qual >= 40.0
+            && ((d.gt == (1, 1) && d.ref_reads == 0)
+                || (d.kind == Kind::Ins
+                    && d.alt.is_none()
+                    && d.svlen == 0
+                    && d.frags.len() as u32 >= d.ref_reads));
+        if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 && !strong_hom_or_unk {
             d.filters.push("LowQual");
         }
         // Sub-kilobase pair-only (IMPRECISE) deletions lack split/assembly confirmation and sit
@@ -4389,10 +4487,13 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     for d in direct_calls {
         let already = dedup_calls.iter().any(|a| {
             a.kind == d.kind
-                && a.svlen != 0
                 && a.start - 200 <= d.end
                 && d.start - 200 <= a.end
-                && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
+                && if d.svlen == 0 {
+                    a.filters.is_empty()
+                } else {
+                    a.svlen != 0 && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
+                }
         });
         if !already {
             if d.filters.is_empty() {

@@ -37,8 +37,10 @@ const TAIL_RUN: usize = 10;
 /// Shortest insertion called from clips. Mobile elements of interest are about 250 bp and
 /// longer; shorter insertions are left to local assembly.
 const MIN_LENGTH: i64 = 250;
-/// Reference bases either side of a pile searched for the clipped segments' own sequence.
-const REFERENCE_FLANK: i64 = 600;
+/// Reference bases either side of a clipped segment searched for its own sequence.
+/// Scoped to the clip's own reach plus slack so an unrelated reference Alu 200-600 bp away
+/// never suppresses a genuine new insertion.
+const REFERENCE_SLACK: i64 = 40;
 /// A segment this similar to the reference beside its pile is reference sequence, not an
 /// insert: a read that stops short of its true continuation, or one in a repeat.
 const REFERENCE_IDENTITY: f64 = 0.9;
@@ -320,18 +322,48 @@ fn distinct(mut v: Vec<u64>) -> Vec<u64> {
     v
 }
 
-/// The family and strand that a pile's aligned segments agree on, by aligned length.
-fn vote(pile: &[Member]) -> Option<(usize, bool)> {
-    let mut votes: FxHashMap<(usize, bool), usize> = FxHashMap::default();
+/// Broad MEI family name so closely related subfamilies (e.g. `AluY` vs `AluYa5`, `SVA_D` vs
+/// `SVA_F`) pool evidence across the two insertion junctions rather than splitting votes.
+fn family_of(name: &str) -> &str {
+    if name.starts_with("Alu") {
+        "Alu"
+    } else if name.starts_with("SVA") {
+        "SVA"
+    } else if name.starts_with("L1") {
+        "L1"
+    } else {
+        name
+    }
+}
+
+/// The family and strand that a pile's aligned segments agree on, by aligned length, plus the
+/// highest-scoring specific consensus entry within that family.
+fn vote(pile: &[Member], lib: &Library) -> Option<(&'static str, usize, bool)> {
+    let mut fam_votes: FxHashMap<(&str, bool), usize> = FxHashMap::default();
+    let mut entry_votes: FxHashMap<(usize, bool), usize> = FxHashMap::default();
     for m in pile {
         if let Some(h) = m.hit {
-            *votes.entry((h.entry, h.rev)).or_default() += h.aligned;
+            let fam = family_of(&lib.entries[h.entry].0);
+            *fam_votes.entry((fam, h.rev)).or_default() += h.aligned;
+            *entry_votes.entry((h.entry, h.rev)).or_default() += h.aligned;
         }
     }
-    votes
+    let (best_fam, rev) = fam_votes
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        .map(|(k, _)| k)
+        .map(|(k, _)| k)?;
+    let best_entry = entry_votes
+        .into_iter()
+        .filter(|&((e, r), _)| r == rev && family_of(&lib.entries[e].0) == best_fam)
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|((e, _), _)| e)?;
+    let fam_static = match best_fam {
+        "Alu" => "Alu",
+        "SVA" => "SVA",
+        "L1" => "L1",
+        _ => "",
+    };
+    Some((fam_static, best_entry, rev))
 }
 
 /// Insertion calls from the clip piles of one contig. Each call is sized from the library
@@ -366,16 +398,32 @@ pub fn calls(
     }
     let aligned = members.iter().filter(|m| m.hit.is_some()).count();
     members.sort_by_key(|m| m.pos);
-    let mut clusters: Vec<Vec<Member>> = Vec::new();
+    // Group clips by consecutive proximity (`CLUSTER_GAP`), then if a chain exceeds
+    // `CLUSTER_SPAN` keep its densest `CLUSTER_SPAN` window so an upstream stray clip never
+    // splits a real two-sided insertion pile in half.
+    let mut raw_clusters: Vec<Vec<Member>> = Vec::new();
     for m in members {
-        match clusters.last_mut() {
-            Some(c)
-                if m.pos - c[c.len() - 1].pos <= CLUSTER_GAP
-                    && m.pos - c[0].pos <= CLUSTER_SPAN =>
-            {
-                c.push(m)
+        match raw_clusters.last_mut() {
+            Some(c) if m.pos - c[c.len() - 1].pos <= CLUSTER_GAP => c.push(m),
+            _ => raw_clusters.push(vec![m]),
+        }
+    }
+    let mut clusters: Vec<Vec<Member>> = Vec::with_capacity(raw_clusters.len());
+    for c in raw_clusters {
+        if c[c.len() - 1].pos - c[0].pos <= CLUSTER_SPAN {
+            clusters.push(c);
+        } else {
+            let mut best = (0usize, 0usize, 0usize); // (count, start_idx, end_idx)
+            let mut r = 0usize;
+            for l in 0..c.len() {
+                while r < c.len() && c[r].pos - c[l].pos <= CLUSTER_SPAN {
+                    r += 1;
+                }
+                if r - l > best.0 {
+                    best = (r - l, l, r);
+                }
             }
-            _ => clusters.push(vec![m]),
+            clusters.push(c.into_iter().skip(best.1).take(best.2 - best.1).collect());
         }
     }
     if debug.is_some() {
@@ -391,11 +439,22 @@ pub fn calls(
         if !(cluster.iter().any(|m| m.right) && cluster.iter().any(|m| !m.right)) {
             continue;
         }
-        // Segments that are reference sequence beside the pile say nothing about an insert.
-        let lo = cluster[0].pos - REFERENCE_FLANK;
-        let window = fasta.fetch(contig, lo, cluster[cluster.len() - 1].pos + REFERENCE_FLANK);
+        // Segments that are reference sequence immediately beside their own clip position say
+        // nothing about an insert; scope the reference check to each clip's own reach plus slack
+        // so an unrelated reference Alu 200-600 bp away does not suppress a new insertion.
+        let max_len = cluster.iter().map(|m| m.len).max().unwrap_or(0);
+        let pad = max_len + REFERENCE_SLACK;
+        let lo = (cluster[0].pos - pad).max(0);
+        let window = fasta.fetch(contig, lo, cluster[cluster.len() - 1].pos + pad);
         let (before, first) = (cluster.len(), cluster[0].pos);
-        cluster.retain(|m| m.hit.is_none() || !in_reference(&m.seq, &window));
+        cluster.retain(|m| {
+            if m.hit.is_none() {
+                return true;
+            }
+            let w_lo = (m.pos - m.len - REFERENCE_SLACK - lo).max(0) as usize;
+            let w_hi = ((m.pos + m.len + REFERENCE_SLACK - lo).max(0) as usize).min(window.len());
+            w_lo >= w_hi || !in_reference(&m.seq, &window[w_lo..w_hi])
+        });
         if cluster.len() < before && debug.is_some_and(|d| first - 500 <= d && d <= first + 500) {
             eprintln!(
                 "mei: {} of {before} segments at {first} match the reference",
@@ -405,14 +464,19 @@ pub fn calls(
         if cluster.is_empty() {
             continue;
         }
-        let Some((entry, rev)) = vote(&cluster) else {
+        let Some((win_fam, entry, rev)) = vote(&cluster, lib) else {
             continue;
         };
-        // Aligned segments of the family, and tail-only segments whose tail implies its strand.
+        // Aligned segments of the winning family (pooling subfamilies like AluY/AluYa5), and
+        // tail-only segments whose tail implies its strand.
         let fam: Vec<&Member> = cluster
             .iter()
             .filter(|m| match m.hit {
-                Some(h) => h.entry == entry && h.rev == rev,
+                Some(h) => {
+                    h.rev == rev
+                        && (h.entry == entry
+                            || (!win_fam.is_empty() && family_of(&lib.entries[h.entry].0) == win_fam))
+                }
                 None => m.tail_rev == Some(rev),
             })
             .collect();
@@ -443,6 +507,11 @@ pub fn calls(
         let mut highs: Vec<i64> = Vec::new();
         for m in &fam {
             let Some(h) = m.hit else { continue };
+            // For L1 (which is split across 5end / orf2 / 3end entries with distinct coordinate
+            // origins), only extrapolate coordinates from hits on the winning entry.
+            if win_fam == "L1" && h.entry != entry {
+                continue;
+            }
             if m.right != rev {
                 lows.push(h.la - h.qa as i64);
             } else {
@@ -478,10 +547,18 @@ pub fn calls(
         let at = median(right_pos)
             .or_else(|| median(left_pos))
             .unwrap_or(cluster[0].pos);
-        let len = seq.len() as i64;
-        // Symbolic calls carry only the length; Truvari then matches them on size and place.
-        let alt = (!symbolic).then(|| seq.clone());
+        // SVA elements contain an internal variable-length VNTR (0.5-4 kb) whose copy number
+        // cannot be inferred from flanking short-read clips; emit them as symbolic unknown-length
+        // `<INS>` (carrying `MEI=SVA_*`) instead of fabricating the fixed ~1.38 kb consensus size.
+        let variable_len = win_fam == "SVA";
+        let (alt, len) = if variable_len {
+            (None, 0)
+        } else {
+            // Symbolic calls carry only the length; Truvari then matches them on size and place.
+            ((!symbolic).then(|| seq.clone()), seq.len() as i64)
+        };
         let mut call = Call::new(tid, at, at, alt, len);
+        call.kind = crate::call::Kind::Ins;
         call.frags = frags.iter().copied().collect();
         call.gap_reads = call.frags.len() as u32;
         call.family = Some(lib.entries[entry].0.clone());
