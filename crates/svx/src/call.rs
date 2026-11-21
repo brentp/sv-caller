@@ -3,19 +3,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::fasta::Fasta;
-use crate::novel::Novelty;
 use crate::scan::{ContigEvidence, Gap, Pair, Split, BIN};
-
-/// The unexplained-k-mer filter: an assembled call in a tandem repeat is set aside (FILTER
-/// `Unexplained`) when its solid novel 31-mers that no chosen haplotype holds (UNX) reach
-/// `min_unx`, outnumber those a haplotype holds (EXP), and come from at least `min_ufrag`
-/// fragments. `insertions_only` restricts it to insertions.
-#[derive(Debug, Clone, Copy)]
-pub struct UnxRule {
-    pub min_unx: u32,
-    pub min_ufrag: u32,
-    pub insertions_only: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct CallParams {
@@ -50,8 +38,6 @@ pub struct CallParams {
     /// A breakend whose depth exceeds this multiple of the contig's median depth is
     /// `MaxDepth`.
     pub max_depth_factor: f64,
-    /// The unexplained-k-mer filter, when enabled (see `UnxRule`).
-    pub unx_rule: Option<UnxRule>,
     /// Somatic / low-VAF mode: use GLRT genotyping and disable germline diploid depth-drop filters.
     pub somatic: bool,
 }
@@ -96,8 +82,6 @@ pub struct Call {
     pub tr: bool,
     /// Assembled from a join of clipped sequences, whose bridge is checked for gaps only.
     pub joined: bool,
-    /// Novel solid read k-mers at the call's locus, against the haplotypes that explain it.
-    pub novelty: Option<Novelty>,
     /// Matched-normal `(ref_reads, alt_reads)` support when `--normal-bam` is supplied.
     pub normal_ad: Option<(u32, u32)>,
 }
@@ -128,7 +112,6 @@ impl Call {
             family: None,
             tr: false,
             joined: false,
-            novelty: None,
             normal_ad: None,
         }
     }
@@ -386,47 +369,6 @@ pub fn genotype_somatic(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     (gt, qual.min(99.0), qual)
 }
 
-/// Clipped breakpoint evidence that no call explains, reported so that misses can be
-/// traced to evidence seen at one end only, or at both ends without an allele.
-#[derive(Debug, Clone)]
-pub struct Breakend {
-    pub tid: usize,
-    pub pos: i64,
-    /// Fragments clipped on the read's left (sequence missing before the breakpoint) and right.
-    pub left: u32,
-    pub right: u32,
-}
-
-/// Runs of clips with at least `min_support` fragments, more than `clear` bases from any call.
-pub fn breakends(ev: &ContigEvidence, calls: &[Call], min_support: usize, clear: i64) -> Vec<Breakend> {
-    let mut clips = ev.clip_sides.clone();
-    clips.sort_unstable();
-    let mut spans: Vec<(i64, i64)> = calls.iter().map(|c| (c.start - clear, c.end + clear)).collect();
-    spans.sort_unstable();
-    let explained = |at: i64| {
-        let i = spans.partition_point(|s| s.0 <= at);
-        spans[..i].iter().rev().take(64).any(|s| s.1 >= at)
-    };
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < clips.len() {
-        let mut j = i + 1;
-        while j < clips.len() && clips[j].0 - clips[j - 1].0 <= 20 {
-            j += 1;
-        }
-        let run = &clips[i..j];
-        let left: FxHashSet<u64> = run.iter().filter(|c| c.1).map(|c| c.2).collect();
-        let right: FxHashSet<u64> = run.iter().filter(|c| !c.1).map(|c| c.2).collect();
-        let all: FxHashSet<u64> = left.union(&right).copied().collect();
-        let pos = run[run.len() / 2].0;
-        if all.len() >= min_support && !explained(pos) {
-            out.push(Breakend { tid: ev.tid, pos, left: left.len() as u32, right: right.len() as u32 });
-        }
-        i = j;
-    }
-    out
-}
-
 /// Support needed on this contig: the configured minimum, or the depth-scaled one.
 pub fn min_support(ev: &ContigEvidence, p: &CallParams) -> usize {
     p.min_support.max((p.min_support_fraction * ev.median_depth()).round() as usize)
@@ -631,23 +573,8 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
                 c.filters.push("PairsOnly");
             }
         }
-        if p.unx_rule.is_some_and(|rule| unx_rule_hit(c, rule)) {
-            c.filters.push("Unexplained");
-        }
     }
     calls.sort_by_key(|c| (c.start, c.end, c.svlen));
-}
-
-/// Whether an assembled call in a tandem repeat has more solid novel k-mers that no haplotype
-/// holds than that holds, and at least `min_unx` of them (see `UnxRule`).
-fn unx_rule_hit(c: &Call, rule: UnxRule) -> bool {
-    let Some(n) = c.novelty else { return false };
-    c.assembled
-        && c.tr
-        && n.unx >= rule.min_unx
-        && n.unx >= n.exp
-        && n.ufrag >= rule.min_ufrag
-        && (!rule.insertions_only || c.kind == Kind::Ins)
 }
 
 /// Whether a breakpoint of a call lies in a tandem repeat of at least two copies, by

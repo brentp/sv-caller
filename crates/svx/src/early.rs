@@ -51,7 +51,7 @@ pub struct EarlyConfig {
     pub normal_bam: Option<PathBuf>,
     pub reference: PathBuf,
     pub out: PathBuf,
-    pub region: String,
+    pub region: Option<String>,
     pub sample: String,
     pub threads: usize,
     pub insert_median: f64,
@@ -65,6 +65,9 @@ pub struct EarlyConfig {
     pub hap_prior: f64,
     pub mismap: f64,
     pub somatic: bool,
+    pub mei_library: Option<PathBuf>,
+    pub no_mei: bool,
+    pub mei_symbolic: bool,
     pub all_tiles: bool,
     pub emit_unknown_ins: bool,
 }
@@ -4920,7 +4923,7 @@ fn sample_bam_stats(
     Ok((est_depth, est_insert, est_rlen))
 }
 
-pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
+pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     let started = Instant::now();
     let fasta = Fasta::open(&cfg.reference)?;
     let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(&cfg.bam)?;
@@ -4930,24 +4933,125 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
         .iter()
         .map(|(n, rs)| (n.to_string(), usize::from(rs.length()) as u64))
         .collect();
-    let target_chrom = cfg.region.split(':').next().unwrap_or(&cfg.region);
-    let (tid, contig_len) = contigs
-        .iter()
-        .enumerate()
-        .find(|(_, (n, _))| n == target_chrom)
-        .map(|(i, (_, l))| (i, *l as i64))
-        .ok_or_else(|| std::io::Error::other(format!("contig not found in BAM: {target_chrom}")))?;
-    let (chrom, reg_start, reg_end) = parse_region(&cfg.region, contig_len);
+
+    let mei_lib = if cfg.no_mei {
+        None
+    } else if let Some(path) = &cfg.mei_library {
+        Some(mei::Library::load(path)?)
+    } else {
+        Some(mei::Library::human())
+    };
+
+    let targets: Vec<(usize, String, i64, i64, i64)> = if let Some(ref region) = cfg.region {
+        let target_chrom = region.split(':').next().unwrap_or(region);
+        let (tid, contig_len) = contigs
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n == target_chrom)
+            .map(|(i, (_, l))| (i, *l as i64))
+            .ok_or_else(|| std::io::Error::other(format!("contig not found in BAM: {target_chrom}")))?;
+        if !fasta.has_contig(target_chrom) {
+            return Err(std::io::Error::other(format!(
+                "contig not found in reference FASTA: {target_chrom}"
+            )));
+        }
+        let (chrom, reg_start, reg_end) = parse_region(region, contig_len);
+        vec![(tid, chrom, reg_start, reg_end, contig_len)]
+    } else {
+        let mut list = Vec::new();
+        for (tid, (name, len)) in contigs.iter().enumerate() {
+            let contig_len = *len as i64;
+            if contig_len <= 0 || !fasta.has_contig(name) {
+                continue;
+            }
+            let r: noodles_core::Region = format!("{name}:1-{contig_len}")
+                .parse()
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            if reader.query(&header, &r)?.records().next().is_none() {
+                continue;
+            }
+            list.push((tid, name.clone(), 0, contig_len, contig_len));
+        }
+        list
+    };
+
+    let mut w = BufWriter::new(File::create(&cfg.out)?);
+    vcf::header(&mut w, &contigs, &cfg.sample)?;
+
+    let mut fallback_insert: Option<(f64, f64)> = None;
+    let mut fallback_rlen: Option<i64> = None;
+    let mut call_id = 0usize;
+    let mut total_calls = 0usize;
+    let mut total_pass = 0usize;
+
+    for (tid, chrom, reg_start, reg_end, contig_len) in &targets {
+        let (n_calls, n_pass) = run_region(
+            &cfg,
+            &fasta,
+            &mut reader,
+            &header,
+            mei_lib.as_ref(),
+            *tid,
+            chrom,
+            *reg_start,
+            *reg_end,
+            *contig_len,
+            &mut fallback_insert,
+            &mut fallback_rlen,
+            &mut w,
+            &mut call_id,
+        )?;
+        total_calls += n_calls;
+        total_pass += n_pass;
+    }
+
+    if targets.len() > 1 {
+        eprintln!(
+            "[{:>6.1}s] svx done ({} contigs): wrote {total_calls} calls ({total_pass} PASS)",
+            started.elapsed().as_secs_f64(),
+            targets.len(),
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_region(
+    base_cfg: &EarlyConfig,
+    fasta: &Fasta,
+    reader: &mut bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>,
+    header: &noodles_sam::Header,
+    mei_lib: Option<&mei::Library>,
+    tid: usize,
+    chrom: &str,
+    reg_start: i64,
+    reg_end: i64,
+    contig_len: i64,
+    fallback_insert: &mut Option<(f64, f64)>,
+    fallback_rlen: &mut Option<i64>,
+    w: &mut BufWriter<File>,
+    call_id: &mut usize,
+) -> std::io::Result<(usize, usize)> {
+    let started = Instant::now();
+    let mut cfg = base_cfg.clone();
     let (est_median_depth, est_insert, est_rlen) =
-        sample_bam_stats(&mut reader, &header, &chrom, reg_start, reg_end)?;
+        sample_bam_stats(reader, header, chrom, reg_start, reg_end)?;
+    if let Some(ins) = est_insert {
+        *fallback_insert = Some(ins);
+    }
+    if let Some(rl) = est_rlen {
+        *fallback_rlen = Some(rl);
+    }
+    let chosen_insert = est_insert.or(*fallback_insert);
+    let chosen_rlen = est_rlen.or(*fallback_rlen);
     if cfg.insert_median <= 0.0 {
-        cfg.insert_median = est_insert.map_or(380.0, |(m, _)| m);
+        cfg.insert_median = chosen_insert.map_or(380.0, |(m, _)| m);
     }
     if cfg.insert_sigma <= 0.0 {
-        cfg.insert_sigma = est_insert.map_or(165.0, |(_, s)| s);
+        cfg.insert_sigma = chosen_insert.map_or(165.0, |(_, s)| s);
     }
     if cfg.read_length <= 0 {
-        cfg.read_length = est_rlen.unwrap_or(151);
+        cfg.read_length = chosen_rlen.unwrap_or(151);
     }
 
     let mut chunks: Vec<(i64, i64)> = Vec::new();
@@ -4973,8 +5077,8 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
                 let (cs, ce) = chunks[idx];
                 let res = process_chunk(
                     &cfg.bam,
-                    &fasta,
-                    &chrom,
+                    fasta,
+                    chrom,
                     tid,
                     cs,
                     ce,
@@ -5103,10 +5207,9 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
         min_support_fraction: cfg.min_support_fraction,
         min_bridge_fraction: cfg.min_bridge_fraction,
         max_depth_factor: 3.0,
-        unx_rule: None,
         somatic: cfg.somatic,
     };
-    call::finish(&mut dedup_calls, &ev, &chrom, &fasta, &call_params);
+    call::finish(&mut dedup_calls, &ev, chrom, fasta, &call_params);
 
     // Exempt verified unknown-length <INS> calls (svlen == 0, alt == None) from `Small`, and
     // exempt depth-scaled supported assembled calls whose every base is covered by at least 1
@@ -5237,12 +5340,14 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
         }
     }
 
-    // Supplement with built-in MEI calling (Alu/L1/SVA/HERVK) + pair-only long deletions (>= 1 kb).
-    let mei_lib = mei::Library::human();
-    let mut direct_calls = mei::calls(tid, &chrom, &ev, &mei_lib, &fasta, false, None);
+    // Supplement with MEI calling (built-in or custom library) + pair-only long deletions (>= 1 kb).
+    let mut direct_calls = match mei_lib {
+        Some(lib) => mei::calls(tid, chrom, &ev, lib, fasta, cfg.mei_symbolic, None),
+        None => Vec::new(),
+    };
     let pair_calls = call::candidates(&ev, &call_params);
     direct_calls.extend(pair_calls);
-    call::finish(&mut direct_calls, &ev, &chrom, &fasta, &call_params);
+    call::finish(&mut direct_calls, &ev, chrom, fasta, &call_params);
     for d in &mut direct_calls {
         if d.kind == Kind::Ins && d.alt.is_none() && d.svlen == 0 {
             d.filters.retain(|&f| f != "Small");
@@ -5300,9 +5405,9 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
             &mut dedup_calls,
             &oh_pair_map,
             normal_bam,
-            &chrom,
+            chrom,
             contig_len,
-            &fasta,
+            fasta,
             &cfg,
             &costs,
         )?;
@@ -5315,7 +5420,7 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
             .as_ref()
             .filter(|a| c.end - c.start <= 10_000 && a.len() as i64 <= 10_000)
         {
-            let mut r = fasta.fetch(&chrom, c.start, c.end);
+            let mut r = fasta.fetch(chrom, c.start, c.end);
             let mut a = alt.clone();
             while !r.is_empty() && !a.is_empty() && r.last() == a.last() {
                 r.pop();
@@ -5329,17 +5434,16 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
         (c.tid, pos, c.end)
     });
 
-    let mut w = BufWriter::new(File::create(&cfg.out)?);
-    vcf::header(&mut w, &contigs, &cfg.sample)?;
-    for (i, c) in dedup_calls.iter().enumerate() {
-        vcf::record(&mut w, c, &chrom, &fasta, i)?;
+    for c in &dedup_calls {
+        vcf::record(w, c, chrom, fasta, *call_id)?;
+        *call_id += 1;
     }
 
     let pass = dedup_calls.iter().filter(|c| c.filters.is_empty()).count();
     let pairs_seen = stats.pairs_seen.load(Ordering::Relaxed);
     let pairs_merged = stats.pairs_merged.load(Ordering::Relaxed);
     eprintln!(
-        "[{:>6.1}s] early {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), wrote {} calls ({} PASS)",
+        "[{:>6.1}s] {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), wrote {} calls ({} PASS)",
         started.elapsed().as_secs_f64(),
         reg_start + 1,
         reg_end,
@@ -5363,7 +5467,7 @@ pub fn run(mut cfg: EarlyConfig) -> std::io::Result<()> {
         dedup_calls.len(),
         pass,
     );
-    Ok(())
+    Ok((dedup_calls.len(), pass))
 }
 
 /// Score every passing tumor call against reads from `--normal-bam` using the exact same

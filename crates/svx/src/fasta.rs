@@ -25,6 +25,10 @@ impl Fasta {
         Ok(Self { file: File::open(path)?, index })
     }
 
+    pub fn has_contig(&self, contig: &str) -> bool {
+        self.index.contains_key(contig)
+    }
+
     /// Uppercase bases of `[start, end)`, clipped to the contig. Empty for unknown contigs.
     pub fn fetch(&self, contig: &str, start: i64, end: i64) -> Vec<u8> {
         let Some(&(len, off, bases, width)) = self.index.get(contig) else {

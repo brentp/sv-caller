@@ -2,6 +2,8 @@
 
 `svx` is a standalone, pure-Rust short-read structural variant (SV) caller for germline and somatic calling across sequencing depths (15×–100×+).
 
+It streams reads in overlapping genomic tiles, merges unambiguous overlapping read pairs, error-corrects singleton k-mers, runs iterative multi-*k* de Bruijn graph assembly (`k = 31, 61, 95, 135`), aligns contigs back to the reference, and verifies/genotypes SVs (deletions, insertions, tandem duplications, symbolic unknown-length `<INS>`, pair-supported long deletions, and mobile-element insertions).
+
 ## Dependencies
 
 ### Build
@@ -10,12 +12,13 @@
 ### Runtime
 - **No external runtime libraries or binaries are required** to run `svx` itself — it compiles to a single self-contained binary using `noodles` for BAM/BGZF reading.
 - **Input file requirements**:
-  - Coordinate-sorted, indexed BAM (`.bam` + `.bam.bai`). `svx early` does **not** require `MQ`/`MC` tags; `svx call` requires `MQ` tags on aligned reads.
+  - Coordinate-sorted, indexed BAM (`.bam` + `.bam.bai`). `MQ` / `MC` tags are **not** required.
   - Reference FASTA with a `.fai` index (`.fa` + `.fa.fai`, e.g. created with `samtools faidx`).
 - **Optional external tools** (for compressing/indexing output VCFs or running benchmarks):
   - `bgzip` and `tabix` (from `htslib`) to compress and index output VCFs.
   - `samtools` / `bcftools` for BAM/VCF preparation.
   - `truvari` and `uv` (Python) for running the evaluation scripts in `scripts/`.
+  - `curl` and `awk` only if rebuilding the built-in human MEI consensus FASTA via `scripts/fetch-mei-library.sh`.
 
 ## Build & Test
 
@@ -28,37 +31,47 @@ The compiled binary is written to `target/release/svx`.
 
 ## Subcommands
 
-`svx` provides two calling subcommands:
+`svx` has a single calling subcommand: **`svx call`** (also available under the alias `svx early`).
 
-- **`svx early`** *(recommended)* — Streams reads in overlapping genomic tiles, merges unambiguous overlapping read pairs, error-corrects singleton k-mers, runs iterative multi-*k* de Bruijn graph assembly (`k = 31, 61, 95, 135`), aligns contigs back to the reference, and verifies/genotypes SVs (deletions, insertions, tandem duplications, symbolic unknown-length `<INS>`, and built-in human MEIs: Alu/L1/SVA/HERVK). Auto-estimates depth, insert-size distribution, and read length from the BAM, scales thresholds across sequencing depths, and supports germline, tumor-only somatic, and tumor-normal somatic calling.
-- **`svx call`** — Earlier evidence-first whole-BAM scanner with targeted local assembly. Scans the entire BAM for CIGAR gaps, split reads, discordant pairs, and soft-clip piles, then runs local assembly around candidate loci. Requires `--insert-median`, `--insert-sigma`, and `MQ` tags in the BAM.
+Library statistics (median depth, insert-size median/sigma, and read length) are estimated automatically per contig from the BAM, and depth-dependent thresholds scale automatically across sequencing depths.
 
 ## Usage Examples
 
-### 1. Germline SV calling (`svx early`)
+### 1. Whole-BAM germline SV calling
 
-Works across sequencing depths (15×, 30×, 60×, 100×+); depth, insert size, and read length are estimated automatically from the BAM:
+Omit `--region` to process all contigs in the BAM that are present in the reference FASTA (empty contigs are skipped automatically via the BAM index):
 
 ```bash
-target/release/svx early \
+target/release/svx call \
+  --bam sample.bam \
+  --reference GRCh38.fa \
+  --sample SAMPLE \
+  --threads 8 \
+  --out sample.vcf
+
+bgzip -f sample.vcf && tabix -p vcf sample.vcf.gz
+```
+
+### 2. Single contig or region
+
+`--region` accepts either a contig name (`chr20`) or a 1-based interval (`chr20:1-5000000`):
+
+```bash
+target/release/svx call \
   --bam sample.bam \
   --reference GRCh38.fa \
   --region chr20 \
   --sample SAMPLE \
   --threads 8 \
   --out sample.chr20.vcf
-
-bgzip -f sample.chr20.vcf && tabix -p vcf sample.chr20.vcf.gz
 ```
 
-`--region` accepts either a full contig (`chr20`) or a 1-based slice (`chr20:1-5000000`).
+### 3. Tumor-only somatic / low-VAF calling (`--somatic`)
 
-### 2. Tumor-only somatic / low-VAF calling (`svx early --somatic`)
-
-Enables mixture-VAF haplotype likelihoods, generalized likelihood-ratio genotyping, and disables germline diploid depth-drop filters (defaults adjust automatically to `--min-support 4`, `--min-allele-fraction 0.03`, `--min-support-fraction 0.0`, `--min-bridge-fraction 0.0`):
+Enables 3-component mixture-VAF haplotype likelihoods, generalized likelihood-ratio genotyping, and disables germline diploid depth-drop filters (defaults adjust automatically to `--min-support 4`, `--min-allele-fraction 0.03`, `--min-support-fraction 0.0`, `--min-bridge-fraction 0.0`):
 
 ```bash
-target/release/svx early --somatic \
+target/release/svx call --somatic \
   --bam tumor.bam \
   --reference GRCh38.fa \
   --region chr20 \
@@ -67,12 +80,12 @@ target/release/svx early --somatic \
   --out tumor.chr20.vcf
 ```
 
-### 3. Tumor + matched normal somatic calling (`svx early --normal-bam`)
+### 4. Tumor + matched normal somatic calling (`--normal-bam`)
 
 Supplying `--normal-bam` implies `--somatic`, scores passing tumor calls directly against reads from the matched normal BAM, annotates `NAD=<ref>,<alt>` and `SOMATIC` in `INFO`, and filters shared/germline calls as `Germline` (or `LowNormalDepth` when fewer than 3 normal reads span the reference locus):
 
 ```bash
-target/release/svx early \
+target/release/svx call \
   --bam tumor.bam \
   --normal-bam normal.bam \
   --reference GRCh38.fa \
@@ -82,30 +95,63 @@ target/release/svx early \
   --out somatic.chr20.vcf
 ```
 
-### 4. Evidence-first whole-BAM calling (`svx call`)
+## Mobile-Element Insertions (MEI)
 
-```bash
-target/release/svx call \
-  --bam sample.bam \
-  --reference GRCh38.fa \
-  --insert-median 380 \
-  --insert-sigma 165 \
-  --sample SAMPLE \
-  --out sample.vcf
-```
+`svx call` includes built-in clip-based mobile-element insertion calling enabled by default.
 
-## Key `svx early` Options
+### Built-in human library
+
+A compact human MEI consensus library ([`resources/mei/human_mei.fa`](resources/mei/human_mei.fa), CC0 consensus sequences from Dfam) is compiled directly into the `svx` binary — no external data files are needed at runtime. It contains 16 consensus entries covering the mobile elements active in humans:
+
+- **AluY** (6 subfamilies): `AluY`, `AluYa5`, `AluYb8`, `AluYb9`, `AluYc`, `AluYk4`
+- **LINE-1** (3 pieces): `L1HS_5end`, `L1P1_orf2`, `L1HS_3end`
+- **SVA** (6 subfamilies): `SVA_A`, `SVA_B`, `SVA_C`, `SVA_D`, `SVA_E`, `SVA_F`
+- **HERV-K**: `HERVK`
+
+To regenerate or inspect the Dfam accessions used, see [`scripts/fetch-mei-library.sh`](scripts/fetch-mei-library.sh).
+
+### How MEI calling works
+
+1. **Clip alignment**: Soft-clipped segments (`>= 20 bp`, from reads with `MAPQ >= 20`) are aligned on both strands against the consensus library using 11-mer seeding and banded Smith-Waterman (`>= 20 bp` aligned at `>= 80%` identity).
+2. **Reference-copy suppression**: Each clip is checked against the local reference within its own reach (`±40 bp`); clips matching the reference at `>= 90%` identity over `>= 60%` of the clip are discarded so existing reference copies do not trigger false calls.
+3. **Clustering & orientation**: Nearby clips are clustered (`<= 30 bp` gap, `<= 60 bp` span) and voted by element family and strand. A cluster must have evidence on both sides of the breakpoint, with a valid 3′ end (either a junction poly-A/T tail of `>= 10 bp` or an alignment reaching the consensus 3′ poly-A end) and an inferred insert length of at least `250 bp`.
+4. **VCF representation**:
+   - All MEI calls are annotated with `MEI=<family>` in the `INFO` field (e.g. `MEI=AluYa5`, `MEI=L1HS_3end`, `MEI=SVA_E`).
+   - **Alu, L1, and HERVK** calls emit the inferred consensus interval as a sequence-resolved `ALT` allele (with `SVLEN`) by default, unless `--mei-symbolic` is passed.
+   - **SVA** elements contain an internal variable-length VNTR (`0.5–4 kb`) whose copy number cannot be inferred from flanking short-read clips, so they are always emitted symbolically as `<INS>` (with `MEI=SVA_*` and no fabricated `SVLEN`).
+   - MEI calls are deduplicated against locally assembled insertions at the same locus (and filtered against `--normal-bam` in tumor-normal somatic mode).
+
+### Custom libraries & non-human genomes
+
+- **Non-human genomes / disabling MEI calling**: Pass `--no-mei` to disable MEI calling when analyzing non-human organisms without an appropriate consensus library:
+  ```bash
+  target/release/svx call --no-mei --bam mouse.bam --reference mm39.fa --out mouse.vcf
+  ```
+- **Custom consensus FASTA**: Pass `--mei-library <FASTA>` to supply your own mobile-element consensus sequences (e.g. mouse B1/B2/L1/IAP or another species' Dfam/Repbase consensus FASTA). The **first whitespace-delimited token** of each `>` header line is used as the `MEI=<family>` label in the output VCF:
+  ```bash
+  target/release/svx call \
+    --bam mouse.bam \
+    --reference mm39.fa \
+    --mei-library mouse_mei.fa \
+    --out mouse.vcf
+  ```
+- **Symbolic MEI output**: Pass `--mei-symbolic` to write all MEI calls symbolically as `<INS>` with `SVLEN` and `MEI=<family>` instead of emitting the consensus sequence in `ALT`.
+
+## Key `svx call` Options
 
 | Option | Default | Description |
 |---|---:|---|
 | `--bam <PATH>` | *(required)* | Input coordinate-sorted, indexed BAM (tumor BAM in somatic mode) |
 | `--normal-bam <PATH>` | *(none)* | Optional matched normal BAM for tumor-normal somatic filtering (implies `--somatic`) |
 | `--reference <PATH>` | *(required)* | Indexed reference FASTA (`.fai` required) |
-| `--region <REGION>` | *(required)* | Contig or 1-based interval (e.g. `chr20` or `chr20:30000000-35000000`) |
 | `--out <PATH>` | *(required)* | Output VCF path |
-| `--sample <NAME>` | `HG002` | Sample name written to VCF header |
+| `--region <REGION>` | *(all contigs)* | Optional contig or 1-based interval (e.g. `chr20` or `chr20:30000000-35000000`) |
+| `--sample <NAME>` | `SAMPLE` | Sample name written to VCF header |
 | `--threads <N>` | `8` | Worker threads (parallelized in 500 kb chunks) |
 | `--somatic` | `false` | Enable somatic / low-VAF calling mode |
+| `--mei-library <PATH>` | *(built-in human)* | Custom FASTA of mobile-element consensus sequences |
+| `--no-mei` | `false` | Disable mobile-element insertion calling |
+| `--mei-symbolic` | `false` | Emit all MEI calls symbolically as `<INS>` with `SVLEN` |
 | `--min-len <BP>` | `50` | Minimum SV length in bp |
 | `--min-support <N>` | `3` germline / `4` somatic | Minimum supporting fragments |
 | `--min-allele-fraction <F>` | `0.25` germline / `0.03` somatic | Minimum alternate allele fraction |
@@ -114,7 +160,7 @@ target/release/svx call \
 | `--insert-median`, `--insert-sigma`, `--read-length` | `0` (auto) | Override auto-estimated BAM library statistics |
 | `--no-unknown-ins` | `false` | Disable symbolic `<INS>` calls from opposing assembled overhangs |
 
-Run `target/release/svx early --help` or `target/release/svx call --help` for the full list of options.
+Run `target/release/svx call --help` for the full list of options.
 
 ## Development Notes & Benchmarks
 
