@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::evidence::{Clip, Side};
 use crate::reference::RefSource;
+use std::collections::{HashMap, HashSet};
 
 /// Clips on one side of one breakpoint.
 #[derive(Debug, Clone)]
@@ -97,6 +98,44 @@ impl ClipCluster<'_> {
             out.reverse();
         }
         out
+    }
+
+    /// Fraction of clip bases covered by an exact k-mer also seen on another
+    /// fragment in this cluster. Right clips are oriented out from the breakpoint
+    /// just like `consensus`; repeated bases from one fragment never count twice.
+    pub fn repeated_payload_share(&self, k: usize) -> f64 {
+        if k == 0 || self.clips.len() < 2 {
+            return 0.0;
+        }
+        let clips: Vec<_> = self.clips.iter().collect();
+        let total: usize = clips.iter().map(|c| c.seq.len()).sum();
+        let mut kmers: HashMap<&[u8], Vec<(usize, usize, u32)>> = HashMap::new();
+        for (i, c) in clips.iter().enumerate() {
+            if c.seq.len() >= k {
+                for start in 0..=c.seq.len() - k {
+                    let word = &c.seq[start..start + k];
+                    if word.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                        kmers.entry(word).or_default().push((i, start, c.frag));
+                    }
+                }
+            }
+        }
+        let mut covered: Vec<Vec<bool>> = clips.iter().map(|c| vec![false; c.seq.len()]).collect();
+        for occurrences in kmers.values() {
+            let distinct: HashSet<_> = occurrences.iter().map(|&(_, _, frag)| frag).collect();
+            if distinct.len() < 2 {
+                continue;
+            }
+            for &(i, start, _) in occurrences {
+                covered[i][start..start + k].fill(true);
+            }
+        }
+        let repeated: usize = covered.iter().flatten().filter(|v| **v).count();
+        if total == 0 {
+            0.0
+        } else {
+            repeated as f64 / total as f64
+        }
     }
 }
 
@@ -277,6 +316,42 @@ mod tests {
             b"TTACGT",
             "right-side clips align at their ends"
         );
+    }
+
+    #[test]
+    fn repeated_payload_requires_an_independent_fragment() {
+        let clips = [
+            clip(100, Side::Left, b"ACGTACGTACGTACGTACGTACGT", 1),
+            clip(100, Side::Left, b"ACGTACGTACGTACGTACGTACGT", 2),
+        ];
+        let c = cluster_clips(&clips, 0);
+        assert_eq!(c[0].repeated_payload_share(21), 1.0);
+
+        let duplicates = [clips[0].clone(), clips[0].clone()];
+        let c = cluster_clips(&duplicates, 0);
+        assert_eq!(c[0].repeated_payload_share(21), 0.0);
+
+        let unrelated = [
+            clip(100, Side::Left, b"ACGTACGTACGTACGTACGTACGT", 1),
+            clip(100, Side::Left, b"TTTTCCCCAAAAGGGGTTTTCCCC", 2),
+        ];
+        let c = cluster_clips(&unrelated, 0);
+        assert_eq!(c[0].repeated_payload_share(21), 0.0);
+
+        let shifted = [
+            clip(100, Side::Left, b"ACGTACGTACGTACGTACGTACGT", 1),
+            clip(102, Side::Left, b"ACGTACGTACGTACGTACGTACGT", 2),
+        ];
+        let c = cluster_clips(&shifted, 5);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].repeated_payload_share(21), 1.0);
+
+        let ambiguous = [
+            clip(100, Side::Left, b"NNNNNNNNNNNNNNNNNNNNNNNN", 1),
+            clip(100, Side::Left, b"NNNNNNNNNNNNNNNNNNNNNNNN", 2),
+        ];
+        let c = cluster_clips(&ambiguous, 0);
+        assert_eq!(c[0].repeated_payload_share(21), 0.0);
     }
 
     #[test]

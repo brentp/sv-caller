@@ -4,7 +4,7 @@
 //! scoring. Compute proposals against the complete original read set and apply them only to
 //! the assembly copy. This deliberately corrects only isolated substitution errors with
 //! independent local evidence; it does not repair indels or reads with ambiguous contexts.
-use std::collections::HashMap;
+use crate::fasthash::HashMap;
 
 use crate::evidence::FragId;
 
@@ -59,7 +59,7 @@ pub(crate) fn correct_assembly_reads(reads: &[(FragId, &[u8])]) -> Vec<Vec<u8>> 
 
     // Each encoded word records at most three *distinct fragments*. Repeated observations
     // within a fragment, including duplicate read records, never manufacture support.
-    let mut support: HashMap<u64, Support> = HashMap::new();
+    let mut support: HashMap<u64, Support> = HashMap::default();
     for &(frag, read) in reads {
         if read.len() < K {
             continue;

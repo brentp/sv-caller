@@ -19,8 +19,56 @@ pub const QC_FAIL: u16 = 0x200;
 pub const DUPLICATE: u16 = 0x400;
 pub const SUPPLEMENTARY: u16 = 0x800;
 
+/// Eligible reads to see before the first mate-tag check, so a BAM without the tags
+/// fails within seconds rather than after a whole-genome scan.
+pub const MATE_TAG_EARLY_CHECK: u64 = 100_000;
+
 /// A CIGAR operation, as its SAM letter and length.
 pub type CigarOp = (u8, u32);
+
+/// How many reads that could carry `MQ` and `MC` do.
+///
+/// Discordant pairs, outward-facing pairs and fragment spans need these tags, so a BAM
+/// without them would run but silently lose that evidence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MateTagCoverage {
+    /// Primary, mapped reads with a mapped mate that are not duplicates or QC failures.
+    pub eligible: u64,
+    pub mq: u64,
+    pub mc: u64,
+}
+
+impl MateTagCoverage {
+    pub fn observe(&mut self, a: &Alignment) {
+        const IGNORED: u16 =
+            UNMAPPED | MATE_UNMAPPED | SECONDARY | QC_FAIL | DUPLICATE | SUPPLEMENTARY;
+        if !a.has(PAIRED) || a.has(IGNORED) {
+            return;
+        }
+        self.eligible += 1;
+        self.mq += u64::from(a.mate_mapq.is_some());
+        self.mc += u64::from(a.mate_cigar.is_some());
+    }
+
+    /// Fail unless each tag is on most eligible reads, meaning more than half. A BAM with
+    /// no eligible reads passes, since the tags have nothing to describe.
+    pub fn check(&self) -> Result<()> {
+        let missing: Vec<String> = [("MQ", self.mq), ("MC", self.mc)]
+            .into_iter()
+            .filter(|&(_, present)| present.saturating_mul(2) <= self.eligible && self.eligible > 0)
+            .map(|(tag, present)| format!("{tag} on {present} of {}", self.eligible))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "most paired reads lack mate tags ({}). The caller needs MQ and MC for discordant \
+             pairs, outward-facing pairs and fragment spans. Add both to the BAM, for example \
+             with `dupblaster --add-mate-tags`",
+            missing.join(", ")
+        )))
+    }
+}
 
 /// One alignment. Coordinates are 0-based. Sequence is in reference orientation,
 /// as stored in BAM.
@@ -222,5 +270,68 @@ mod tests {
     fn spans_count_reference_operations_only() {
         let c = parse_cigar("5H10S20M5D3I2N4=1X").unwrap();
         assert_eq!(ref_span(&c), 20 + 5 + 2 + 4 + 1);
+    }
+
+    fn paired(mq: Option<u8>, mc: Option<&str>) -> Alignment {
+        Alignment {
+            flags: PAIRED,
+            mate_mapq: mq,
+            mate_cigar: mc.map(str::to_owned),
+            ..Alignment::default()
+        }
+    }
+
+    fn coverage(reads: &[Alignment]) -> MateTagCoverage {
+        let mut c = MateTagCoverage::default();
+        reads.iter().for_each(|a| c.observe(a));
+        c
+    }
+
+    #[test]
+    fn tagged_reads_pass_and_each_missing_tag_is_named() {
+        let both = paired(Some(60), Some("151M"));
+        assert!(coverage(&[both]).check().is_ok());
+
+        let no_mq = coverage(&[paired(None, Some("151M"))]).check().unwrap_err();
+        assert!(no_mq.to_string().contains("(MQ on 0 of 1)"), "{no_mq}");
+
+        let no_mc = coverage(&[paired(Some(60), None)]).check().unwrap_err();
+        assert!(no_mc.to_string().contains("(MC on 0 of 1)"), "{no_mc}");
+
+        let neither = coverage(&[paired(None, None)]).check().unwrap_err();
+        assert!(
+            neither.to_string().contains("(MQ on 0 of 1, MC on 0 of 1)"),
+            "{neither}"
+        );
+    }
+
+    #[test]
+    fn most_means_more_than_half_of_reads() {
+        let tagged = paired(Some(60), Some("151M"));
+        let bare = paired(None, None);
+        assert!(coverage(&[tagged.clone(), bare.clone()]).check().is_err());
+        assert!(coverage(&[tagged.clone(), tagged, bare]).check().is_ok());
+    }
+
+    #[test]
+    fn only_reads_that_could_carry_the_tags_count() {
+        for flags in [
+            0,
+            PAIRED | UNMAPPED,
+            PAIRED | MATE_UNMAPPED,
+            PAIRED | SECONDARY,
+            PAIRED | SUPPLEMENTARY,
+            PAIRED | DUPLICATE,
+            PAIRED | QC_FAIL,
+        ] {
+            let read = Alignment {
+                flags,
+                ..Alignment::default()
+            };
+            let c = coverage(&[read]);
+            assert_eq!(c.eligible, 0, "flags {flags:#x}");
+            assert!(c.check().is_ok(), "flags {flags:#x}");
+        }
+        assert!(MateTagCoverage::default().check().is_ok());
     }
 }

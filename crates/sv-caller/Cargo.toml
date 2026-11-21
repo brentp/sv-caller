@@ -10,6 +10,7 @@ clap = { version = "4", features = ["derive"] }
 noodles-bam = "0.98"
 noodles-bgzf = "0.52"
 noodles-sam = "0.93"
+rustc-hash = "2.1.1"
 thiserror = "2"
 # Local checkout, which has the free text start this needs.
 wfa2lib-rs = { path = "../../../wfa2lib-rs", default-features = false }

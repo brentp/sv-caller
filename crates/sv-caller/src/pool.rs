@@ -13,7 +13,9 @@
 //! The index here holds every k-mer of every pooled read, which suits a test panel. A
 //! whole genome's pool is far larger, and would need a sampled index or a filtering pass.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use crate::fasthash::{HashMap, HashSet};
 
 use crate::assemble::reverse_complement;
 use crate::bam::{Alignment, REVERSE};
@@ -75,8 +77,8 @@ pub struct PoolIndex<'a> {
 
 impl<'a> PoolIndex<'a> {
     pub fn new(reads: &'a [PoolRead], max_kmer_reads: usize) -> Self {
-        let mut kmers: HashMap<u64, Vec<u32>> = HashMap::new();
-        let mut frags: HashMap<FragId, Vec<u32>> = HashMap::new();
+        let mut kmers: HashMap<u64, Vec<u32>> = HashMap::default();
+        let mut frags: HashMap<FragId, Vec<u32>> = HashMap::default();
         for (i, r) in reads.iter().enumerate() {
             frags.entry(r.frag).or_default().push(i as u32);
             for (_, fw, rc) in codes(&r.seq) {
@@ -114,9 +116,9 @@ impl<'a> PoolIndex<'a> {
         }
         let local: HashSet<u64> = codes(window).map(|(_, fw, rc)| fw.min(rc)).collect();
         // Every k-mer met so far, on the strand of the seeds.
-        let mut along: HashSet<u64> = HashSet::new();
-        let mut visited: HashSet<u64> = HashSet::new();
-        let mut placed: HashSet<u32> = HashSet::new();
+        let mut along: HashSet<u64> = HashSet::default();
+        let mut visited: HashSet<u64> = HashSet::default();
+        let mut placed: HashSet<u32> = HashSet::default();
         let mut pending: VecDeque<Vec<u8>> = seeds.map(<[u8]>::to_vec).collect();
         let mut out = Vec::new();
         while let Some(seq) = pending.pop_front() {
@@ -199,7 +201,7 @@ pub fn bridging_fragments(
     span_range: (i64, i64),
     max_mismatch: f64,
 ) -> u32 {
-    let mut places: HashMap<u64, Option<usize>> = HashMap::new();
+    let mut places: HashMap<u64, Option<usize>> = HashMap::default();
     for (p, fw, _) in codes(contig) {
         places
             .entry(fw)
@@ -228,8 +230,8 @@ pub fn bridging_fragments(
         let wrong = bases.iter().zip(seq).filter(|(a, b)| a != b).count();
         (wrong as f64 <= seq.len() as f64 * max_mismatch).then_some((d, end))
     };
-    let mut seen: HashSet<(FragId, &[u8])> = HashSet::new();
-    let mut extents: HashMap<FragId, (i64, i64, u32)> = HashMap::new();
+    let mut seen: HashSet<(FragId, &[u8])> = HashSet::default();
+    let mut extents: HashMap<FragId, (i64, i64, u32)> = HashMap::default();
     for &(frag, seq) in reads {
         if !seen.insert((frag, seq)) {
             continue;
@@ -288,7 +290,7 @@ pub fn anchored_allele(
     min_change: i64,
     max_free: usize,
 ) -> Option<AnchoredAllele> {
-    let mut positions: HashMap<u64, Option<usize>> = HashMap::new();
+    let mut positions: HashMap<u64, Option<usize>> = HashMap::default();
     for (p, fw, _) in codes(window) {
         positions
             .entry(fw)

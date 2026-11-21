@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use sv_caller::bam::BamScan;
+use sv_caller::bam::{BamScan, MATE_TAG_EARLY_CHECK, MateTagCoverage};
 use sv_caller::vcf::{write_candidates, write_vcf};
 use sv_caller::{Config, Extractor, Fasta, Library, call_evidence};
 
@@ -74,6 +74,12 @@ enum Command {
         /// Require orthogonal support for long, mostly deleted replacement intervals.
         #[arg(long)]
         require_deletion_support: bool,
+        /// Require independent repeated payload at both unknown-insertion clip flanks.
+        #[arg(long)]
+        validate_unknown_insertions: bool,
+        /// Require genotype allele confidence to meet the existing site confidence threshold.
+        #[arg(long)]
+        require_allele_confidence: bool,
         /// Also write every candidate, including unresolved ones, to this TSV.
         #[arg(long)]
         candidates: Option<PathBuf>,
@@ -111,6 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assembly_background_balance,
         retain_graph_alleles,
         require_deletion_support,
+        validate_unknown_insertions,
+        require_allele_confidence,
     } = Cli::parse().command;
     let start = Instant::now();
     let config = Config {
@@ -121,6 +129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         asm_balance_background: assembly_background_balance,
         asm_retain_graph: retain_graph_alleles,
         deletion_support_check: require_deletion_support,
+        validate_unknown_insertions,
+        require_allele_confidence,
         expand_min_span_log_likelihood: repeat_span_min_llr,
         ..Config::default()
     };
@@ -134,7 +144,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let contigs = scan.contigs.clone();
     let mut extractor = Extractor::new(&config, &library, &contigs);
     let mut n = 0u64;
+    let mut mate_tags = MateTagCoverage::default();
     scan.for_each(|a| {
+        mate_tags.observe(&a);
+        if mate_tags.eligible == MATE_TAG_EARLY_CHECK {
+            mate_tags.check()?;
+        }
         extractor.push(&a);
         n += 1;
         if n.is_multiple_of(5_000_000) {
@@ -142,9 +157,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(())
     })?;
+    mate_tags.check()?;
     eprintln!(
-        "[{:>7.1}s] scanned {n} records, clustering",
-        start.elapsed().as_secs_f64()
+        "[{:>7.1}s] scanned {n} records, clustering; of {} reads with mapped mates, {} have MQ and {} have MC",
+        start.elapsed().as_secs_f64(),
+        mate_tags.eligible,
+        mate_tags.mq,
+        mate_tags.mc,
     );
     let evidence = extractor.finish();
     eprintln!(

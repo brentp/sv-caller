@@ -14,7 +14,9 @@
 //! alone may not settle, so [`HaplotypeFit`] compares haplotypes by whole fragments.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
+
+use crate::fasthash::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 
 use crate::config::Library;
@@ -44,7 +46,7 @@ impl Hasher for KmerHasher {
     }
 }
 
-type KmerMap<K, V> = HashMap<K, V, BuildHasherDefault<KmerHasher>>;
+type KmerMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<KmerHasher>>;
 
 /// Limits on one search.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,9 +116,9 @@ const BASES: [u8; 4] = *b"ACGT";
 
 /// Positions in `window` of the k-mers it holds exactly once.
 fn unique_kmers(window: &[u8], k: usize) -> HashMap<&[u8], usize> {
-    let mut seen: HashMap<&[u8], Option<usize>> = HashMap::new();
+    let mut seen: HashMap<&[u8], Option<usize>> = HashMap::default();
     if window.len() < k {
-        return HashMap::new();
+        return HashMap::default();
     }
     for (p, w) in window.windows(k).enumerate() {
         seen.entry(w).and_modify(|e| *e = None).or_insert(Some(p));
@@ -275,7 +277,7 @@ impl Mates {
         library: &Library,
         config: &crate::config::Config,
     ) -> Option<Self> {
-        let mut by_frag: HashMap<FragId, Vec<&[u8]>> = HashMap::new();
+        let mut by_frag: HashMap<FragId, Vec<&[u8]>> = HashMap::default();
         for &(f, s) in placed {
             let v = by_frag.entry(f).or_default();
             if !v.contains(&s) {
@@ -489,7 +491,7 @@ pub fn anchored_paths(
         &tables,
         priority.as_ref(),
         None,
-        &HashSet::new(),
+        &HashSet::default(),
         window,
         active,
         params,
@@ -530,15 +532,15 @@ pub(crate) fn search(
     let mut tails = vec![0u8; longest];
     tails[longest - first.len()..].copy_from_slice(first);
     let mut heap = BinaryHeap::from([(Reverse(0u32), Reverse(0u32))]);
-    let mut seen: HashSet<(u64, u32)> = HashSet::new();
-    let mut laps: HashMap<u64, u32> = HashMap::new();
+    let mut seen: HashSet<(u64, u32)> = HashSet::default();
+    let mut laps: HashMap<u64, u32> = HashMap::default();
     let mut buf = vec![0u8; longest + 1];
     let mut out: Vec<AnchoredPath> = Vec::new();
     let mut small: Vec<AnchoredPath> = Vec::new();
-    let mut alleles: HashSet<(usize, usize, Vec<u8>)> = HashSet::new();
+    let mut alleles: HashSet<(usize, usize, Vec<u8>)> = HashSet::default();
     // Paths of one size mostly differ by a few bases. Keeping too many of them would use up
     // `max_paths` before other sizes were reached, and a size is what is in question.
-    let mut per_size: HashMap<i64, u32> = HashMap::new();
+    let mut per_size: HashMap<i64, u32> = HashMap::default();
     let mut steps = 0usize;
 
     while let Some((Reverse(cost), Reverse(at))) = heap.pop() {
@@ -801,7 +803,7 @@ pub struct HaplotypeFit<'a> {
 
 impl<'a> HaplotypeFit<'a> {
     pub fn new(reads: &[(FragId, &'a [u8])], library: &Library, max_mismatch: f64) -> Self {
-        let mut by_frag: HashMap<FragId, Vec<&'a [u8]>> = HashMap::new();
+        let mut by_frag: HashMap<FragId, Vec<&'a [u8]>> = HashMap::default();
         for &(f, s) in reads {
             let v = by_frag.entry(f).or_default();
             if !v.contains(&s) {

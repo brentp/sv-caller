@@ -47,3 +47,4 @@ pub fn call_records<'a>(
 }
 
 mod correction;
+mod fasthash;

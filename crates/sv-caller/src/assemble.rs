@@ -8,7 +8,9 @@
 //! whole reads fit it, in the same test as every other candidate.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+
+use crate::fasthash::{HashMap, HashSet};
 
 use wfa2lib_rs::aligner::{Affine2pAligner, AlignStatus, AlignmentScope};
 use wfa2lib_rs::penalties::{Affine2pPenalties, WavefrontPenalties};
@@ -86,7 +88,7 @@ impl Region {
             .context
             .iter()
             .map(|&i| (evidence.context[i].frag, evidence.context[i].seq.as_slice()));
-        let mut existing: HashMap<FragId, Vec<&[u8]>> = HashMap::new();
+        let mut existing: HashMap<FragId, Vec<&[u8]>> = HashMap::default();
         let mut seqs = Vec::new();
         for (frag, seq) in reads.chain(rescued).chain(context) {
             if !self.alternatives.is_empty() {
@@ -94,7 +96,7 @@ impl Region {
             }
             seqs.push((frag, Cow::Borrowed(seq)));
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for &i in &self.alternatives {
             let hit = &evidence.alternatives.hits[i];
             let read = &evidence.alternatives.reads[hit.read];
@@ -239,7 +241,7 @@ pub fn assemble(
     max_contigs: usize,
     max_len: usize,
 ) -> Vec<Contig> {
-    let mut counts: HashMap<&[u8], u32> = HashMap::new();
+    let mut counts: HashMap<&[u8], u32> = HashMap::default();
     for r in reads {
         if r.len() < k {
             continue;
@@ -254,7 +256,7 @@ pub fn assemble(
     let mut seeds: Vec<(&[u8], u32)> = counts.iter().map(|(w, n)| (*w, *n)).collect();
     seeds.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
 
-    let mut used: HashSet<Vec<u8>> = HashSet::new();
+    let mut used: HashSet<Vec<u8>> = HashSet::default();
     let mut contigs = Vec::new();
     for (seed, _) in seeds {
         if contigs.len() >= max_contigs {
@@ -263,7 +265,7 @@ pub fn assemble(
         if used.contains(seed) {
             continue;
         }
-        let mut seen: HashSet<Vec<u8>> = HashSet::from([seed.to_vec()]);
+        let mut seen: HashSet<Vec<u8>> = [seed.to_vec()].into_iter().collect();
         let mut looped = false;
         let right = extend(seed, &counts, &mut seen, &mut looped, max_len, true);
         let left = extend(seed, &counts, &mut seen, &mut looped, max_len, false);
@@ -329,7 +331,7 @@ pub fn assemble_longest_context_within(
     let counts: Vec<HashMap<&[u8], u32>> = ks
         .iter()
         .map(|&k| {
-            let mut c: HashMap<&[u8], u32> = HashMap::new();
+            let mut c: HashMap<&[u8], u32> = HashMap::default();
             for r in reads.iter().filter(|r| r.len() >= k) {
                 for w in r.windows(k) {
                     if !w.contains(&b'N') {
@@ -348,7 +350,7 @@ pub fn assemble_longest_context_within(
     let walk = |mut seq: Vec<u8>| -> Contig {
         let mut looped = false;
         for rightward in [true, false] {
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            let mut seen: HashSet<Vec<u8>> = HashSet::default();
             while seq.len() < max_len {
                 let Some(b) = next_base(&seq, &ks, &counts, rightward) else {
                     break;
@@ -374,7 +376,7 @@ pub fn assemble_longest_context_within(
         }
         Contig { seq, looped }
     };
-    let mut used: HashSet<Vec<u8>> = HashSet::new();
+    let mut used: HashSet<Vec<u8>> = HashSet::default();
     let mut contigs = Vec::new();
     for (seed, _) in seeds {
         if contigs.len() >= max_contigs {
@@ -878,7 +880,7 @@ fn locus_reads<'a>(
         .into_iter()
         .collect();
     let mut input: Vec<&[u8]> = Vec::with_capacity(all.len());
-    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let mut seen: HashSet<&[u8]> = HashSet::default();
     let mut placed: Vec<(FragId, &[u8])> = Vec::with_capacity(all.len());
     let local = held.len() - from_alternatives;
     for (i, (f, s)) in held.iter().enumerate() {
@@ -948,7 +950,7 @@ pub fn locus_paths(
         &tables,
         None,
         mates.as_ref(),
-        &HashSet::new(),
+        &HashSet::default(),
         window,
         active,
         &params,
@@ -1031,8 +1033,8 @@ pub fn scored_paths(
 /// no event, and most tried on one structural edit.
 const MAX_BACKGROUND_HAPLOTYPES: usize = 8;
 const MAX_CARRIERS: usize = 4;
-/// Alignment budget for reducing an allele. It bounds memory, and an allele costing more than
-/// this holds more than small differences and one or two gaps, so it is left whole.
+/// Alignment budget per reduction block. Unique anchors may split a net deletion
+/// into individually bounded blocks when whole-allele alignment exceeds this budget.
 const MAX_REDUCE_SCORE: i32 = 1_024;
 
 /// Alleles reduced to their structural edits. A path spells its haplotype's small variants too,
@@ -1059,7 +1061,7 @@ fn reduced_alleles(
     let mut was_walked: Vec<bool> = Vec::new();
     let mut carriers: Vec<Vec<AnchoredPath>> = Vec::new();
     let mut backgrounds: Vec<AnchoredPath> = Vec::new();
-    let mut at: HashMap<(i64, i64, Vec<u8>), usize> = HashMap::new();
+    let mut at: HashMap<(i64, i64, Vec<u8>), usize> = HashMap::default();
     let min_structural = i64::from(config.min_sv_len);
     for (i, a) in alleles.into_iter().enumerate() {
         let is_walked = i < walked;
@@ -1086,24 +1088,25 @@ fn reduced_alleles(
         let alt = a.alt.as_deref().unwrap_or_default();
         let (start, end) = ((a.start - lo) as usize, (a.end - lo) as usize);
         let bounded = alt.len().abs_diff(end - start) <= MAX_REDUCE_SCORE as usize;
-        let ops = if alt.is_empty() || end <= start {
+        let mut ops = if alt.is_empty() || end <= start {
             None
         } else if bounded {
             aligner
                 .end_to_end(alt, &window[start..end])
                 .map(<[u8]>::to_vec)
-        } else if alt.len() < end - start {
+        } else {
+            None
+        };
+        if ops.is_none() && !alt.is_empty() && end > start && alt.len() < end - start {
             // Long gains can have indistinguishable repeat-copy counts. Preserve their
             // existing competition until fragment evidence can choose among them.
-            anchored_ops(alt, &window[start..end], 31, |a, r| {
+            ops = anchored_ops(alt, &window[start..end], 31, |a, r| {
                 if a.len().abs_diff(r.len()) > MAX_REDUCE_SCORE as usize {
                     return None;
                 }
                 aligner.end_to_end(a, r).map(<[u8]>::to_vec)
-            })
-        } else {
-            None
-        };
+            });
+        }
         let reduced = ops.as_deref().and_then(|ops| {
             reduce(
                 ops,
@@ -1278,8 +1281,8 @@ fn compare_alleles(
     }
     // The likeliest allele of each of the likeliest sizes go on to the diploid model, which
     // tells sizes apart better. Beyond those, only what explains other fragments stays.
-    let mut sizes: HashSet<i64> = HashSet::new();
-    let mut chosen: HashSet<usize> = HashSet::new();
+    let mut sizes: HashSet<i64> = HashSet::default();
+    let mut chosen: HashSet<usize> = HashSet::default();
     for &i in &order {
         let a = &alleles[i];
         let change = a.alt.as_deref().map_or(0, <[u8]>::len) as i64 - (a.end - a.start);
@@ -1335,7 +1338,18 @@ pub fn assembled_alleles(
     let mut aligner = ContigAligner::new(config.asm_max_score);
     let mut all_alleles = BTreeSet::new();
     let pool_index = PoolIndex::new(&evidence.pool, config.asm_pool_max_kmer_reads);
-    for region in &regions {
+    let started = std::time::Instant::now();
+    let mut slow = 0.0f64;
+    for (index, region) in regions.iter().enumerate() {
+        if index > 0 && index % 1000 == 0 {
+            eprintln!(
+                "[assembly] {index}/{} regions in {:.1}s ({:.1}s in regions over 5s)",
+                regions.len(),
+                started.elapsed().as_secs_f64(),
+                slow
+            );
+        }
+        let region_started = std::time::Instant::now();
         let mut alleles = BTreeSet::new();
         let Some(contig_name) = name_of(region.tid) else {
             continue;
@@ -1353,7 +1367,7 @@ pub fn assembled_alleles(
             lo as u64,
             (region.end + config.asm_pad) as u64,
         )?;
-        let mut tried = HashSet::new();
+        let mut tried = HashSet::default();
         let mut tails: BTreeSet<(i64, Side, Vec<u8>)> = BTreeSet::new();
         // Ambiguous reads can complete a repeat, but they can also add copies from elsewhere
         // that steer a walk off the path local reads spell. So assemble with and without
@@ -1548,8 +1562,27 @@ pub fn assembled_alleles(
                 region, evidence, &window, &nearby, lo, &recruited, alleles, config, library,
             );
         }
+        let took = region_started.elapsed().as_secs_f64();
+        if took > 5.0 {
+            slow += took;
+            eprintln!(
+                "[assembly] slow region {}:{}-{} took {took:.1}s: {} reads, {} context, {} rescued, {} alternatives",
+                contig_name,
+                region.start,
+                region.end,
+                region.reads.len(),
+                region.context.len(),
+                region.rescued.len(),
+                region.alternatives.len()
+            );
+        }
         all_alleles.append(&mut alleles);
     }
+    eprintln!(
+        "[assembly] {} regions in {:.1}s ({slow:.1}s in regions over 5s)",
+        regions.len(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(all_alleles.into_iter().collect())
 }
 
@@ -1585,13 +1618,13 @@ fn hidden_split_alleles(
     if window.len() < SEED {
         return Vec::new();
     }
-    let mut seeds: HashMap<&[u8], Vec<i64>> = HashMap::new();
+    let mut seeds: HashMap<&[u8], Vec<i64>> = HashMap::default();
     for (i, w) in window.windows(SEED).enumerate() {
         seeds.entry(w).or_default().push(i as i64);
     }
     let min_change = i64::from(config.min_sv_len);
     let overhang = config.fit_min_overhang as usize;
-    let mut votes: HashMap<(i64, i64), Vote> = HashMap::new();
+    let mut votes: HashMap<(i64, i64), Vote> = HashMap::default();
     for &i in &region.reads {
         let r = &evidence.reads[i];
         let len = r.seq.len();
@@ -2161,6 +2194,30 @@ mod tests {
     }
 
     #[test]
+    fn background_can_exceed_the_budget_even_when_net_loss_does_not() {
+        let window = random(5_000, 883);
+        let mut background = window[400..4_400].to_vec();
+        for at in (20..3_980).step_by(50) {
+            if !(1_200..2_000).contains(&at) {
+                swap(&mut background[at]);
+            }
+        }
+        let mut alt = background.clone();
+        alt.drain(1_200..2_000);
+        // The net loss fits the old guard, but gap opening plus background edits
+        // exceed the whole-alignment budget. Per-block reduction remains bounded.
+        let mut aligner = ContigAligner::new(MAX_REDUCE_SCORE);
+        assert!(aligner.end_to_end(&alt, &window[400..4_400]).is_none());
+        let (alleles, carriers, backgrounds) = reduced(&window, replacing(400, 4_400, alt.clone()));
+        assert_eq!(alleles.len(), 1);
+        let mut expected = window.clone();
+        expected.drain(1_600..2_400);
+        assert_eq!(apply_allele(&window, &alleles[0]), expected);
+        assert_eq!(carriers[0][0].alt, alt);
+        assert_eq!(backgrounds[0].alt, background);
+    }
+
+    #[test]
     fn kilobase_deletions_keep_the_background_competitor() {
         let window = random(5_000, 881);
         let mut background = window[400..4_400].to_vec();
@@ -2355,7 +2412,7 @@ mod tests {
         let (window, seq) = edited(700, 900, b"");
         let mut contig = Contig { seq, looped: true };
         let mut aligner = ContigAligner::new(Config::default().asm_max_score);
-        let mut tried = HashSet::new();
+        let mut tried = HashSet::default();
         let strict = Config {
             asm_reject_looped: true,
             ..Config::default()
@@ -2371,7 +2428,7 @@ mod tests {
                 &contig,
                 &window,
                 &Config::default(),
-                &mut HashSet::new()
+                &mut HashSet::default()
             )
             .is_some()
         );

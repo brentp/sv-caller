@@ -38,6 +38,7 @@ const HEADER: &str = "\
 ##FILTER=<ID=NoDeletionSupport,Description=\"Large deletion contradicted by depth and fragment evidence\">
 ##FILTER=<ID=FlatDepth,Description=\"Depth across a long tandem duplication is no higher than beside it\">
 ##FILTER=<ID=GenotypeRef,Description=\"The likeliest diploid genotype at this locus is homozygous reference\">
+##FILTER=<ID=LowAlleleGQ,Description=\"Too little posterior support for the reported allele\">
 ##FILTER=<ID=LowGQ,Description=\"Too little confidence that this locus differs from the reference\">
 ##INFO=<ID=ALLELE_GQ,Number=1,Type=Float,Description=\"Phred probability that no haplotype carries this allele\">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype; a missing allele means another alternate allele, reported on its own line\">

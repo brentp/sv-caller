@@ -34,6 +34,8 @@ pub struct Config {
     pub insertion_pair_reads: f64,
     /// Smallest overlap to join the two sides of an insertion.
     pub insertion_min_overlap: u32,
+    /// Require independently repeated clip payload on each flank of unknown insertions.
+    pub validate_unknown_insertions: bool,
     /// How far an aligner can extend a read past a junction before clipping it. A
     /// pair's inner edge can overrun a true breakpoint by about this much.
     pub pair_overrun: i64,
@@ -89,6 +91,8 @@ pub struct Config {
     pub genotype: bool,
     /// Lowest `-10 log10 P(reference homozygote)` for a genotyped allele to pass: Manta's MinGQ.
     pub genotype_min_gq: f64,
+    /// Require the reported allele, not only a nonreference locus, to meet that confidence.
+    pub require_allele_confidence: bool,
     /// Most alleles scored at one locus, the best-supported first. Pairs grow as its square.
     pub genotype_max_alleles: usize,
     /// Also apply the read-balance test to genotyped alleles.
@@ -234,6 +238,7 @@ impl Default for Config {
             realign_max_mismatch: 0.1,
             insertion_pair_reads: 1.0,
             insertion_min_overlap: 15,
+            validate_unknown_insertions: false,
             pair_overrun: 30,
             locus_window: 1.0,
             fit_max_mismatch: 0.01,
@@ -254,6 +259,7 @@ impl Default for Config {
             unexplained_fraction: 0.1,
             genotype: true,
             genotype_min_gq: 20.0,
+            require_allele_confidence: false,
             genotype_max_alleles: 7,
             genotype_read_balance: true,
             genotype_span_veto: true,

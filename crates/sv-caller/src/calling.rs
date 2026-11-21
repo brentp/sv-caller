@@ -623,6 +623,13 @@ fn apply_filters(c: &mut Candidate, config: &Config) {
     {
         c.filters.push("FlatDepth");
     }
+    // High P(any ALT) does not imply high P(this precise allele). Competing
+    // repeat sizes can leave one winner with very little posterior support.
+    if config.require_allele_confidence && c.filters.is_empty() && has_allele(c)
+        && c.genotype.as_ref().is_some_and(|g| g.allele_gq < config.genotype_min_gq)
+    {
+        c.filters.push("LowAlleleGQ");
+    }
 }
 
 /// True if a fragment with these outward-facing reads could lie across this junction.
@@ -1317,6 +1324,16 @@ fn unresolved(cluster: &ClipCluster<'_>) -> Candidate {
     c
 }
 
+/// Lazily cache the repeated clip-payload score while resolving opposing clusters.
+/// The cache is only allocated when the opt-in check is enabled.
+fn repeated_payload_supported(
+    cache: &mut [Option<f64>],
+    clusters: &[ClipCluster<'_>],
+    index: usize,
+) -> bool {
+    *cache[index].get_or_insert_with(|| clusters[index].repeated_payload_share(21)) >= 0.10
+}
+
 /// Clips from opposite sides meeting at one place, with bases that are not on the
 /// local reference, establish an insertion's anchors and non-reference payload. Its
 /// sequence and length are known only if the two sides overlap.
@@ -1329,6 +1346,9 @@ fn two_sided_insertions(
     candidates: &mut Vec<Candidate>,
 ) -> BTreeSet<usize> {
     let window = (config.insertion_pair_reads * f64::from(library.read_len)) as i64;
+    let mut payload_share_cache = config
+        .validate_unknown_insertions
+        .then(|| vec![None; clusters.len()]);
     let mut used = BTreeSet::new();
     for &l in rest {
         let left = &clusters[l];
@@ -1360,6 +1380,10 @@ fn two_sided_insertions(
                 let right_support: BTreeSet<_> = right.clips.iter().map(|c| c.frag).collect();
                 left_support.len() >= config.min_support as usize
                     && right_support.len() >= config.min_support as usize
+                    && payload_share_cache.as_mut().is_none_or(|cache| {
+                        repeated_payload_supported(cache, clusters, l)
+                            && repeated_payload_supported(cache, clusters, r)
+                    })
             })
             .min_by_key(|&r| ((clusters[r].pos - left.pos).abs(), r));
         let Some(r) = found else {
@@ -1379,6 +1403,12 @@ fn two_sided_insertions(
             let right_support: BTreeSet<_> = right.clips.iter().map(|c| c.frag).collect();
             if left_support.len() < config.min_support as usize
                 || right_support.len() < config.min_support as usize
+            {
+                continue;
+            }
+            if let Some(cache) = payload_share_cache.as_mut()
+                && (!repeated_payload_supported(cache, clusters, l)
+                    || !repeated_payload_supported(cache, clusters, r))
             {
                 continue;
             }
@@ -1922,6 +1952,143 @@ mod tests {
     }
 
     #[test]
+    fn optional_unknown_insertion_payload_check_rejects_unrelated_piles() {
+        use crate::evidence::Clip;
+        let clips = [
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: b"ACGTACGTACGTACGTACGTACGTACGT".to_vec(),
+                frag: 1,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: b"ACGTACGTACGTACGTACGTACGTACGT".to_vec(),
+                frag: 2,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: b"TTTTCCCCAAAAGGGGTTTTCCCCAAAA".to_vec(),
+                frag: 3,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: b"GGGGAAAACCCCTTTTGGGGAAAACCCC".to_vec(),
+                frag: 4,
+            },
+        ];
+        let clusters = cluster_clips(&clips, 0);
+        let consensus = clusters
+            .iter()
+            .map(ClipCluster::consensus)
+            .collect::<Vec<_>>();
+        let mut config = Config::default();
+        config.validate_unknown_insertions = true;
+        let mut out = Vec::new();
+        two_sided_insertions(&clusters, &consensus, &[0, 1], &config, &lib(), &mut out);
+        assert!(out.is_empty());
+
+        // Repeated sequence on both flanks supports an unknown insertion even
+        // when the opposing clips do not overlap enough to assemble its full size.
+        let good = [
+            clips[0].clone(),
+            clips[1].clone(),
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: b"TGCATGCATGCATGCATGCATGCATGCA".to_vec(),
+                frag: 3,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Right,
+                seq: b"TGCATGCATGCATGCATGCATGCATGCA".to_vec(),
+                frag: 4,
+            },
+        ];
+        let clusters = cluster_clips(&good, 0);
+        let consensus = clusters
+            .iter()
+            .map(ClipCluster::consensus)
+            .collect::<Vec<_>>();
+        two_sided_insertions(&clusters, &consensus, &[0, 1], &config, &lib(), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].inserted, None);
+    }
+
+    #[test]
+    fn incoherent_nearest_flank_does_not_hide_coherent_unknown_insertion() {
+        use crate::evidence::Clip;
+        let left_payload = b"ACGTACGTACGTACGTACGTACGTACGT";
+        let far_payload = b"TGCATGCATGCATGCATGCATGCATGCA";
+        let clips = [
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: left_payload.to_vec(),
+                frag: 1,
+            },
+            Clip {
+                tid: 0,
+                pos: 1000,
+                side: Side::Left,
+                seq: left_payload.to_vec(),
+                frag: 2,
+            },
+            Clip {
+                tid: 0,
+                pos: 1010,
+                side: Side::Right,
+                seq: b"TTTTCCCCAAAAGGGGTTTTCCCCAAAA".to_vec(),
+                frag: 3,
+            },
+            Clip {
+                tid: 0,
+                pos: 1010,
+                side: Side::Right,
+                seq: b"GGGGAAAACCCCTTTTGGGGAAAACCCC".to_vec(),
+                frag: 4,
+            },
+            Clip {
+                tid: 0,
+                pos: 1040,
+                side: Side::Right,
+                seq: far_payload.to_vec(),
+                frag: 5,
+            },
+            Clip {
+                tid: 0,
+                pos: 1040,
+                side: Side::Right,
+                seq: far_payload.to_vec(),
+                frag: 6,
+            },
+        ];
+        let clusters = cluster_clips(&clips, 0);
+        let consensus = clusters
+            .iter()
+            .map(ClipCluster::consensus)
+            .collect::<Vec<_>>();
+        let mut config = Config::default();
+        config.validate_unknown_insertions = true;
+        let mut out = Vec::new();
+        two_sided_insertions(&clusters, &consensus, &[0, 1, 2], &config, &lib(), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start, 1000);
+        assert_eq!(out[0].fragments, BTreeSet::from([1, 2, 5, 6]));
+    }
+
+    #[test]
     fn weak_nearest_clip_does_not_hide_a_supported_opposing_cluster() {
         use crate::evidence::Clip;
         let clips = [
@@ -2460,6 +2627,37 @@ mod tests {
         apply_filters(&mut resolved, &config);
         assert!(resolved.filters.is_empty());
     }
+    #[test]
+    fn confident_nonreference_locus_does_not_validate_an_uncertain_allele() {
+        let mut c = Candidate::new(Kind::Del, 0, 1000, 1200);
+        c.precise = true;
+        c.fragments.extend([1, 2, 3]);
+        c.alt_support = Some(3);
+        c.genotype = Some(CallGenotype {
+            copies: 1,
+            compound: false,
+            qual: 100.0,
+            gq: 0.8,
+            allele_gq: 0.8,
+        });
+        let config = Config {
+            require_allele_confidence: true,
+            ..Config::default()
+        };
+        apply_filters(&mut c, &config);
+        assert_eq!(c.filters, ["LowAlleleGQ"]);
+        c.filters.clear();
+        c.genotype.as_mut().unwrap().allele_gq = 100.0;
+        // Uncertain 0/1 versus 1/1 is harmless if the allele itself is certain.
+        apply_filters(&mut c, &config);
+        assert!(c.filters.is_empty());
+        c.seq = None;
+        c.kind = Kind::Ins;
+        c.genotype.as_mut().unwrap().allele_gq = 0.8;
+        apply_filters(&mut c, &config);
+        assert!(!c.filters.contains(&"LowAlleleGQ"));
+    }
+
     #[test]
     fn deletion_veto_requires_two_contradicting_witnesses() {
         let make_depth = |interior| {
