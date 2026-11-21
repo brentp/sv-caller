@@ -1,0 +1,88 @@
+# Early-Assembly Short-Read SV Calling (`svx early`)
+
+## Idea & Architecture
+
+Instead of waiting for BAM-level split/clip/indel evidence clusters before assembling, `svx early` ([`crates/svx/src/early.rs`](../crates/svx/src/early.rs)) assembles reads early across overlapping 4 kb genomic tiles (`TILE_SIZE=4000`, `TILE_STEP=3000`, `TILE_PAD=450`), aligns non-reference contigs back to the local reference, and verifies/genotypes candidate clusters directly against raw reads:
+
+1. **Parallel 500 kb chunk streaming** (`std::thread::scope`, 8 threads) directly from BAM without requiring `MQ` mate-MAPQ tags (mate MAPQ is recovered locally for pairs within each tile and across the contig for discordant pairs).
+2. **Unambiguous overlapping pair merging (`merge_pair`)**: pairs with inward orientation and `>= 12 bp` overlap merge into 151–290 bp super-reads (~25.8% of pairs on HG002 30x NovaSeq), guarded against tandem-repeat collapse by requiring unique overlap, `|ovl - ref_ovl| <= 4` for cleanly mapped pairs, and local-reference uniqueness for clipped deletion merges.
+3. **Quality-aware `k=25` error correction (`error_correct_reads`)**: corrects singleton sequencing errors before graph construction.
+4. **Iterative multi-k de Bruijn graph (`k = 31 -> 61 -> 95 -> 135`)**:
+   - Fast reference early exit after `k=31` on purely linear reference/SNP tiles.
+   - Tip trimming and safe bubble bridging (equal-length SNP bubbles bridged freely; unequal-length short branches require `>= 2` spanning reads so tandem-repeat shortcuts are never injected into larger `k`).
+   - Tarjan SCC repeat/cycle hub detection (`repeat_hubs`) with read-threaded contig extraction (`extract_contigs`) at both `k=61` (captures thin-coverage alleles) and `k=135`.
+5. **Contig alignment & SV extraction**:
+   - Seed-and-chain alignment (`chain_contig`, 2-piece affine gap penalty) + Gotoh base-level refinement (`align_gotoh_small`) with 25 bp same-sign gap merging and `< 48 bp` cancelling opposite-sign repeat-shift merging.
+   - Unique-flank repeat-span invariant: any event touching a tandem repeat must have `>= 25 bp` of aligned contig sequence outside both flanks of `repeat_extent`.
+   - Bidirectional split-contig overhang search (`split_search_overhang`: downstream = large DEL up to 60 kb; upstream = tandem DUP emitted as INS up to 20 kb) + opposing overhang stitching with TSD support (`stitch_overhangs`).
+6. **Phased diploid haplotype verification (`verify_cluster`)**:
+   - Embeds SV-carrying contigs and near-reference (`|len(h) - len(ref)| < 20`) non-SV background contigs at exact anchor coordinates (`embed_contig_exact`, zero frame-shift), plus per-event SV-reverted backgrounds (`h_nosv`).
+   - Scores **raw unmerged reads** (`raw_verify`) so synthetic pair-merge artifacts cannot inflate support.
+   - Structural integrity invariants:
+     - `>= 2` supporting fragments must not already be cleanly mapped to reference (`MAPQ >= 20`, no clip `>= 8`, no indel `>= 12`, `NM <= 3`).
+     - Deletions carried on haplotypes with `>= 30 bp` unlabeled length distortion or a co-occurring opposite-sign SV are flagged `RepeatShift`.
+     - Tandem-repeat deletions require two-sided read-origin balance (`pos_right >= 1`, and if `pos_left == 0` then median `|tlen| >= insert_median - 40`).
+     - Complex tandem-repeat replacements (`min(ref_span, alt_span) >= 40`), `1/1` deletions `>= 200 bp` with flat depth (`DR >= 0.60`), cancelling opposite-sign TR pairs within 450 bp, and `GQ < 18` calls (outside `>= 1 kb` depth-supported DELs) are filtered.
+7. **Direct supplements**: built-in MEI calling (`mei::Library::human()`, `mei::calls`) + mate-verified discordant-pair long deletions (`>= 1 kb`).
+
+## Benchmark Results: HG002 30x NovaSeq PCR-free (`chr20`)
+
+Dataset: `HG002.novaseq.pcr-free.30x.dedup.grch38.bam`, reference `hs38DH.fa`, truth GIAB `HG002_GRCh38_v5.0q_stvar.vcf.gz` (`802` strict / `804` location-aware truth SVs). Evaluated with GIAB Truvari (`SKIP_REFINE=1`) and `scripts/sv-funnel.py`.
+
+### Whole `chr20` Progression
+
+| Caller / Version | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Manta-only (strict / loc) | vs Manta only (strict / loc) | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** | 136 / 802 | 9 | 16.96% | 93.18% | 0.2869 | 83.74% | 170 / 804 | 3 | 21.14% | 97.95% | — | — | ~5m |
+| **`svx` v38+rescue** *(baseline, needed `MQ` tags)* | 180 / 802 | 22 | 22.44% | 88.54% | 0.3581 | — | 188 / 804 | 14 | 23.38% | 92.71% | 31 / 61 | — | 2m10s (1t) |
+| **`svx early` v4** *(1st whole-chr20 run)* | 201 / 802 | 48 | 25.06% | 79.83% | 0.3815 | 86.32% | 221 / 804 | 39 | 27.49% | 83.61% | 17 / 48 | 82 / 98 | 4m20s (8t) |
+| **`svx early` v5** *(exact embed, `h_nosv`, MEI+PE; no `k=61`)* | 203 / 802 | 33 | 25.31% | 85.53% | 0.3906 | 89.74% | 223 / 804 | 24 | 27.74% | 89.47% | 23 / 51 | 90 / 105 | 4m57s (8t) |
+| **`svx early` v6** *(`merge_pair` `ref_ovl` guard, safe bubbles, +`k=61`)* | 216 / 802 | 35 | 26.93% | 85.29% | 0.4094 | 86.70% | 241 / 804 | 24 | 29.98% | 89.92% | 10 / 42 | 90 / 112 | 5m01s (8t) |
+| **`svx early` v7** *(raw unmerged verify, clipped merge check, `GQ>=18`)* | 216 / 802 | 25 | 26.93% | 89.04% | 0.4136 | 86.21% | 237 / 804 | 17 | 29.48% | 92.54% | 11 / 43 | 91 / 109 | 4m53s (8t) |
+| **`svx early` v8** *(BWA clean-NM, unlabeled-delta, two-sided TR origin, relaxed bg)* | 208 / 802 | 10 | 25.94% | 95.15% | 0.4076 | 87.24% | 221 / 804 | 4 | 27.49% | 98.06% | 17 / 49 | 89 / 99 | 4m26s (8t) |
+| **`svx early` v9** *(full-span `<20bp` bg guard + DEL-scoped shift check)* | **217 / 802** | **10** | **27.06%** | **95.31%** | **0.4215** | 83.25% | **233 / 804** | **2** | **28.98%** | **99.06%** | **9 / 41** | **90 / 103** | **4m21s (8t)** |
+
+### Initial `chr20:1-5M` Development Slice (67 truth SVs)
+
+| Caller / Version | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | Loc Found | Loc Recall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** (`1–5M`) | 13 / 67 | 0 | 19.40% | 100.00% | 0.3250 | 15 / 67 | 22.39% |
+| **`svx early` v1** *(first prototype: bare ref splice, no DUP split)* | 11 / 67 | 2 | 16.42% | 84.62% | 0.2750 | 11 / 67 | 16.42% |
+| **`svx early` v4** *(phased contigs + Tarjan SCC + unique-flank TR)* | 15 / 67 | 5 | 22.39% | 75.00% | 0.3448 | 16 / 67 | 23.88% |
+| **`svx early` v7** (`1–5M`) | 17 / 67 | 3 | 25.37% | 85.00% | 0.3908 | 18 / 67 | 26.87% |
+
+### `v9` Whole-`chr20` Miss Funnel (804 truth SVs)
+
+- `strict`: **217** (`+81` over Manta)
+- `ins-location`: **16** (total location-aware found = **233**, `+63` over Manta)
+- `wrong-length`: 11
+- `wrong-type`: 31
+- `filtered:LowSupport`: 32, `filtered:RepeatShift`: 20, `filtered:Small`: 15, `filtered:Unbridged`: 14, `filtered:LowQual`: 5, `filtered:LowAlleleFraction`: 4, `filtered:MaxDepth`: 2, `filtered:RefGenotype`: 1
+- `none`: 436
+- Remaining strict FPs (`10`): **8** are `TR=1` insertions at real truth insertion sites (`ins-location`) and only **2** (`chr20:45645721 DEL -127`, `chr20:49617466 DEL -67`) are location-aware FPs (vs Manta's 3). **0 non-TR FPs, 0 MEI FPs, 0 PE FPs.**
+
+## Key Root-Cause Findings
+
+1. **Two-copy tandem-repeat collapse in pair merging**: Non-overlapping pairs with R1 in copy 1 and R2 in copy 2 of a 2-copy repeat (`ref_ovl <= 0`) bypassed single-hit ambiguity checks and created synthetic deletion super-reads. Guarding `|ovl - ref_ovl| <= 4` for clean mapped pairs and verifying on raw unmerged reads eliminated this entire artifact class.
+2. **Copy-mismatch voting in `verify_cluster`**: When HG002 carries a SNP or 1-bp indel inside repeat copy 2 (e.g., `chr20:32588862`, `chr20:62278735`), `h_nosv` restores reference copy 2 without that SNP/1-bp indel. Normal unclipped reads from copy 2 (`NM=1..2`, `1D/1I`) then match a fake deletion haplotype (`copy 1 -> right flank`) with `0` mismatches vs `1+` (or `30+` ungapped for `1D`) against `h_nosv`. Requiring `>= 2` supporting fragments that are not already cleanly reference-mapped (`bwa_clean_nm >= 4`) eliminated these with **0 / 170 TP loss**.
+3. **One-sided read origin on tandem-repeat deletions**: Real TR deletions draw supporting reads from both breakpoint sides (`0 / 88` TR DEL TPs on `chr20` had `pos_right == 0`), whereas 6/16 TR DEL FPs in `v7` had `pos_right == 0` (all reads anchored solely on the left flank hitting an insertion/indel junction).
+4. **Truncated SV contigs posing as non-SV backgrounds**: Contigs carrying an SV that failed the unique-flank check had `ac.events.is_empty() == true`; adding them as free background haplotypes stole support from real SVs (`v8`). Requiring near-reference length (`|len(h) - len(ref)| < 20`) on non-SV backgrounds fixed this cleanly (`v9`).
+
+## Held-Out Generalization (`chr19`)
+
+Evaluated without any tuning on held-out `chr19` (`982` strict / `986` location truth SVs, GC-rich and Alu/TR-dense):
+
+| Caller | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Manta-only (strict / loc) | v9-only (strict / loc) | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** (`chr19`) | 138 / 982 | 16 | 14.05% | 89.04% | 0.2427 | 82.31% | 191 / 986 | 9 | 19.37% | 94.48% | — | — | ~5m |
+| **`svx early` v9** (`chr19`) | **235 / 982** | 29 | **23.93%** | 88.02% | **0.3763** | **84.51%** | **253 / 986** | 24 | **25.66%** | 90.08% | **19 / 53** | **113 / 114** | 4m17s (8t) |
+
+Combined across **`chr19 + chr20`** (`1,784` strict / `1,790` location truth SVs):
+- **Manta 1.6.0**: `274 / 1784` (`15.36%`) strict at **`91.01%`** precision (`25` FP); `361 / 1790` (`20.17%`) location at **`96.08%`** precision (`12` FP).
+- **`svx early` v9**: **`452 / 1784` (`25.34%`)** strict at **`91.43%`** precision (`39` FP, **+178 strict TPs** and **+0.42 pp higher combined strict precision** than Manta); **`486 / 1790` (`27.15%`)** location at `94.25%` precision (`26` FP, **+125 location TPs**).
+
+## Next Avenues of Research
+
+1. **Verified unknown-length `<INS>` from opposing assembled overhangs**: 35 of the 41 Manta-only location misses on `chr20` are large insertions (`160 bp – 4.8 kb`) where Manta emits symbolic `<INS>` without `SVLEN` (`0` Truvari strict FP impact). Scoring both opposing overhangs independently against reference via `ungapped_place` (requiring `>= 3` reads on each junction) should close most of that gap with near-zero location FP.
+2. **Speed optimization**: `fast_ref` currently hits only `810 / 21,372` tiles because short poly-A/microsatellite cycles trigger `repeat_hubs` at `k=31`. Relaxing `fast_ref` to allow pure-reference cycles whose k-mers all occur in `local_ref` should cut chr20 runtime from ~4m20s toward ~1–2m.
+3. **GT concordance (`83.25%` in `v9` vs `87.24%` in `v8`)**: Inspect why 22–23 het calls were genotyped `1/1` (likely `ref_frags` undercounting inside tandem repeats when reads don't reach both flanks).

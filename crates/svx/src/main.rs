@@ -2,6 +2,7 @@
 
 mod asm;
 mod call;
+mod early;
 mod fasta;
 mod mei;
 mod novel;
@@ -116,6 +117,49 @@ enum Command {
         /// Highest MAPQ credited to a recruited mate (its mapping chance is 10^(-MAPQ/10)).
         #[arg(long, default_value_t = RECRUIT_MAPQ)]
         recruit_mapq: u8,
+    },
+    /// Assemble reads early in overlapping tiles (merging overlapping pairs + iterative
+    /// multi-k DBG), align contigs back to reference, and call/genotype SVs.
+    Early {
+        #[arg(long)]
+        bam: PathBuf,
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Target contig or region (e.g. chr20 or chr20:1-5000000).
+        #[arg(long)]
+        region: String,
+        #[arg(long, default_value = "HG002")]
+        sample: String,
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        #[arg(long, default_value_t = 380.0)]
+        insert_median: f64,
+        #[arg(long, default_value_t = 165.0)]
+        insert_sigma: f64,
+        #[arg(long, default_value_t = 151)]
+        read_length: i64,
+        #[arg(long, default_value_t = 50)]
+        min_len: i64,
+        #[arg(long, default_value_t = 2)]
+        min_support: usize,
+        #[arg(long, default_value_t = 0.25)]
+        min_allele_fraction: f64,
+        #[arg(long, default_value_t = 0.15)]
+        min_support_fraction: f64,
+        #[arg(long, default_value_t = 0.10)]
+        min_bridge_fraction: f64,
+        #[arg(long, default_value_t = 10.0)]
+        hap_prior: f64,
+        #[arg(long, default_value_t = 0.000001)]
+        mismap: f64,
+        /// Assemble every tile unconditionally, skipping the activity pre-check.
+        #[arg(long)]
+        all_tiles: bool,
+        /// Emit unknown-length <INS> calls when opposing assembled overhangs do not overlap.
+        #[arg(long)]
+        emit_unknown_ins: bool,
     },
 }
 
@@ -634,37 +678,146 @@ fn merge(direct: Vec<Call>, assembled: Vec<Call>, p: &CallParams) -> Vec<Call> {
 }
 
 fn main() -> std::io::Result<()> {
-    let Command::Call {
-        bam: bam_path,
-        reference,
-        out,
-        insert_median,
-        insert_sigma,
-        read_length,
-        sample,
-        min_support,
-        min_len,
-        min_gap,
-        no_assembly,
-        no_read_threads,
-        no_merged_window_rescue,
-        min_read_mapq,
-        mismap,
-        min_allele_fraction,
-        min_support_fraction,
-        min_bridge_fraction,
-        hap_prior,
-        mei_library,
-        no_mei,
-        mei_symbolic,
-        unx_filter,
-        unx_min,
-        unx_min_frag,
-        unx_ins_only,
-        unx_info,
-        no_recruit_mates,
-        recruit_mapq,
-    } = Cli::parse().command;
+    match Cli::parse().command {
+        Command::Early {
+            bam,
+            reference,
+            out,
+            region,
+            sample,
+            threads,
+            insert_median,
+            insert_sigma,
+            read_length,
+            min_len,
+            min_support,
+            min_allele_fraction,
+            min_support_fraction,
+            min_bridge_fraction,
+            hap_prior,
+            mismap,
+            all_tiles,
+            emit_unknown_ins,
+        } => {
+            return early::run(early::EarlyConfig {
+                bam,
+                reference,
+                out,
+                region,
+                sample,
+                threads,
+                insert_median,
+                insert_sigma,
+                read_length,
+                min_len,
+                min_support,
+                min_allele_fraction,
+                min_support_fraction,
+                min_bridge_fraction,
+                hap_prior,
+                mismap,
+                all_tiles,
+                emit_unknown_ins,
+            });
+        }
+        Command::Call {
+            bam: bam_path,
+            reference,
+            out,
+            insert_median,
+            insert_sigma,
+            read_length,
+            sample,
+            min_support,
+            min_len,
+            min_gap,
+            no_assembly,
+            no_read_threads,
+            no_merged_window_rescue,
+            min_read_mapq,
+            mismap,
+            min_allele_fraction,
+            min_support_fraction,
+            min_bridge_fraction,
+            hap_prior,
+            mei_library,
+            no_mei,
+            mei_symbolic,
+            unx_filter,
+            unx_min,
+            unx_min_frag,
+            unx_ins_only,
+            unx_info,
+            no_recruit_mates,
+            recruit_mapq,
+        } => {
+            run_call(
+                bam_path,
+                reference,
+                out,
+                insert_median,
+                insert_sigma,
+                read_length,
+                sample,
+                min_support,
+                min_len,
+                min_gap,
+                no_assembly,
+                no_read_threads,
+                no_merged_window_rescue,
+                min_read_mapq,
+                mismap,
+                min_allele_fraction,
+                min_support_fraction,
+                min_bridge_fraction,
+                hap_prior,
+                mei_library,
+                no_mei,
+                mei_symbolic,
+                unx_filter,
+                unx_min,
+                unx_min_frag,
+                unx_ins_only,
+                unx_info,
+                no_recruit_mates,
+                recruit_mapq,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_call(
+    bam_path: PathBuf,
+    reference: PathBuf,
+    out: PathBuf,
+    insert_median: f64,
+    insert_sigma: f64,
+    read_length: i64,
+    sample: String,
+    min_support: usize,
+    min_len: i64,
+    min_gap: u32,
+    no_assembly: bool,
+    no_read_threads: bool,
+    no_merged_window_rescue: bool,
+    min_read_mapq: u8,
+    mismap: f64,
+    min_allele_fraction: f64,
+    min_support_fraction: f64,
+    min_bridge_fraction: f64,
+    hap_prior: f64,
+    mei_library: Option<PathBuf>,
+    no_mei: bool,
+    mei_symbolic: bool,
+    unx_filter: bool,
+    unx_min: u32,
+    unx_min_frag: u32,
+    unx_ins_only: bool,
+    unx_info: bool,
+    no_recruit_mates: bool,
+    recruit_mapq: u8,
+) -> std::io::Result<()> {
     let unx_info = unx_info || unx_filter;
     let started = Instant::now();
     let fasta = fasta::Fasta::open(&reference)?;
