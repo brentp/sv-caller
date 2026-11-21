@@ -998,6 +998,247 @@ fn build_unitig_graph_u128(
     unitigs
 }
 
+/// Fixed-width 2-bit k-mer key stored in `N` little-endian `u64` words (up to `32 * N` bases).
+/// Enables rolling 2-bit DBG construction for `k = 95` (`N = 3`) and `k = 135` (`N = 5`) with
+/// zero slice hashing or `memcmp`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct KmerBits<const N: usize>([u64; N]);
+
+impl<const N: usize> Ord for KmerBits<N> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..N).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                std::cmp::Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl<const N: usize> PartialOrd for KmerBits<N> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<const N: usize> KmerBits<N> {
+    #[inline]
+    fn zero() -> Self {
+        Self([0u64; N])
+    }
+
+    #[inline]
+    fn push_right(mut self, base: u64, top_mask: u64) -> Self {
+        let mut carry = base;
+        for w in &mut self.0 {
+            let next_carry = *w >> 62;
+            *w = (*w << 2) | carry;
+            carry = next_carry;
+        }
+        self.0[N - 1] &= top_mask;
+        self
+    }
+
+    #[inline]
+    fn push_left(mut self, base: u64, top_shift: u32) -> Self {
+        let mut carry = 0u64;
+        for i in (0..N).rev() {
+            let next_carry = self.0[i] & 3;
+            self.0[i] = (self.0[i] >> 2) | (carry << 62);
+            carry = next_carry;
+        }
+        self.0[N - 1] |= base << top_shift;
+        self
+    }
+
+    fn decode(self, k: usize) -> Vec<u8> {
+        let mut out = vec![0u8; k];
+        for i in 0..k {
+            let bit = 2 * (k - 1 - i);
+            let word = bit / 64;
+            let shift = bit % 64;
+            out[i] = b"ACGT"[((self.0[word] >> shift) & 3) as usize];
+        }
+        out
+    }
+}
+
+fn build_unitig_graph_bits<const N: usize>(
+    seqs: &[Vec<u8>],
+    frags: &[u64],
+    prev_unitigs: &[Vec<u8>],
+    k: usize,
+    min_count: u32,
+) -> Vec<Unitig> {
+    debug_assert!(k <= 32 * N && k > 32 * (N - 1));
+    let top_bits = 2 * k - 64 * (N - 1);
+    let top_mask = if top_bits == 64 { u64::MAX } else { (1u64 << top_bits) - 1 };
+    let top_shift = (top_bits - 2) as u32;
+
+    let mut kmers: FxHashMap<KmerBits<N>, (u32, u64)> =
+        FxHashMap::with_capacity_and_hasher(seqs.len() * 8, Default::default());
+    for (seq, &frag) in seqs.iter().zip(frags) {
+        if seq.len() < k {
+            continue;
+        }
+        let mut acc = KmerBits::<N>::zero();
+        let mut run = 0usize;
+        for &b in seq {
+            let v = match b {
+                b'A' => 0u64,
+                b'C' => 1u64,
+                b'G' => 2u64,
+                b'T' => 3u64,
+                _ => {
+                    acc = KmerBits::zero();
+                    run = 0;
+                    continue;
+                }
+            };
+            acc = acc.push_right(v, top_mask);
+            run += 1;
+            if run >= k {
+                let e = kmers.entry(acc).or_insert((0, u64::MAX));
+                if e.1 != frag {
+                    e.0 = e.0.saturating_add(1);
+                    e.1 = frag;
+                }
+            }
+        }
+    }
+    for u in prev_unitigs {
+        if u.len() < k {
+            continue;
+        }
+        let mut acc = KmerBits::<N>::zero();
+        let mut run = 0usize;
+        for &b in u {
+            let v = match b {
+                b'A' => 0u64,
+                b'C' => 1u64,
+                b'G' => 2u64,
+                b'T' => 3u64,
+                _ => {
+                    acc = KmerBits::zero();
+                    run = 0;
+                    continue;
+                }
+            };
+            acc = acc.push_right(v, top_mask);
+            run += 1;
+            if run >= k {
+                let e = kmers.entry(acc).or_insert((0, u64::MAX - 1));
+                if e.0 < min_count {
+                    e.0 = min_count;
+                }
+            }
+        }
+    }
+    let solid: FxHashMap<KmerBits<N>, u32> = kmers
+        .into_iter()
+        .filter_map(|(w, (c, _))| (c >= min_count).then_some((w, c)))
+        .collect();
+    if solid.is_empty() {
+        return Vec::new();
+    }
+    let mut degs: FxHashMap<KmerBits<N>, (u8, u8)> =
+        FxHashMap::with_capacity_and_hasher(solid.len(), Default::default());
+    for &w in solid.keys() {
+        let mut id = 0u8;
+        for b in 0u64..4 {
+            if solid.contains_key(&w.push_left(b, top_shift)) {
+                id += 1;
+            }
+        }
+        let mut od = 0u8;
+        for b in 0u64..4 {
+            if solid.contains_key(&w.push_right(b, top_mask)) {
+                od += 1;
+            }
+        }
+        degs.insert(w, (id, od));
+    }
+
+    let mut visited: FxHashSet<KmerBits<N>> =
+        FxHashSet::with_capacity_and_hasher(solid.len(), Default::default());
+    let mut unitigs: Vec<Unitig> = Vec::new();
+
+    let walk_from_bits = |start: KmerBits<N>, visited: &mut FxHashSet<KmerBits<N>>| -> Unitig {
+        let mut seq = start.decode(k);
+        let mut cov_sum = u64::from(*solid.get(&start).unwrap_or(&min_count));
+        let mut cov_n = 1u64;
+        visited.insert(start);
+        let mut cur = start;
+        loop {
+            let &(_, od) = degs.get(&cur).unwrap_or(&(0, 0));
+            if od != 1 {
+                break;
+            }
+            let mut next_val = None;
+            let mut next_b = 0u8;
+            for b in 0u64..4 {
+                let cand = cur.push_right(b, top_mask);
+                if solid.contains_key(&cand) {
+                    next_val = Some(cand);
+                    next_b = b"ACGT"[b as usize];
+                    break;
+                }
+            }
+            let Some(nxt) = next_val else { break };
+            let &(id, _) = degs.get(&nxt).unwrap_or(&(0, 0));
+            if id != 1 || visited.contains(&nxt) {
+                break;
+            }
+            visited.insert(nxt);
+            seq.push(next_b);
+            cov_sum += u64::from(*solid.get(&nxt).unwrap_or(&min_count));
+            cov_n += 1;
+            cur = nxt;
+        }
+        Unitig {
+            seq,
+            mean_cov: cov_sum as f32 / cov_n as f32,
+            in_edges: Vec::new(),
+            out_edges: Vec::new(),
+            dead: false,
+        }
+    };
+
+    let mut starts: Vec<KmerBits<N>> = Vec::new();
+    for (&w, &(id, _)) in &degs {
+        if id != 1 {
+            starts.push(w);
+        } else {
+            for b in 0u64..4 {
+                if let Some(&(_, pod)) = degs.get(&w.push_left(b, top_shift)) {
+                    if pod != 1 {
+                        starts.push(w);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    starts.sort_unstable();
+    for s in starts {
+        if !visited.contains(&s) {
+            unitigs.push(walk_from_bits(s, &mut visited));
+        }
+    }
+    let mut remaining: Vec<KmerBits<N>> = solid.keys().copied().filter(|w| !visited.contains(w)).collect();
+    remaining.sort_unstable();
+    for s in remaining {
+        if !visited.contains(&s) {
+            unitigs.push(walk_from_bits(s, &mut visited));
+        }
+    }
+    link_and_trim(&mut unitigs, k);
+    unitigs
+}
+
 fn build_unitig_graph(
     seqs: &[Vec<u8>],
     frags: &[u64],
@@ -1010,6 +1251,12 @@ fn build_unitig_graph(
     }
     if k <= 64 {
         return build_unitig_graph_u128(seqs, frags, prev_unitigs, k, min_count);
+    }
+    if k <= 96 {
+        return build_unitig_graph_bits::<3>(seqs, frags, prev_unitigs, k, min_count);
+    }
+    if k <= 160 {
+        return build_unitig_graph_bits::<5>(seqs, frags, prev_unitigs, k, min_count);
     }
     let mut kmers: FxHashMap<&[u8], (u32, u64)> =
         FxHashMap::with_capacity_and_hasher(seqs.len() * 8, Default::default());
