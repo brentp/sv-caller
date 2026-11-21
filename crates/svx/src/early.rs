@@ -84,6 +84,7 @@ struct RawRead {
     unmapped: bool,
     /// If mapped cleanly (MAPQ>=20, no clip>=8, no indel>=12), the BWA edit count (NM), else 255.
     bwa_clean_nm: u8,
+    has_sv_clip: bool,
     tlen: i32,
 }
 
@@ -93,8 +94,10 @@ struct AsmRead {
     seq: Vec<u8>,
     qual: Vec<u8>,
     pos: i64,
+    ref_end: i64,
     mismap: f64,
     bwa_clean_nm: u8,
+    has_sv_clip: bool,
     tlen: i32,
 }
 
@@ -357,8 +360,10 @@ fn prepare_tile_reads(
                         seq: r.seq.clone(),
                         qual: r.qual.clone(),
                         pos: r.pos,
+                        ref_end: r.ref_end,
                         mismap: read_mismap(eff_mapq, mismap_floor),
                         bwa_clean_nm: r.bwa_clean_nm,
+                        has_sv_clip: r.has_sv_clip,
                         tlen: r.tlen,
                     });
                 }
@@ -404,8 +409,10 @@ fn prepare_tile_reads(
                             seq: mseq,
                             qual: mqual,
                             pos: fwd.pos.min(rev.pos),
+                            ref_end: fwd.ref_end.max(rev.ref_end),
                             mismap: read_mismap(pair_mapq, mismap_floor),
                             bwa_clean_nm: 255,
+                            has_sv_clip: fwd.has_sv_clip || rev.has_sv_clip,
                             tlen: fwd.tlen,
                         });
                         continue;
@@ -422,8 +429,10 @@ fn prepare_tile_reads(
                         seq: r.seq.clone(),
                         qual: r.qual.clone(),
                         pos: r.pos,
+                        ref_end: r.ref_end,
                         mismap: read_mismap(eff_mapq, mismap_floor),
                         bwa_clean_nm: r.bwa_clean_nm,
+                        has_sv_clip: r.has_sv_clip,
                         tlen: r.tlen,
                     });
                 }
@@ -440,8 +449,10 @@ fn prepare_tile_reads(
                 seq: r.seq.clone(),
                 qual: r.qual.clone(),
                 pos: r.pos,
+                ref_end: r.ref_end,
                 mismap: read_mismap(r.mapq, mismap_floor),
                 bwa_clean_nm: r.bwa_clean_nm,
+                has_sv_clip: r.has_sv_clip,
                 tlen: r.tlen,
             };
             raw_verify.push(ar.clone());
@@ -3097,6 +3108,7 @@ fn verify_cluster(
                             };
                             let mut alt_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut sv_bwa_frags: FxHashSet<u64> = FxHashSet::default();
+                            let mut sv_clip_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_left_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
@@ -3111,6 +3123,9 @@ fn verify_cluster(
                                     alt_frags.insert(r.frag);
                                     if r.bwa_clean_nm >= 4 {
                                         sv_bwa_frags.insert(r.frag);
+                                    }
+                                    if r.has_sv_clip {
+                                        sv_clip_frags.insert(r.frag);
                                     }
                                     if r.pos < cand.start {
                                         pos_left += 1;
@@ -3206,7 +3221,47 @@ fn verify_cluster(
                                     if rb > ra || rd > rc {
                                         alt_tlens.sort_unstable();
                                         let med_tl = alt_tlens.get(alt_tlens.len() / 2).copied().unwrap_or(0);
-                                        if pos_right == 0
+                                        // A heterozygous tandem-repeat deletion (70..400 bp) with
+                                        // ZERO clipped/large-indel supporting reads AND no local
+                                        // base-level depth drop (DR >= 0.65) is a repeat-alignment
+                                        // or repeat-expansion copy jump.
+                                        let mut no_clip_flat = false;
+                                        if cand.svlen <= -70
+                                            && cand.svlen > -400
+                                            && gt_hap != (1, 1)
+                                            && !ref_frags.is_empty()
+                                            && sv_clip_frags.is_empty()
+                                        {
+                                            let ds = cand.start;
+                                            let de = cand.end;
+                                            let fl_lo = ds - 400;
+                                            let fl_hi = ds - 100;
+                                            let fr_lo = de + 100;
+                                            let fr_hi = de + 400;
+                                            let (mut in_b, mut fl_b, mut fr_b) = (0i64, 0i64, 0i64);
+                                            for r in reads {
+                                                if r.mismap > 0.011 || r.ref_end <= r.pos {
+                                                    continue;
+                                                }
+                                                if r.ref_end > ds && r.pos < de {
+                                                    in_b += r.ref_end.min(de) - r.pos.max(ds);
+                                                }
+                                                if r.ref_end > fl_lo && r.pos < fl_hi {
+                                                    fl_b += r.ref_end.min(fl_hi) - r.pos.max(fl_lo);
+                                                }
+                                                if r.ref_end > fr_lo && r.pos < fr_hi {
+                                                    fr_b += r.ref_end.min(fr_hi) - r.pos.max(fr_lo);
+                                                }
+                                            }
+                                            let in_d = in_b as f64 / (de - ds).max(1) as f64;
+                                            let fl_d = (fl_b + fr_b) as f64 / 600.0;
+                                            if fl_d >= 5.0 && in_d / fl_d >= 0.65 {
+                                                no_clip_flat = true;
+                                            }
+                                        }
+                                        if no_clip_flat {
+                                            call.filters.push("RepeatShift");
+                                        } else if pos_right == 0
                                             || (pos_left == 0
                                                 && med_tl > 0
                                                 && f64::from(med_tl) < cfg.insert_median - 40.0)
@@ -3336,7 +3391,7 @@ fn verify_cluster(
                         crr + 4.0 < crr_ref && !(mr <= 3 && cr <= crr + 2.0)
                     });
                 let mut is_alt = false;
-                let hq = r.mismap <= 0.011; // MAPQ >= 20
+                let hq = r.mismap <= 0.011 && r.has_sv_clip; // MAPQ >= 20 with clip>=12 or indel>=30 or unmapped
                 if left_ok && (!right_ok || lhit.unwrap().2 <= rhit.unwrap().2) {
                     left_frags.insert(r.frag);
                     if hq {
@@ -3558,6 +3613,7 @@ fn process_chunk(
         let mut has_right_clip = false;
         let mut has_indel = false;
         let mut bwa_clean_nm: u8 = 255;
+        let mut has_sv_clip = unmapped;
         let rec_tlen = rec.template_length();
         let name: Vec<u8> = rec.name().map_or(Vec::new(), |n| AsRef::<[u8]>::as_ref(n).to_vec());
         let frag = scan::frag_id(&name);
@@ -3644,6 +3700,9 @@ fn process_chunk(
                 }
             }
             ref_end = r;
+            if max_clip >= 12 || max_indel >= 30 {
+                has_sv_clip = true;
+            }
             if mapq >= 20 && max_clip < 8 && max_indel < 12 {
                 let nm_tag = noodles_sam::alignment::record::data::field::Tag::EDIT_DISTANCE;
                 if let Some(Ok(val)) = rec.data().get(&nm_tag)
@@ -3706,6 +3765,7 @@ fn process_chunk(
             has_indel,
             unmapped,
             bwa_clean_nm,
+            has_sv_clip,
             tlen: rec_tlen,
         });
     }
@@ -4040,6 +4100,53 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         {
             c.filters.push("FlatDepth");
         }
+        // A tandem-repeat deletion >= 250 bp must show at least a modest depth drop (< 0.78);
+        // flat/elevated depth in a >= 250 bp TR deletion signals a repeat expansion copy jump.
+        if c.filters.is_empty()
+            && c.kind == Kind::Del
+            && c.tr
+            && -c.svlen >= 250
+            && c.depth_ratio.is_some_and(|r| r >= 0.78)
+        {
+            c.filters.push("FlatDepth");
+        }
+        // A tandem-repeat deletion >= 1.5 kb without any spanning discordant pairs is a repeat
+        // copy jump rather than a genuine kilobase deletion.
+        if c.filters.is_empty()
+            && c.kind == Kind::Del
+            && c.tr
+            && -c.svlen >= 1_500
+            && c.pairs == 0
+        {
+            c.filters.push("RepeatShift");
+        }
+        // A split-overhang tandem duplication >= 300 bp must show elevated copy-number depth
+        // inside [start, start + svlen) relative to flanking bins (DR >= 1.20; het expects 1.5x).
+        if c.filters.is_empty()
+            && c.kind == Kind::Ins
+            && c.assembled
+            && c.gap_reads == 0
+            && c.split_reads > 0
+            && c.svlen >= 300
+        {
+            let mean_bin = |a: i64, b: i64| -> f64 {
+                let lo = (a.max(0) / BIN) as usize;
+                let hi = ((b.max(a) / BIN) as usize).min(ev.depth.len());
+                if hi <= lo {
+                    return 0.0;
+                }
+                let s: u64 = ev.depth[lo..hi].iter().map(|&v| u64::from(v)).sum();
+                s as f64 / (hi - lo) as f64
+            };
+            let dup_end = c.start + c.svlen;
+            let inside = mean_bin(c.start, dup_end);
+            let fl_l = mean_bin(c.start - 800, c.start - 200);
+            let fl_r = mean_bin(dup_end + 200, dup_end + 800);
+            let flank = 0.5 * (fl_l + fl_r);
+            if flank > 0.0 && inside / flank < 1.20 {
+                c.filters.push("FlatDepth");
+            }
+        }
         if c.tr
             && c.alt
                 .as_ref()
@@ -4105,6 +4212,16 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     for d in &mut direct_calls {
         if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 {
             d.filters.push("LowQual");
+        }
+        // Sub-kilobase pair-only (IMPRECISE) deletions lack split/assembly confirmation and sit
+        // near the insert-size tail; require strong homozygous-like depth confirmation (< 0.35).
+        if d.filters.is_empty()
+            && d.kind == Kind::Del
+            && d.alt.is_none()
+            && -d.svlen < 1_000
+            && !d.depth_ratio.is_some_and(|r| r < 0.35)
+        {
+            d.filters.push("FlatDepth");
         }
     }
     let mut added_direct = 0usize;
@@ -4222,6 +4339,7 @@ mod tests {
             has_indel: false,
             unmapped: false,
             bwa_clean_nm: 255,
+            has_sv_clip: true,
             tlen: 0,
         }
     }
@@ -4268,13 +4386,16 @@ mod tests {
                 .enumerate()
                 .map(|(i, p)| {
                     let seq = hap[p..p + 150].to_vec();
+                    let slen = seq.len() as i64;
                     AsmRead {
                         frag: frag0 + i as u64,
                         qual: vec![30; seq.len()],
                         seq,
                         pos: p as i64,
+                        ref_end: p as i64 + slen,
                         mismap: 1e-6,
                         bwa_clean_nm: 255,
+                        has_sv_clip: true,
                         tlen: 0,
                     }
                 })
@@ -4339,13 +4460,16 @@ mod tests {
                 .enumerate()
                 .map(|(i, p)| {
                     let seq = hap[p..p + 230].to_vec();
+                    let slen = seq.len() as i64;
                     AsmRead {
                         frag: frag0 + i as u64,
                         qual: vec![35; seq.len()],
                         seq,
                         pos: p as i64,
+                        ref_end: p as i64 + slen,
                         mismap: 1e-6,
                         bwa_clean_nm: 255,
+                        has_sv_clip: true,
                         tlen: 0,
                     }
                 })
