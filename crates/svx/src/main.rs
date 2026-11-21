@@ -145,18 +145,28 @@ enum Command {
         read_length: i64,
         #[arg(long, default_value_t = 50)]
         min_len: i64,
-        #[arg(long, default_value_t = 3)]
-        min_support: usize,
-        #[arg(long, default_value_t = 0.25)]
-        min_allele_fraction: f64,
-        #[arg(long, default_value_t = 0.15)]
-        min_support_fraction: f64,
-        #[arg(long, default_value_t = 0.10)]
-        min_bridge_fraction: f64,
+        /// Minimum supporting fragments (default: 3 germline, 4 somatic).
+        #[arg(long)]
+        min_support: Option<usize>,
+        /// Minimum allele fraction (default: 0.25 germline, 0.03 somatic).
+        #[arg(long)]
+        min_allele_fraction: Option<f64>,
+        /// Depth-scaled support fraction (default: 0.15 germline, 0.0 somatic).
+        #[arg(long)]
+        min_support_fraction: Option<f64>,
+        /// Depth-scaled bridge fraction (default: 0.10 germline, 0.0 somatic).
+        #[arg(long)]
+        min_bridge_fraction: Option<f64>,
         #[arg(long, default_value_t = 10.0)]
         hap_prior: f64,
         #[arg(long, default_value_t = 0.000001)]
         mismap: f64,
+        /// Somatic / low-VAF calling mode (mixture-VAF likelihood, GLRT genotyping, no diploid depth-drop filter).
+        #[arg(long)]
+        somatic: bool,
+        /// Optional matched normal BAM for tumor-normal somatic filtering (implies --somatic).
+        #[arg(long)]
+        normal_bam: Option<PathBuf>,
         /// Assemble every tile unconditionally, skipping the activity pre-check.
         #[arg(long)]
         all_tiles: bool,
@@ -699,11 +709,15 @@ fn main() -> std::io::Result<()> {
             min_bridge_fraction,
             hap_prior,
             mismap,
+            somatic,
+            normal_bam,
             all_tiles,
             no_unknown_ins,
         } => {
+            let somatic = somatic || normal_bam.is_some();
             return early::run(early::EarlyConfig {
                 bam,
+                normal_bam,
                 reference,
                 out,
                 region,
@@ -713,12 +727,13 @@ fn main() -> std::io::Result<()> {
                 insert_sigma,
                 read_length,
                 min_len,
-                min_support,
-                min_allele_fraction,
-                min_support_fraction,
-                min_bridge_fraction,
+                min_support: min_support.unwrap_or(if somatic { 4 } else { 3 }),
+                min_allele_fraction: min_allele_fraction.unwrap_or(if somatic { 0.03 } else { 0.25 }),
+                min_support_fraction: min_support_fraction.unwrap_or(if somatic { 0.0 } else { 0.15 }),
+                min_bridge_fraction: min_bridge_fraction.unwrap_or(if somatic { 0.0 } else { 0.10 }),
                 hap_prior,
                 mismap,
+                somatic,
                 all_tiles,
                 emit_unknown_ins: !no_unknown_ins,
             });
@@ -866,6 +881,7 @@ fn run_call(
             min_ufrag: unx_min_frag,
             insertions_only: unx_ins_only,
         }),
+        somatic: false,
     };
     let asm_params = AsmParams {
         min_signal_frags: 3,

@@ -147,6 +147,28 @@ Downsampled HG002 `chr20` (`samtools view -s 42.5`, `802` strict / `804` locatio
 | **`svx early` v22** (15× `chr20`) | 167 / 802 | 15 | 20.82% | 91.33% | 0.3391 | 87.34% | 231 / 804 | 11 | 28.73% | 94.69% | 0.4409 |
 | **`svx early` v24** (15× `chr20`) | **174 / 802** | **15** | **21.70%** | **91.67%** | **0.3509** | 86.06% | **244 / 804** | 12 | **30.35%** | 94.50% | **0.4594** |
 
+### 100× Germline & Somatic Evaluation (`v25`, `chr20:30M–35M`)
+
+Realistic 5 Mb benchmark on GRCh38 `chr20:30M–35M` (`wgsim` 2×151, 380 ± 100 bp, 0.2% error, aligned to full GRCh38 with `bwa mem`): diploid germline background carries all phased GIAB HG002 SNPs/small indels (`7,102 / 7,903` edits) plus `32` GIAB SVs in confident regions; `tumor_100x.bam` mixes exact 50/50 germline with `90` independent gnomAD somatic SVs (`30` each at **20%**, **10%**, and **5%** VAF; `12 DEL, 6 DUP, 6 INS, 6 MEI` per tier), paired with independent `normal_30x.bam` and `normal_100x.bam`.
+
+| Mode & Caller (`chr20:30M–35M`, 100×) | Strict Found | Strict FP | Strict Recall | Strict Prec | Loc Found | Loc FP | Loc Recall | Loc Prec | Manta-only / `svx`-only |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** (100× Germline) | 13 / 32 | 0 | 40.62% | 100.00% | 13 / 32 | 0 | 40.62% | 100.00% | — |
+| **`svx early` v25** (100× Germline, 10.7s 6t) | **16 / 32** | **0** | **50.00%** | **100.00%** | **25 / 32** | **0** | **78.12%** | **100.00%** | `1 / 0` vs **`4 / 12`** |
+| **Manta 1.6.0** (100× Tumor-Only) | 62 / 122 | 2 | 50.82% | 96.88% | 67 / 122 | 1 | 54.92% | 98.53% | — |
+| **`svx early` v25 `--somatic`** (Tumor-Only, 17.3s 6t) | **84 / 122** | 2 | **68.85%** | **97.62%** | **90 / 122** | 2 | **73.77%** | 97.75% | `4 / 5` vs **`26 / 28`** |
+| **Manta 1.6.0** (100× Tumor + 30× Normal) | 36 / 90 | 0 | 40.00% | 100.00% | 38 / 90 | 0 | 42.22% | 100.00% | — |
+| **`svx early` v25 `--somatic --normal-bam`** (30× N, 15.1s 6t) | **68 / 90** | 1 | **75.56%** | 98.55% | **70 / 90** | 1 | **77.78%** | 98.59% | `2 / 2` vs **`34 / 34`** |
+| **Manta 1.6.0** (100× Tumor + 100× Normal) | 44 / 90 | 0 | 48.89% | 100.00% | 47 / 90 | 0 | 52.22% | 100.00% | — |
+| **`svx early` v25 `--somatic --normal-bam`** (100× N, 17.7s 6t) | **68 / 90** | 1 | **75.56%** | 98.55% | **70 / 90** | 1 | **77.78%** | 98.59% | `3 / 3` vs **`27 / 26`** |
+
+Per-VAF somatic recall (`100× Tumor + 100× Normal` / `30× Normal`, Strict / Location):
+- **20% VAF (`n=30`)**: Manta `22 / 24` (`73.3% / 80.0%`; 30× N `21 / 23`) vs **`svx v25`** **`28 / 29` (`93.3% / 96.7%`)** (`DEL 12/12, DUP 5/6, INS 6/6, MEI 5/6 strict / 6/6 loc`).
+- **10% VAF (`n=30`)**: Manta `16 / 16` (`53.3% / 53.3%`; 30× N `12 / 12`) vs **`svx v25`** **`28 / 28` (`93.3% / 93.3%`)** (`DEL 12/12, DUP 5/6, INS 6/6, MEI 5/6`).
+- **5% VAF (`n=30`)**: Manta `6 / 7` (`20.0% / 23.3%`; 30× N `3 / 3`) vs **`svx v25`** **`12 / 13` (`40.0% / 43.3%`)** (`DEL 6/12, DUP 1/6, INS 2/3/6, MEI 3/6`).
+- **Real-data null somatic test** (`HG002` PCR-free NovaSeq `chr20:1–15M`, split by read-pair name parity into two completely disjoint 15× halves, 0 true somatic SVs): **`0` PASS FPs** across all 15 Mb (`38` germline SVs filtered as `Germline`, `1` zero-normal-coverage call filtered as `LowNormalDepth`), in 20.6s on 6t.
+- **30× germline regression check** (`HG002 chr20:1–10M`): 100% identical PASS set vs `v24` (`39/39`).
+
 ## Speed Profiling & Optimizations (`v11 -> v13`)
 
 `perf` profiling on `chr20:1-5M` identified two dominant CPU hotspots: `encode_kmer25` inside `error_correct_reads` (**41.9%** of cycles, re-encoding all 25 bases per window), `memchr` via `w.contains(&b'N')` (**7.3%**), and byte-slice hashing/`memcmp` in `build_unitig_graph` at `k=31/61`. Replacing `error_correct_reads` with a rolling 2-bit shift + all-solid fast exit, adding exact 2-bit `u64` (`k<=32`) and `u128` (`k<=64`) DBG builders, splitting on `N` once, and extending `fast_ref` to handle homozygous SNPs (`is_ref_with_snps`) and `<= 20 bp` small-indel bubbles at `k=31/61` cut whole-`chr20` runtime from **262.5s → 139.9s (1.88× faster)** while increasing recall and GT concordance.
@@ -194,7 +216,12 @@ A second `perf` pass on `v19` (`chr20:1-5M`, 1t) showed ~48% of cycles remaining
     - **Net impact**: Across all 5 chromosomes (`3,775` truth SVs), `v24` gained **`+4` strict TPs (`1049`, `91.61%` prec, F1 `0.4270`)** and **`+45` location-aware TPs (`1554`, `41.17%` recall, `94.99%` prec, F1 `0.5744`)**; on strictly blind `chr18+21+22`, **`+3` strict TPs with `0` extra FPs** (`90.52%` prec) and **`+16` location-aware TPs with `+1` FP**; and on downsampled 15× `chr20`, **`+7` strict TPs with `0` extra FPs (`91.67%` prec)** and **`+13` location-aware TPs with `+1` FP**.
     - **Tried and rejected in `v24`**: (a) switching `MaxDepth` / TR-DEL depth to `all-MAPQ` reads hit more real TPs than FPs (hom-DELs containing repeats attract hundreds of `MAPQ=0` reads); (b) widening `reenters_ref_small` reach from `200 -> 400 bp` dropped 5 true unknown-length `<INS>` across dev+15× for 1 FP (reverted).
 
+14. **Somatic SV calling (`--somatic`, `--normal-bam`) & 100× depth scaling (`v25`)**:
+    - **100× depth scaling**: Raised `ReadIndex` 21-mer hit cap `64 -> 256` so 100× tiles never truncate read threading; raised germline `min_solid` to `3` when `est_median_depth >= 55x` (cutting `cov=2` error bubbles at 100× germline while keeping `k=135` safe) while preserving `min_solid = 2` on normal tiles and `>= 25 bp` tips (`cov >= 1.8`) in `--somatic` mode so 5% VAF somatic alleles at 100× still assemble.
+    - **3-component somatic mixture-VAF likelihood (`verify_cluster`) & GLRT (`call::genotype_somatic`)**: In `--somatic` mode, competes each SV haplotype against the best diploid no-SV (REF/SNP/small-indel) background pair over a VAF grid (`3%–98%`), so low-VAF somatic SVs survive even adjacent to heterozygous germline SNPs, and replaces diploid `[0.03, 0.5, 0.97]` genotyping with a 0.5%-error GLRT so 5–20% VAF alleles are never rejected as `0/0 RefGenotype`. Disables germline diploid `FlatDepth` filters in somatic mode (`--somatic` defaults: `min_support=4`, `min_allele_fraction=0.03`, `min_support_fraction=0.0`, `min_bridge_fraction=0.0`).
+    - **Matched-normal somatic filtering (`--normal-bam`)**: Scores only passing tumor calls against reads fetched from `--normal-bam` using the exact same local haplotype, split-DUP two-end junction, large-DEL junction + discordant-pair, overhang-pair, and MEI clip-pileup models (`NAD`, `SOMATIC`, `FILTER=Germline`, `FILTER=LowNormalDepth` when `normal_ref < 3`), adding `< 0.5s` overhead and achieving **0 FPs across 15 Mb of disjoint-half real NovaSeq null data** and **93.3% recall at 10–20% VAF / 43.3% at 5% VAF** (at `98.6%` precision) vs Manta 1.6.0 (`53.3%` at 10% VAF, `23.3%` at 5% VAF).
+
 ## Next Avenues of Research
 
-1. **Somatic SV calling mode**: `call::genotype` currently uses diploid `[0.03, 0.5, 0.97]` likelihoods (so a 10% VAF somatic allele at 100× favors `0/0`) and `call::finish`'s `FlatDepth` assumes heterozygous (`0.5×`) depth drop; adding a clean `--somatic` mode (or tumor/normal filtering with empirical VAF likelihood and disabling germline depth-drop rejection) is the natural next step for somatic SVs.
-2. **Whole-genome / `sv-harness` synthetic & multi-depth (60×/100×) validation**: Validate across `chr1`/`chr2`, synthetic gnomAD SVs via `sv-harness`, and high-depth (60×+) BAMs, plus `perf` profiling for further speedups.
+1. **Outward-facing discordant pairs for tandem duplications**: Adding outward-facing (`RF`) discordant pair support onto split-overhang tandem DUPs (mirroring how `ev.pairs` already attaches to `>= 500 bp` DELs) would rescue the remaining low-VAF large somatic DUPs (`chr20:31423625 +6000` at 10% VAF had `SR=3` + `PR=7`) as well as germline tandem DUPs.
+2. **Whole-genome / `sv-harness` synthetic & multi-depth validation**: Validate across `chr1`/`chr2`, synthetic gnomAD SVs via `sv-harness`, and `perf` profiling for further speedups.

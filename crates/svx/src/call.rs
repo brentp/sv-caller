@@ -52,6 +52,8 @@ pub struct CallParams {
     pub max_depth_factor: f64,
     /// The unexplained-k-mer filter, when enabled (see `UnxRule`).
     pub unx_rule: Option<UnxRule>,
+    /// Somatic / low-VAF mode: use GLRT genotyping and disable germline diploid depth-drop filters.
+    pub somatic: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +98,8 @@ pub struct Call {
     pub joined: bool,
     /// Novel solid read k-mers at the call's locus, against the haplotypes that explain it.
     pub novelty: Option<Novelty>,
+    /// Matched-normal `(ref_reads, alt_reads)` support when `--normal-bam` is supplied.
+    pub normal_ad: Option<(u32, u32)>,
 }
 
 impl Call {
@@ -125,6 +129,7 @@ impl Call {
             tr: false,
             joined: false,
             novelty: None,
+            normal_ad: None,
         }
     }
 
@@ -359,6 +364,28 @@ pub fn genotype(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     (gt, gq, qual)
 }
 
+/// Somatic generalized likelihood-ratio test against a background error rate (`0.5%`),
+/// allowing arbitrary subclonal VAF without diploid `0.5` penalty. Returns GT, GQ and QUAL.
+pub fn genotype_somatic(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
+    if alt == 0 {
+        return ((0, 0), 99.0, 0.0);
+    }
+    const ERR: f64 = 0.005;
+    let (k, n) = (f64::from(alt), f64::from(alt + reference));
+    let f_hat = (k / n).clamp(ERR, 0.995);
+    let ll_alt = k * f_hat.ln() + (n - k) * (1.0 - f_hat).ln();
+    let ll_null = k * ERR.ln() + (n - k) * (1.0 - ERR).ln();
+    let qual = (10.0 * (ll_alt - ll_null).max(0.0) / std::f64::consts::LN_10).min(999.0);
+    let gt = if qual < 10.0 {
+        (0, 0)
+    } else if f_hat >= 0.80 {
+        (1, 1)
+    } else {
+        (0, 1)
+    };
+    (gt, qual.min(99.0), qual)
+}
+
 /// Clipped breakpoint evidence that no call explains, reported so that misses can be
 /// traced to evidence seen at one end only, or at both ends without an allele.
 #[derive(Debug, Clone)]
@@ -519,7 +546,11 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
     // several closely fitting reads over every base. A path joining two pieces of a longer
     // allele does not.
     let median = ev.median_depth();
-    let min_bridge = (p.min_bridge_fraction * median).round() as u32;
+    let min_bridge = if p.min_bridge_fraction > 0.0 {
+        (p.min_bridge_fraction * median).round() as u32
+    } else {
+        1
+    };
     let noise = DepthNoise::new(ev);
     for c in calls.iter_mut() {
         c.tr = in_repeat(fasta, contig, c.start, c.end);
@@ -537,7 +568,11 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             } else {
                 (spanning(ev, from, from, p.anchor, &c.frags) + spanning(ev, to, to, p.anchor, &c.frags)) / 2
             };
-            let (gt, gq, qual) = genotype(c.frags.len() as u32, c.ref_reads);
+            let (gt, gq, qual) = if p.somatic {
+                genotype_somatic(c.frags.len() as u32, c.ref_reads)
+            } else {
+                genotype(c.frags.len() as u32, c.ref_reads)
+            };
             (c.gt, c.gq, c.qual) = (gt, gq, qual);
         }
         let mut depth_limit = None;
@@ -575,7 +610,7 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         if c.bridge.is_some_and(|b| b < needed) {
             c.filters.push("Unbridged");
         }
-        if c.depth_ratio.zip(depth_limit).is_some_and(|(r, limit)| r >= limit) {
+        if !p.somatic && c.depth_ratio.zip(depth_limit).is_some_and(|(r, limit)| r >= limit) {
             c.filters.push("FlatDepth");
         }
         // Depth at a breakend far above the contig's median suggests reads from other copies
@@ -646,6 +681,16 @@ mod tests {
         assert_eq!(genotype(14, 16).0, (0, 1));
         assert_eq!(genotype(30, 0).0, (1, 1));
         assert!(genotype(14, 16).2 > 50.0);
+        // Somatic GLRT accepts 5% and 10% VAF at 100x while rejecting 0% and 1-2% noise.
+        assert_eq!(genotype_somatic(0, 100).0, (0, 0));
+        assert_eq!(genotype_somatic(2, 98).0, (0, 0));
+        let (gt5, _, q5) = genotype_somatic(5, 95);
+        assert_eq!(gt5, (0, 1));
+        assert!(q5 >= 25.0, "5% VAF at 100x should pass QUAL: {q5}");
+        let (gt10, _, q10) = genotype_somatic(10, 90);
+        assert_eq!(gt10, (0, 1));
+        assert!(q10 >= 80.0, "10% VAF at 100x should have high QUAL: {q10}");
+        assert_eq!(genotype_somatic(95, 5).0, (1, 1));
     }
 
     #[test]

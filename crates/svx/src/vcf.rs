@@ -30,6 +30,8 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##INFO=<ID=UFRAG,Number=1,Type=Integer,Description=\"Fragments carrying an unexplained solid novel 31-mer\">",
         "##INFO=<ID=TR,Number=0,Type=Flag,Description=\"A breakpoint lies in a tandem repeat of at least two copies\">",
         "##INFO=<ID=MEI,Number=1,Type=String,Description=\"Mobile-element family of an insertion called from clips\">",
+        "##INFO=<ID=NAD,Number=2,Type=Integer,Description=\"Matched normal reference and alternate supporting fragments\">",
+        "##INFO=<ID=SOMATIC,Number=0,Type=Flag,Description=\"Passed matched-normal somatic check\">",
         "##ALT=<ID=BRK,Description=\"Clipped breakpoint evidence that no call explains\">",
         "##INFO=<ID=LEFT,Number=1,Type=Integer,Description=\"Fragments clipped before the breakpoint\">",
         "##INFO=<ID=RIGHT,Number=1,Type=Integer,Description=\"Fragments clipped after the breakpoint\">",
@@ -46,6 +48,8 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
         "##FILTER=<ID=MaxDepth,Description=\"Depth at a breakend is above 3 times the contig median depth\">",
         "##FILTER=<ID=RepeatShift,Description=\"Cancelling opposite-sign tandem-repeat pair\">",
+        "##FILTER=<ID=Germline,Description=\"Alternate allele supported in matched normal BAM\">",
+        "##FILTER=<ID=LowNormalDepth,Description=\"Too few matched-normal reads spanning the locus to confirm somatic status\">",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",
         "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">",
         "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reference and alternate support\">",
@@ -153,6 +157,12 @@ pub fn record(
     }
     if let Some(f) = &c.family {
         info.push_str(&format!(";MEI={f}"));
+    }
+    if let Some((nref, nalt)) = c.normal_ad {
+        info.push_str(&format!(";NAD={nref},{nalt}"));
+        if c.filters.is_empty() {
+            info.push_str(";SOMATIC");
+        }
     }
     writeln!(
         out,
