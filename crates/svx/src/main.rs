@@ -1,5 +1,6 @@
 //! svx: a standalone short-read structural variant caller using tiled multi-k local assembly.
 
+mod aln;
 mod call;
 mod early;
 mod fasta;

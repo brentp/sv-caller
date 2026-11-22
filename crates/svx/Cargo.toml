@@ -9,6 +9,8 @@ description = "Standalone short-read structural variant caller"
 clap = { version = "4", features = ["derive"] }
 noodles-bam = "0.98"
 noodles-bgzf = "0.52"
+noodles-cram = "0.102"
+noodles-fasta = "0.68"
 noodles-sam = "0.93"
 noodles-core = "0.21"
 rustc-hash = "2.1.1"

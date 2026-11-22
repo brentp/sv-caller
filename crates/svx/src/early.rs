@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use noodles_bam as bam;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::aln::{self, AlnReader};
 use crate::call::{self, Call, CallParams, Kind};
 use crate::fasta::Fasta;
 use crate::mei;
@@ -4445,7 +4445,7 @@ fn process_chunk(
     est_median_depth: f64,
     stats: &TileStats,
 ) -> std::io::Result<ChunkOut> {
-    let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(bam_path)?;
+    let mut reader = AlnReader::open(bam_path, &cfg.reference)?;
     let header = reader.read_header()?;
     let fetch_lo = (chunk_start - TILE_PAD - 200).max(0);
     let fetch_hi = (chunk_end + TILE_SIZE + TILE_PAD + 200).min(contig_len);
@@ -4464,28 +4464,34 @@ fn process_chunk(
     let mut disc_right_ok: Vec<(u64, i64)> = Vec::new();
     let discordant_lim = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
     let signal_disc_lim = (cfg.insert_median + 4.5 * cfg.insert_sigma) as i64;
+    let is_cram = reader.is_cram();
+    let cram_ref_lo = (fetch_lo - 500).max(0);
+    let cram_ref = if is_cram {
+        fasta.fetch(contig_name, cram_ref_lo, (fetch_hi + 500).min(contig_len))
+    } else {
+        Vec::new()
+    };
 
-    for rec in reader.query(&header, &region)?.records() {
-        let rec = rec?;
-        let flags = u16::from(rec.flags());
+    reader.query_each(&header, &region, |rec| {
+        let flags = u16::from(rec.flags()?);
         if flags & (scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
-            continue;
+            return Ok(());
         }
         let unmapped = flags & scan::UNMAPPED != 0;
         if unmapped && (flags & scan::MATE_UNMAPPED != 0) {
-            continue;
+            return Ok(());
         }
         let Some(start) = rec.alignment_start().transpose()? else {
-            continue;
+            return Ok(());
         };
         let pos = usize::from(start) as i64 - 1;
-        let mapq = rec.mapping_quality().map_or(255, u8::from);
-        let mut seq: Vec<u8> = rec.sequence().iter().collect();
+        let mapq = rec.mapping_quality().transpose()?.map_or(255, u8::from);
+        let mut seq: Vec<u8> = rec.sequence().iter().map(|b| b.to_ascii_uppercase()).collect();
         let mut qual: Vec<u8> = rec
             .quality_scores()
             .iter()
-            .map(|q| if q == 0xff { DEFAULT_QUAL } else { q })
-            .collect();
+            .map(|q| q.map(|v| if v == 0xff { DEFAULT_QUAL } else { v }))
+            .collect::<std::io::Result<Vec<u8>>>()?;
         if qual.len() != seq.len() {
             qual = vec![DEFAULT_QUAL; seq.len()];
         }
@@ -4496,7 +4502,7 @@ fn process_chunk(
         let mut has_indel = false;
         let mut bwa_clean_nm: u8 = 255;
         let mut has_sv_clip = unmapped;
-        let rec_tlen = rec.template_length();
+        let rec_tlen = rec.template_length()?;
         let name: Vec<u8> = rec.name().map_or(Vec::new(), |n| AsRef::<[u8]>::as_ref(n).to_vec());
         let frag = scan::frag_id(&name);
         let owned = pos >= chunk_start && pos < chunk_end;
@@ -4512,15 +4518,7 @@ fn process_chunk(
             let mut q = 0usize;
             let mut max_clip = 0u32;
             let mut max_indel = 0u32;
-            let ops: Vec<(u8, u32)> = rec
-                .cigar()
-                .as_bytes()
-                .chunks_exact(4)
-                .map(|c| {
-                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    (b"MIDNSHP=X"[(v & 0xf) as usize % 9], v >> 4)
-                })
-                .collect();
+            let ops = aln::cigar_ops(rec)?;
             let last = ops.len().saturating_sub(1);
             for (i, &(op, len)) in ops.iter().enumerate() {
                 match op {
@@ -4591,10 +4589,12 @@ fn process_chunk(
                 has_sv_clip = true;
             }
             if mapq >= 20 && max_clip < 8 && max_indel < 12 {
-                let nm_tag = noodles_sam::alignment::record::data::field::Tag::EDIT_DISTANCE;
-                if let Some(Ok(val)) = rec.data().get(&nm_tag)
-                    && let Some(n) = val.as_int()
-                {
+                let nm = match aln::edit_distance(rec)? {
+                    Some(n) => Some(n),
+                    None if is_cram => Some(aln::compute_nm(pos, &ops, &seq, &cram_ref, cram_ref_lo)),
+                    None => None,
+                };
+                if let Some(n) = nm {
                     bwa_clean_nm = n.clamp(0, 254) as u8;
                 }
             }
@@ -4625,9 +4625,9 @@ fn process_chunk(
                     }
                 }
             }
-            let tlen = i64::from(rec.template_length());
-            let mate_tid_opt = rec.mate_reference_sequence_id().transpose()?;
-            let same_chr = mate_tid_opt == rec.reference_sequence_id().transpose()?;
+            let tlen = i64::from(rec_tlen);
+            let mate_tid_opt = rec.mate_reference_sequence_id(&header).transpose()?;
+            let same_chr = mate_tid_opt == rec.reference_sequence_id(&header).transpose()?;
             if owned && mapq >= 20 && flags & scan::PAIRED != 0 {
                 let mate_unmapped = flags & scan::MATE_UNMAPPED != 0;
                 if mate_unmapped || !same_chr || tlen.abs() > 5_000 {
@@ -4687,7 +4687,8 @@ fn process_chunk(
             has_sv_clip,
             tlen: rec_tlen,
         });
-    }
+        Ok(())
+    })?;
 
     let costs = mismatch_costs();
     let mut chunk_calls: Vec<Call> = Vec::new();
@@ -4892,10 +4893,12 @@ fn parse_region(spec: &str, contig_len: i64) -> (String, i64, i64) {
 }
 
 /// Quickly sample up to 24 evenly-spaced 4 kb windows across `[reg_start, reg_end)` to estimate
-/// chromosome/region median depth, insert-size distribution, and read length before assembly.
+/// chromosome/region median depth, insert-size distribution, and read length before assembly,
+/// and verify that aligned reads carry the required `NM` tag.
 fn sample_bam_stats(
-    reader: &mut bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>,
+    reader: &mut AlnReader,
     header: &noodles_sam::Header,
+    path: &Path,
     chrom: &str,
     reg_start: i64,
     reg_end: i64,
@@ -4906,6 +4909,8 @@ fn sample_bam_stats(
     let mut depths: Vec<f64> = Vec::with_capacity(n_wins);
     let mut tlens: Vec<i64> = Vec::new();
     let mut rlens: Vec<i64> = Vec::new();
+    let mut mapped_checked = 0usize;
+    let mut nm_present = 0usize;
     for wi in 0..n_wins {
         let ws = if n_wins == 1 {
             reg_start
@@ -4917,34 +4922,46 @@ fn sample_bam_stats(
             .parse()
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let mut bases = 0usize;
-        for rec in reader.query(header, &region)?.records() {
-            let rec = rec?;
-            let flags = u16::from(rec.flags());
+        reader.query_each(header, &region, |rec| {
+            let flags = u16::from(rec.flags()?);
             if flags & (scan::UNMAPPED | scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
-                continue;
+                return Ok(());
+            }
+            if mapped_checked < 200 {
+                mapped_checked += 1;
+                if aln::edit_distance(rec)?.is_some() {
+                    nm_present += 1;
+                }
             }
             let rlen = rec.sequence().len();
             bases += rlen;
             if rlens.len() < 4096 {
                 rlens.push(rlen as i64);
             }
-            let mapq = rec.mapping_quality().map_or(255, u8::from);
+            let mapq = rec.mapping_quality().transpose()?.map_or(255, u8::from);
             if mapq >= 20
                 && flags & scan::PAIRED != 0
                 && flags & scan::REVERSE == 0
                 && flags & scan::MATE_REVERSE != 0
                 && tlens.len() < 4096
             {
-                let tl = i64::from(rec.template_length());
+                let tl = i64::from(rec.template_length()?);
                 if (50..=2_000).contains(&tl) {
                     tlens.push(tl);
                 }
             }
-        }
+            Ok(())
+        })?;
         let d = bases as f64 / (we - ws).max(1) as f64;
         if d >= 0.5 {
             depths.push(d);
         }
+    }
+    if !reader.is_cram() && mapped_checked >= 20 && nm_present == 0 {
+        return Err(std::io::Error::other(format!(
+            "alignment file {} has no NM tags on mapped reads (checked {mapped_checked} reads); svx requires NM tags (e.g. from bwa mem, minimap2, or `samtools calmd`)",
+            path.display()
+        )));
     }
     depths.sort_by(f64::total_cmp);
     let est_depth = if depths.is_empty() {
@@ -4975,7 +4992,7 @@ fn sample_bam_stats(
 pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     let started = Instant::now();
     let fasta = Fasta::open(&cfg.reference)?;
-    let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(&cfg.bam)?;
+    let mut reader = AlnReader::open(&cfg.bam, &cfg.reference)?;
     let header = reader.read_header()?;
     let contigs: Vec<(String, u64)> = header
         .reference_sequences()
@@ -4998,7 +5015,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             .enumerate()
             .find(|(_, (n, _))| n == target_chrom)
             .map(|(i, (_, l))| (i, *l as i64))
-            .ok_or_else(|| std::io::Error::other(format!("contig not found in BAM: {target_chrom}")))?;
+            .ok_or_else(|| std::io::Error::other(format!("contig not found in BAM/CRAM: {target_chrom}")))?;
         if !fasta.has_contig(target_chrom) {
             return Err(std::io::Error::other(format!(
                 "contig not found in reference FASTA: {target_chrom}"
@@ -5016,7 +5033,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             let r: noodles_core::Region = format!("{name}:1-{contig_len}")
                 .parse()
                 .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-            if reader.query(&header, &r)?.records().next().is_none() {
+            if !reader.has_records(&header, &r)? {
                 continue;
             }
             list.push((tid, name.clone(), 0, contig_len, contig_len));
@@ -5068,7 +5085,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
 fn run_region(
     base_cfg: &EarlyConfig,
     fasta: &Fasta,
-    reader: &mut bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>,
+    reader: &mut AlnReader,
     header: &noodles_sam::Header,
     mei_lib: Option<&mei::Library>,
     tid: usize,
@@ -5084,7 +5101,7 @@ fn run_region(
     let started = Instant::now();
     let mut cfg = base_cfg.clone();
     let (est_median_depth, est_insert, est_rlen) =
-        sample_bam_stats(reader, header, chrom, reg_start, reg_end)?;
+        sample_bam_stats(reader, header, &cfg.bam, chrom, reg_start, reg_end)?;
     if let Some(ins) = est_insert {
         *fallback_insert = Some(ins);
     }
@@ -5756,20 +5773,30 @@ fn filter_calls_with_normal(
     cfg: &EarlyConfig,
     costs: &[f64; 256],
 ) -> std::io::Result<()> {
-    let mut reader = bam::io::indexed_reader::Builder::default().build_from_path(normal_bam)?;
+    let mut reader = AlnReader::open(normal_bam, &cfg.reference)?;
     let header = reader.read_header()?;
     let dummy_stats = TileStats::default();
     let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
+    let mut nm_checked = 0usize;
+    let mut nm_present = 0usize;
 
-    let fetch_norm = |reader: &mut bam::io::IndexedReader<noodles_bgzf::io::Reader<File>>,
-                      lo: i64,
-                      hi: i64|
+    let mut fetch_norm = |reader: &mut AlnReader,
+                          lo: i64,
+                          hi: i64|
      -> std::io::Result<(Vec<AsmRead>, Vec<(i64, i64, i64, u64)>, FxHashSet<u64>)> {
         let q_lo = lo.max(0);
         let q_hi = hi.min(contig_len);
         if q_hi <= q_lo {
             return Ok((Vec::new(), Vec::new(), FxHashSet::default()));
         }
+        let local_ref = fasta.fetch(chrom, q_lo, q_hi);
+        let is_cram = reader.is_cram();
+        let cram_ref_lo = (q_lo - 500).max(0);
+        let cram_ref = if is_cram {
+            fasta.fetch(chrom, cram_ref_lo, (q_hi + 500).min(contig_len))
+        } else {
+            Vec::new()
+        };
         let region: noodles_core::Region = format!("{chrom}:{}-{}", q_lo + 1, q_hi)
             .parse()
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -5777,27 +5804,26 @@ fn filter_calls_with_normal(
         let mut disc_pairs: Vec<(i64, i64, i64, u64)> = Vec::new();
         let mut clip_frags: FxHashSet<u64> = FxHashSet::default();
         let mid_pos = (lo + hi) / 2;
-        for rec in reader.query(&header, &region)?.records() {
-            let rec = rec?;
-            let flags = u16::from(rec.flags());
+        reader.query_each(&header, &region, |rec| {
+            let flags = u16::from(rec.flags()?);
             if flags & (scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
-                continue;
+                return Ok(());
             }
             let unmapped = flags & scan::UNMAPPED != 0;
             if unmapped && (flags & scan::MATE_UNMAPPED != 0) {
-                continue;
+                return Ok(());
             }
             let Some(start) = rec.alignment_start().transpose()? else {
-                continue;
+                return Ok(());
             };
             let pos = usize::from(start) as i64 - 1;
-            let mapq = rec.mapping_quality().map_or(255, u8::from);
-            let mut seq: Vec<u8> = rec.sequence().iter().collect();
+            let mapq = rec.mapping_quality().transpose()?.map_or(255, u8::from);
+            let mut seq: Vec<u8> = rec.sequence().iter().map(|b| b.to_ascii_uppercase()).collect();
             let mut qual: Vec<u8> = rec
                 .quality_scores()
                 .iter()
-                .map(|q| if q == 0xff { DEFAULT_QUAL } else { q })
-                .collect();
+                .map(|q| q.map(|v| if v == 0xff { DEFAULT_QUAL } else { v }))
+                .collect::<std::io::Result<Vec<u8>>>()?;
             if qual.len() != seq.len() {
                 qual = vec![DEFAULT_QUAL; seq.len()];
             }
@@ -5808,6 +5834,8 @@ fn filter_calls_with_normal(
             let mut max_clip = 0u32;
             let mut max_indel = 0u32;
             let mut clip_positions: Vec<i64> = Vec::new();
+            let mut ops: Vec<(u8, u32)> = Vec::new();
+            let rec_tlen = rec.template_length()?;
             if unmapped {
                 if flags & scan::MATE_REVERSE == 0 {
                     seq = revcomp(&seq);
@@ -5815,10 +5843,8 @@ fn filter_calls_with_normal(
                 }
             } else {
                 let mut r = pos;
-                for c in rec.cigar().as_bytes().chunks_exact(4) {
-                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    let op = b"MIDNSHP=X"[(v & 0xf) as usize % 9];
-                    let len = v >> 4;
+                ops = aln::cigar_ops(rec)?;
+                for &(op, len) in &ops {
                     match op {
                         b'M' | b'=' | b'X' => r += i64::from(len),
                         b'D' | b'N' => {
@@ -5841,9 +5867,9 @@ fn filter_calls_with_normal(
                 if max_clip >= 12 || max_indel >= 30 {
                     has_sv_clip = true;
                 }
-                let tlen = i64::from(rec.template_length());
-                let mate_tid_opt = rec.mate_reference_sequence_id().transpose()?;
-                let same_chr = mate_tid_opt == rec.reference_sequence_id().transpose()?;
+                let tlen = i64::from(rec_tlen);
+                let mate_tid_opt = rec.mate_reference_sequence_id(&header).transpose()?;
+                let same_chr = mate_tid_opt == rec.reference_sequence_id(&header).transpose()?;
                 if mapq >= 20 && flags & scan::PAIRED != 0 {
                     let mate_unmapped = flags & scan::MATE_UNMAPPED != 0;
                     if mate_unmapped || !same_chr || tlen.abs() > 5_000 {
@@ -5872,12 +5898,23 @@ fn filter_calls_with_normal(
                     clip_frags.insert(frag);
                 }
             }
+            let nm_val = if !unmapped {
+                match aln::edit_distance(rec)? {
+                    Some(n) => Some(n),
+                    None if is_cram => Some(aln::compute_nm(pos, &ops, &seq, &cram_ref, cram_ref_lo)),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if !unmapped && !is_cram && nm_checked < 200 {
+                nm_checked += 1;
+                if nm_val.is_some() {
+                    nm_present += 1;
+                }
+            }
             let bwa_clean_nm: u8 = if !unmapped && mapq >= 20 && max_clip < 8 && max_indel < 12 {
-                rec.data()
-                    .get(&noodles_sam::alignment::record::data::field::Tag::EDIT_DISTANCE)
-                    .and_then(|v| v.ok())
-                    .and_then(|v| v.as_int())
-                    .map_or(255, |nm| nm.clamp(0, 254) as u8)
+                nm_val.map_or(255, |nm| nm.clamp(0, 254) as u8)
             } else {
                 255
             };
@@ -5897,10 +5934,16 @@ fn filter_calls_with_normal(
                 unmapped,
                 bwa_clean_nm,
                 has_sv_clip,
-                tlen: rec.template_length(),
+                tlen: rec_tlen,
             });
+            Ok(())
+        })?;
+        if !is_cram && nm_checked >= 20 && nm_present == 0 {
+            return Err(std::io::Error::other(format!(
+                "normal alignment file {} has no NM tags on mapped reads (checked {nm_checked} reads); svx requires NM tags (e.g. from bwa mem, minimap2, or `samtools calmd`)",
+                normal_bam.display()
+            )));
         }
-        let local_ref = fasta.fetch(chrom, q_lo, q_hi);
         let (_, raw_verify, _) = prepare_tile_reads(&raw, &local_ref, cfg.mismap, &dummy_stats);
         Ok((raw_verify, disc_pairs, clip_frags))
     };
