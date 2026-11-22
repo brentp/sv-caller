@@ -162,6 +162,10 @@ To regenerate or inspect the Dfam accessions used, see [`scripts/fetch-mei-libra
 
 Run `target/release/svx call --help` for the full list of options.
 
+## Roadmap / To-Do
+
+- **Known SV / Pangenome allele genotyping (`--known-svs <VCF>`)**: Support an optional compact catalog of known population/pangenome SV alleles (e.g., HPRC, HGSVC, or gnomAD-SV) to construct local `(ref, alt)` haplotype pairs directly and genotype common alleles—especially VNTRs and repeat-embedded SVs longer than a short read—using `svx`'s existing haplotype pair-likelihood engine, while keeping *de novo* assembly for novel and somatic SVs.
+
 ## Development Notes & Benchmarks
 
 - Experiment logs and HG002 / 100× germline & somatic benchmark results vs Manta 1.6.0 are documented in [`docs/experiment-early-assembly.md`](docs/experiment-early-assembly.md).
