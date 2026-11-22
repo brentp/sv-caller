@@ -161,6 +161,28 @@ Realistic 5 Mb benchmark on GRCh38 `chr20:30M–35M` (`wgsim` 2×151, 380 ± 100
 | **`svx early` v25 `--somatic --normal-bam`** (30× N, 15.1s 6t) | **68 / 90** | 1 | **75.56%** | 98.55% | **70 / 90** | 1 | **77.78%** | 98.59% | `2 / 2` vs **`34 / 34`** |
 | **Manta 1.6.0** (100× Tumor + 100× Normal) | 44 / 90 | 0 | 48.89% | 100.00% | 47 / 90 | 0 | 52.22% | 100.00% | — |
 | **`svx early` v25 `--somatic --normal-bam`** (100× N, 17.7s 6t) | **68 / 90** | 1 | **75.56%** | 98.55% | **70 / 90** | 1 | **77.78%** | 98.59% | `3 / 3` vs **`27 / 26`** |
+| **`svx call` v26 `--somatic --normal-bam`** (100× N) | **68 / 90** | 1 | **75.56%** | 98.55% | **71 / 90** | 1 | **78.89%** | **98.61%** | — |
+
+### 5-Chromosome 30× Summary (`v26`: Bilateral Discordant-Mate `<INS>` + Non-Poly-A MEI Support)
+
+| Slice & Caller (`30× HG002`) | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | Loc Found | Loc FP | Loc Recall | Loc Prec | Loc F1 | Manta-only (S / L) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Dev `chr19+20` (`n=1790`) — Manta 1.6.0** | 280 | 32 | 15.64% | 89.26% | 0.2662 | 375 | 17 | 20.95% | 95.36% | 0.3435 | — |
+| **Dev `chr19+20` — `svx` v24** | 507 | 36 | 28.32% | 92.83% | 0.4340 | 756 | 25 | 42.23% | 96.04% | 0.5867 | 19 / 47 |
+| **Dev `chr19+20` — `svx` v26** | **507** | **36** | **28.32%** | **92.83%** | **0.4340** | **782** (+26) | 27 (+2) | **43.69%** | 95.86% | **0.6002** | 19 / 47 |
+| **Blind `chr18+21+22` (`n=1985`) — Manta 1.6.0** | 350 | 32 | 17.63% | 91.21% | 0.2955 | 409 | 20 | 20.60% | 94.88% | 0.3385 | — |
+| **Blind `chr18+21+22` — `svx` v24** | 542 | 53 | 27.30% | 90.52% | 0.4195 | 797 | 41 | 40.15% | 94.01% | 0.5627 | 55 / 48 |
+| **Blind `chr18+21+22` — `svx` v26** | **542** | **53** | **27.30%** | **90.52%** | **0.4195** | **814** (+17) | 45 (+4) | **41.01%** | 93.56% | **0.5702** | 55 / 47 |
+| **All 5 chrs (`n=3775`) — Manta 1.6.0** | 630 | 64 | 16.69% | 90.31% | 0.2817 | 784 | 37 | 20.77% | 95.11% | 0.3410 | — |
+| **All 5 chrs — `svx` v24** | 1049 | 89 | 27.79% | 91.61% | 0.4264 | 1553 | 66 | 41.14% | 94.98% | 0.5741 | 74 / 95 |
+| **All 5 chrs — `svx` v26** | **1049** | **89** | **27.79%** | **91.61%** | **0.4264** | **1596** (+43) | 72 (+6) | **42.28%** | 94.67% | **0.5845** | 74 / **94** |
+
+Per-chromosome `v24 -> v26` location-aware deltas (strict unchanged on every chromosome):
+- `chr19`: `411 -> 422` (**+11 TP**, `+2 FP`, `94.33%` prec)
+- `chr20`: `345 -> 360` (**+15 TP**, **`+0 FP`**, `97.57% -> 97.66%` prec)
+- `chr18` (blind): `355 -> 360` (**+5 TP**, `+2 FP`, `93.24%` prec)
+- `chr21` (blind): `230 -> 236` (**+6 TP**, **`+0 FP`**, `92.72% -> 92.86%` prec)
+- `chr22` (blind): `212 -> 218` (**+6 TP**, `+2 FP`, `94.82%` prec)
 
 Per-VAF somatic recall (`100× Tumor + 100× Normal` / `30× Normal`, Strict / Location):
 - **20% VAF (`n=30`)**: Manta `22 / 24` (`73.3% / 80.0%`; 30× N `21 / 23`) vs **`svx v25`** **`28 / 29` (`93.3% / 96.7%`)** (`DEL 12/12, DUP 5/6, INS 6/6, MEI 5/6 strict / 6/6 loc`).
@@ -220,6 +242,11 @@ A second `perf` pass on `v19` (`chr20:1-5M`, 1t) showed ~48% of cycles remaining
     - **100× depth scaling**: Raised `ReadIndex` 21-mer hit cap `64 -> 256` so 100× tiles never truncate read threading; raised germline `min_solid` to `3` when `est_median_depth >= 55x` (cutting `cov=2` error bubbles at 100× germline while keeping `k=135` safe) while preserving `min_solid = 2` on normal tiles and `>= 25 bp` tips (`cov >= 1.8`) in `--somatic` mode so 5% VAF somatic alleles at 100× still assemble.
     - **3-component somatic mixture-VAF likelihood (`verify_cluster`) & GLRT (`call::genotype_somatic`)**: In `--somatic` mode, competes each SV haplotype against the best diploid no-SV (REF/SNP/small-indel) background pair over a VAF grid (`3%–98%`), so low-VAF somatic SVs survive even adjacent to heterozygous germline SNPs, and replaces diploid `[0.03, 0.5, 0.97]` genotyping with a 0.5%-error GLRT so 5–20% VAF alleles are never rejected as `0/0 RefGenotype`. Disables germline diploid `FlatDepth` filters in somatic mode (`--somatic` defaults: `min_support=4`, `min_allele_fraction=0.03`, `min_support_fraction=0.0`, `min_bridge_fraction=0.0`).
     - **Matched-normal somatic filtering (`--normal-bam`)**: Scores only passing tumor calls against reads fetched from `--normal-bam` using the exact same local haplotype, split-DUP two-end junction, large-DEL junction + discordant-pair, overhang-pair, and MEI clip-pileup models (`NAD`, `SOMATIC`, `FILTER=Germline`, `FILTER=LowNormalDepth` when `normal_ref < 3`), adding `< 0.5s` overhead and achieving **0 FPs across 15 Mb of disjoint-half real NovaSeq null data** and **93.3% recall at 10–20% VAF / 43.3% at 5% VAF** (at `98.6%` precision) vs Manta 1.6.0 (`53.3%` at 10% VAF, `23.3%` at 5% VAF).
+
+15. **Evaluation of external/prior sequence data & bilateral discordant-mate `<INS>` calling (`v26`)**:
+    - **Item 2 (Bilateral discordant/unmapped-mate `<INS>` + non-poly-A MEI/NUMT support — KEPT)**: Diagnostic scans of missed `nonTR` insertions (`>= 150 bp`) on `chr19`/`chr20` revealed that 35+ missed insertions (including Alu/SVA/L1, NUMTs, decoy-contig, and dispersed insertions whose clips were too short or repetitive for DBG assembly) carry 10–40 inward-facing discordant/unmapped mate anchors on *both* sides. Adding depth-invariant `disc_mate_ins_calls` (`min_side = (0.28 * med).max(4)` germline / `min_support.max(6)` somatic, tight bilateral `>= 12 bp` clip piles within `brk ± 80 bp`, exact 100 bp breakpoint-bin depth gating `0.45 * med <= mq20` & `total <= 2.4 * med` & `low_mq <= 0.45 * mq20`, and a genome-agnostic single-2kb-bin mapping-sink guard that automatically eliminates BWA repeat sinks such as GRCh38 `chr2:32.916Mb`) plus matched-normal discordant-anchor scoring in `filter_calls_with_normal` gained **+43 location-aware TPs across all 5 chromosomes (`+26` dev / `+2` FP; `+17` blind / `+4` FP; `0` strict FPs; `+1` TP / `0` FP on 100× somatic)**. Also enabled two-sided clip alignment in `mei.rs` for custom non-poly-A library entries (e.g. `HERVK`, `chrM`/NUMTs, viral FASTAs); note `chrM` NUMTs themselves account for only 3 truth events across `chr18–22` (2 already called as `ins-location`, 1 missed).
+    - **Item 3 (Tandem-repeat / VNTR catalog clip & depth calling — REJECTED)**: On `chr20`, only `16.7%` (12/72) of missed `TR INS >= 200 bp` had elevated read depth (`DR >= 1.25`). While `87.5%` (63/72) had `>= 3` two-sided soft clips, testing 30 null reference TRs (`width >= 150 bp`, no GIAB SV `>= 20 bp` within 500 bp) showed `30.0%` had `>= 3` two-sided clips, `13.3%` had `>= 6`, and `6.7%` had `>= 10` clips / `DR >= 1.25` (due to GC-rich dark cycles, stutter, and adapter contamination), making catalog-based clip/depth calling too noisy without sequence assembly or known-allele genotyping.
+    - **Item 4 (Expanded 24-entry Dfam MEI library — REJECTED)**: Adding 7 extra active `AluY` subfamilies (`AluYa8`, `AluYg6`, `AluYk12`, `AluYd8`, `AluYe5`, `AluYf1`, `AluYh9`) + `L1PA2_3end` produced **0 diff** in PASS MEI calls on `chr19` (`271` strict / `411` loc / `18` FP identical), because `mei.rs` already aligns tolerantly (`>= 80%` identity) and pools family votes. Also tested stripping Dfam's trailing poly-A run in `three_prime` (`core_end`), which was net neutral (`+1` strict TP on `chr20:8835857`, `+1` paralogous strict FP on `chr19:21564730`) and reverted.
 
 ## Next Avenues of Research
 

@@ -4409,11 +4409,23 @@ fn verify_cluster(
     out
 }
 
+#[derive(Clone, Copy)]
+struct InsAnchor {
+    pos: i64,
+    right_facing: bool,
+    mate_tid: i32,
+    mate_bin: i32,
+    frag: u64,
+}
+
 struct ChunkOut {
     calls: Vec<Call>,
     oh_pairs: Vec<(i64, OhPair)>,
     depth_bins: Vec<(usize, u32)>,
+    low_mq_depth_bins: Vec<(usize, u32)>,
     clips: Vec<ScanClip>,
+    clip_sites: Vec<(i64, bool, u64)>,
+    ins_anchors: Vec<InsAnchor>,
     spans: Vec<ScanSpan>,
     /// Potential discordant inward-left reads (left_end, mate_pos, tlen, frag) to verify mate MAPQ >= 20.
     disc_left: Vec<(i64, i64, i64, u64)>,
@@ -4443,7 +4455,10 @@ fn process_chunk(
 
     let mut reads: Vec<RawRead> = Vec::new();
     let mut depth_bins: FxHashMap<usize, u32> = FxHashMap::default();
+    let mut low_mq_depth_bins: FxHashMap<usize, u32> = FxHashMap::default();
     let mut chunk_clips: Vec<ScanClip> = Vec::new();
+    let mut chunk_clip_sites: Vec<(i64, bool, u64)> = Vec::new();
+    let mut chunk_ins_anchors: Vec<InsAnchor> = Vec::new();
     let mut chunk_spans: Vec<ScanSpan> = Vec::new();
     let mut disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
     let mut disc_right_ok: Vec<(u64, i64)> = Vec::new();
@@ -4510,14 +4525,19 @@ fn process_chunk(
             for (i, &(op, len)) in ops.iter().enumerate() {
                 match op {
                     b'M' | b'=' | b'X' => {
-                        if mapq >= 20 && r >= chunk_start && r < chunk_end {
+                        if r >= chunk_start && r < chunk_end {
                             let from = r.max(chunk_start);
                             let to = (r + i64::from(len)).min(chunk_end);
+                            let target_bins = if mapq >= 20 {
+                                &mut depth_bins
+                            } else {
+                                &mut low_mq_depth_bins
+                            };
                             let mut p = from;
                             while p < to {
                                 let b = (p / BIN) as usize;
                                 let next = ((b as i64 + 1) * BIN).min(to);
-                                *depth_bins.entry(b).or_default() += (next - p) as u32;
+                                *target_bins.entry(b).or_default() += (next - p) as u32;
                                 p = next;
                             }
                         }
@@ -4586,6 +4606,7 @@ fn process_chunk(
                     && len >= 12
                     && let Some(cseq) = seq.get(..len as usize)
                 {
+                    chunk_clip_sites.push((pos, false, frag));
                     let is_tail = cseq.iter().rev().take(14).filter(|&&b| b == b'A').count() >= 10;
                     if len >= 20 || is_tail {
                         chunk_clips.push(ScanClip { pos, right: false, seq: cseq.to_vec(), frag });
@@ -4596,6 +4617,7 @@ fn process_chunk(
                     && non_h.len() > 1
                     && seq.len() >= len as usize
                 {
+                    chunk_clip_sites.push((ref_end, true, frag));
                     let cseq = &seq[seq.len() - len as usize..];
                     let is_tail = cseq.iter().take(14).filter(|&&b| b == b'T').count() >= 10;
                     if len >= 20 || is_tail {
@@ -4604,7 +4626,31 @@ fn process_chunk(
                 }
             }
             let tlen = i64::from(rec.template_length());
-            let same_chr = rec.mate_reference_sequence_id().transpose()? == rec.reference_sequence_id().transpose()?;
+            let mate_tid_opt = rec.mate_reference_sequence_id().transpose()?;
+            let same_chr = mate_tid_opt == rec.reference_sequence_id().transpose()?;
+            if owned && mapq >= 20 && flags & scan::PAIRED != 0 {
+                let mate_unmapped = flags & scan::MATE_UNMAPPED != 0;
+                if mate_unmapped || !same_chr || tlen.abs() > 5_000 {
+                    let (mtid, mbin) = if mate_unmapped {
+                        (-1, -1)
+                    } else {
+                        let mt = mate_tid_opt.map_or(-1, |id| id as i32);
+                        let mb = rec
+                            .mate_alignment_start()
+                            .transpose()?
+                            .map_or(-1, |s| ((usize::from(s) as i64 - 1) / 2_000) as i32);
+                        (mt, mb)
+                    };
+                    let right_facing = flags & scan::REVERSE == 0;
+                    chunk_ins_anchors.push(InsAnchor {
+                        pos: if right_facing { ref_end } else { pos },
+                        right_facing,
+                        mate_tid: mtid,
+                        mate_bin: mbin,
+                        frag,
+                    });
+                }
+            }
             if owned
                 && mapq >= 20
                 && flags & scan::PAIRED != 0
@@ -4824,7 +4870,10 @@ fn process_chunk(
         calls: chunk_calls,
         oh_pairs: chunk_oh_pairs,
         depth_bins: depth_bins.into_iter().collect(),
+        low_mq_depth_bins: low_mq_depth_bins.into_iter().collect(),
         clips: chunk_clips,
+        clip_sites: chunk_clip_sites,
+        ins_anchors: chunk_ins_anchors,
         spans: chunk_spans,
         disc_left,
         disc_right_ok,
@@ -5097,6 +5146,9 @@ fn run_region(
     let mut ev = ContigEvidence { tid, ..Default::default() };
     let max_bin = (contig_len / BIN) as usize + 1;
     ev.depth.resize(max_bin, 0);
+    let mut low_mq_depth: Vec<u32> = vec![0; max_bin];
+    let mut all_clip_sites: Vec<(i64, bool, u64)> = Vec::new();
+    let mut all_ins_anchors: Vec<InsAnchor> = Vec::new();
     let mut all_disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
     let mut disc_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
 
@@ -5111,7 +5163,14 @@ fn run_region(
                 ev.depth[b] = ev.depth[b].saturating_add(v);
             }
         }
+        for (b, v) in co.low_mq_depth_bins {
+            if b < low_mq_depth.len() {
+                low_mq_depth[b] = low_mq_depth[b].saturating_add(v);
+            }
+        }
         ev.clips.extend(co.clips);
+        all_clip_sites.extend(co.clip_sites);
+        all_ins_anchors.extend(co.ins_anchors);
         ev.spans.extend(co.spans);
         all_disc_left.extend(co.disc_left);
         disc_right_set.extend(co.disc_right_ok);
@@ -5340,13 +5399,26 @@ fn run_region(
         }
     }
 
-    // Supplement with MEI calling (built-in or custom library) + pair-only long deletions (>= 1 kb).
+    // Supplement with MEI calling (built-in or custom library), pair-only long deletions (>= 1 kb),
+    // and bilateral discordant-mate + tight-clip-pile unknown-length <INS> calls.
     let mut direct_calls = match mei_lib {
         Some(lib) => mei::calls(tid, chrom, &ev, lib, fasta, cfg.mei_symbolic, None),
         None => Vec::new(),
     };
     let pair_calls = call::candidates(&ev, &call_params);
     direct_calls.extend(pair_calls);
+    if cfg.emit_unknown_ins {
+        let disc_ins = disc_mate_ins_calls(
+            tid,
+            &ev,
+            &low_mq_depth,
+            &all_ins_anchors,
+            &mut all_clip_sites,
+            &dedup_calls,
+            &cfg,
+        );
+        direct_calls.extend(disc_ins);
+    }
     call::finish(&mut direct_calls, &ev, chrom, fasta, &call_params);
     for d in &mut direct_calls {
         if d.kind == Kind::Ins && d.alt.is_none() && d.svlen == 0 {
@@ -5470,6 +5542,206 @@ fn run_region(
     Ok((dedup_calls.len(), pass))
 }
 
+/// Detect symbolic unknown-length `<INS>` events from bilateral inward-facing discordant or
+/// unmapped mate anchors paired with tight bilateral soft-clip piles. Recovers mobile-element,
+/// NUMT, viral, and dispersed insertions whose clipped segments are too short, repetitive, or
+/// one-sided for full de novo contig assembly, while rejecting reference repeat holes and
+/// single-locus BWA mapping sinks (e.g. GRCh38 `chr2:32.9Mb`).
+fn disc_mate_ins_calls(
+    tid: usize,
+    ev: &ContigEvidence,
+    low_mq_depth: &[u32],
+    anchors: &[InsAnchor],
+    clip_sites: &mut [(i64, bool, u64)],
+    existing: &[Call],
+    cfg: &EarlyConfig,
+) -> Vec<Call> {
+    if anchors.is_empty() {
+        return Vec::new();
+    }
+    let med = ev.median_depth();
+    if med < 4.0 {
+        return Vec::new();
+    }
+    let min_side: usize = if cfg.somatic {
+        cfg.min_support.max(6)
+    } else {
+        (0.28 * med).round().max(4.0) as usize
+    };
+    let min_clip_pile: usize = if cfg.somatic {
+        2
+    } else {
+        (0.06 * med).round().max(2.0) as usize
+    };
+
+    let mut fwd: Vec<InsAnchor> = anchors.iter().copied().filter(|a| a.right_facing).collect();
+    let mut rev: Vec<InsAnchor> = anchors.iter().copied().filter(|a| !a.right_facing).collect();
+    fwd.sort_unstable_by_key(|a| a.pos);
+    rev.sort_unstable_by_key(|a| a.pos);
+    clip_sites.sort_unstable_by_key(|c| c.0);
+
+    let cluster = |pts: &[InsAnchor]| -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut j = i + 1;
+            while j < pts.len() && pts[j].pos - pts[j - 1].pos <= 250 {
+                j += 1;
+            }
+            if j - i >= min_side && pts[j - 1].pos - pts[i].pos <= 1_000 {
+                out.push((i, j));
+            }
+            i = j;
+        }
+        out
+    };
+    let f_clusters = cluster(&fwd);
+    let r_clusters = cluster(&rev);
+    if f_clusters.is_empty() || r_clusters.is_empty() {
+        return Vec::new();
+    }
+
+    let modal_bin = |slice: &[InsAnchor]| -> Option<((i32, i32), f64)> {
+        let mut counts: FxHashMap<(i32, i32), usize> = FxHashMap::default();
+        for a in slice {
+            if a.mate_tid >= 0 {
+                *counts.entry((a.mate_tid, a.mate_bin)).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map(|(k, n)| (k, n as f64 / slice.len().max(1) as f64))
+    };
+
+    let tight_pile = |pts: &[(i64, u64)]| -> Option<(usize, i64, Vec<u64>)> {
+        if pts.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, i64, Vec<u64>)> = None;
+        for &(p, _) in pts {
+            let mut frags: FxHashSet<u64> = FxHashSet::default();
+            for &(q, f) in pts {
+                if (q - p).abs() <= 5 {
+                    frags.insert(f);
+                }
+            }
+            let n = frags.len();
+            if best.as_ref().is_none_or(|b| n > b.0) {
+                best = Some((n, p, frags.into_iter().collect()));
+            }
+        }
+        best
+    };
+
+    let mean_depth = |arr: &[u32], from: i64, to: i64| -> f64 {
+        let lo = (from.max(0) / BIN) as usize;
+        let hi = ((to.max(from) / BIN) as usize + 1).min(arr.len());
+        if hi <= lo {
+            return 0.0;
+        }
+        let s: u64 = arr[lo..hi].iter().map(|&v| u64::from(v)).sum();
+        s as f64 / ((hi - lo) as f64 * BIN as f64)
+    };
+
+    let mut out: Vec<Call> = Vec::new();
+    let mut j = 0usize;
+    for &(fi, fj) in &f_clusters {
+        let fc = &fwd[fi..fj];
+        let fe = fc[fc.len() - 1].pos;
+        while j < r_clusters.len() && rev[r_clusters[j].0].pos < fe - 200 {
+            j += 1;
+        }
+        let mut k = j;
+        while k < r_clusters.len() && rev[r_clusters[k].0].pos <= fe + 100 {
+            let (ri, rj) = r_clusters[k];
+            let rc = &rev[ri..rj];
+            let rs = rc[0].pos;
+            k += 1;
+
+            let f_frags: FxHashSet<u64> = fc.iter().map(|a| a.frag).collect();
+            let r_frags: FxHashSet<u64> = rc.iter().map(|a| a.frag).collect();
+            if f_frags.len() < min_side || r_frags.len() < min_side {
+                continue;
+            }
+            // Reject single-locus mapping sinks (e.g. GRCh38 chr2:32.9Mb poly-A/T sink):
+            // either both sides send >= 35% of mates to the exact same 2 kb bin, or one side
+            // dumps >= 70% of mates into a single 2 kb bin on a different contig than the other.
+            if let (Some((fb, ff)), Some((rb, rf))) = (modal_bin(fc), modal_bin(rc))
+                && ((fb == rb && ff >= 0.35 && rf >= 0.35)
+                    || (fb.0 != rb.0 && (ff >= 0.70 || rf >= 0.70)))
+            {
+                continue;
+            }
+            let brk = (fe + rs) / 2;
+            let mq20_d = mean_depth(&ev.depth, brk - 100, brk + 100);
+            let low_d = mean_depth(low_mq_depth, brk - 100, brk + 100);
+            if mq20_d < 0.45 * med || mq20_d + low_d > 2.4 * med || low_d > 0.45 * mq20_d {
+                continue;
+            }
+
+            let c_lo = brk - 80;
+            let c_hi = brk + 80;
+            let idx0 = clip_sites.partition_point(|c| c.0 < c_lo);
+            let mut r_pts: Vec<(i64, u64)> = Vec::new();
+            let mut l_pts: Vec<(i64, u64)> = Vec::new();
+            for &(cp, is_right, frag) in &clip_sites[idx0..] {
+                if cp > c_hi {
+                    break;
+                }
+                if is_right {
+                    r_pts.push((cp, frag));
+                } else {
+                    l_pts.push((cp, frag));
+                }
+            }
+            let Some((nr_clip, pos_r, rf_clips)) = tight_pile(&r_pts) else {
+                continue;
+            };
+            let Some((nl_clip, pos_l, lf_clips)) = tight_pile(&l_pts) else {
+                continue;
+            };
+            if nr_clip < min_clip_pile || nl_clip < min_clip_pile {
+                continue;
+            }
+            let at = (pos_r + pos_l) / 2;
+            // Verify normal mappable depth in the exact 100 bp bin at the breakpoint itself
+            // (eliminates reference repeat holes and collapsed high-depth satellites).
+            let bin_at = (at.max(0) / BIN) as usize;
+            let at_mq20 = f64::from(ev.depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
+            let at_low = f64::from(low_mq_depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
+            if at_mq20 < 0.45 * med || at_mq20 + at_low > 2.4 * med || at_low > 0.45 * at_mq20 {
+                continue;
+            }
+            // Skip if already explained by a PASS INS, nearby PASS DEL, or a <50 bp Small call.
+            let suppressed = existing.iter().any(|c| {
+                (c.kind == Kind::Ins && c.filters.is_empty() && (c.start - at).abs() <= 250)
+                    || (c.kind == Kind::Del
+                        && c.filters.is_empty()
+                        && c.start - 500 <= at
+                        && at <= c.end + 500)
+                    || (c.assembled
+                        && c.filters.contains(&"Small")
+                        && (c.start - at).abs() <= 150)
+            });
+            if suppressed || out.iter().any(|o| (o.start - at).abs() <= 250) {
+                continue;
+            }
+
+            let mut frags: FxHashSet<u64> = f_frags.union(&r_frags).copied().collect();
+            frags.extend(rf_clips);
+            frags.extend(lf_clips);
+            let mut call = Call::new(tid, at, at, None, 0);
+            call.kind = Kind::Ins;
+            call.pairs = (f_frags.len() + r_frags.len()) as u32;
+            call.split_reads = (nr_clip + nl_clip) as u32;
+            call.frags = frags;
+            out.push(call);
+        }
+    }
+    out
+}
+
 /// Score every passing tumor call against reads from `--normal-bam` using the exact same
 /// haplotype / junction / overhang / discordant-pair models, annotating `NAD` and filtering
 /// germline or shared-artifact variants as `Germline`.
@@ -5504,6 +5776,7 @@ fn filter_calls_with_normal(
         let mut raw: Vec<RawRead> = Vec::new();
         let mut disc_pairs: Vec<(i64, i64, i64, u64)> = Vec::new();
         let mut clip_frags: FxHashSet<u64> = FxHashSet::default();
+        let mid_pos = (lo + hi) / 2;
         for rec in reader.query(&header, &region)?.records() {
             let rec = rec?;
             let flags = u16::from(rec.flags());
@@ -5569,9 +5842,22 @@ fn filter_calls_with_normal(
                     has_sv_clip = true;
                 }
                 let tlen = i64::from(rec.template_length());
+                let mate_tid_opt = rec.mate_reference_sequence_id().transpose()?;
+                let same_chr = mate_tid_opt == rec.reference_sequence_id().transpose()?;
+                if mapq >= 20 && flags & scan::PAIRED != 0 {
+                    let mate_unmapped = flags & scan::MATE_UNMAPPED != 0;
+                    if mate_unmapped || !same_chr || tlen.abs() > 5_000 {
+                        let right_facing = flags & scan::REVERSE == 0;
+                        let anchor_p = if right_facing { ref_end } else { pos };
+                        if (anchor_p - mid_pos).abs() <= 400 {
+                            clip_frags.insert(frag);
+                        }
+                    }
+                }
                 if mapq >= 20
                     && flags & scan::PAIRED != 0
                     && flags & scan::MATE_UNMAPPED == 0
+                    && same_chr
                     && flags & scan::REVERSE == 0
                     && flags & scan::MATE_REVERSE != 0
                     && tlen > (cfg.insert_median + 3.5 * cfg.insert_sigma) as i64
@@ -5582,7 +5868,7 @@ fn filter_calls_with_normal(
                 }
             }
             for cp in clip_positions {
-                if (cp - (lo + hi) / 2).abs() <= 40 {
+                if (cp - mid_pos).abs() <= 40 {
                     clip_frags.insert(frag);
                 }
             }
@@ -5888,8 +6174,9 @@ fn filter_calls_with_normal(
                     }
                 }
             } else {
-                // Direct MEI call: check normal clip pileups within +/- 40 bp of c.start.
-                let (nreads, _, clip_frags) = fetch_norm(&mut reader, c.start - 250, c.start + 250)?;
+                // Direct MEI or discordant-mate <INS> call: check normal clip pileups and
+                // discordant-mate anchors around c.start.
+                let (nreads, _, clip_frags) = fetch_norm(&mut reader, c.start - 450, c.start + 450)?;
                 norm_alt.extend(clip_frags);
                 for r in &nreads {
                     if !norm_alt.contains(&r.frag)

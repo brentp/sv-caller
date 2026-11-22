@@ -530,10 +530,15 @@ pub fn calls(
         let b = median(highs).unwrap_or(lib_len).clamp(0, lib_len);
         let tail3 = fam.iter().any(|m| m.tail && m.right == rev);
         let consensus_end = poly_a_end(lib_seq);
-        let three_prime = if n_highs == 0 {
-            tail3 && consensus_end
+        let three_prime = if !consensus_end {
+            // Non-poly-A consensus (e.g. HERVK, chrM/NUMT, or custom viral FASTA): require
+            // aligned clips on both ends, except for internal L1 pieces which must terminate at
+            // a poly-A tail or L1 3' end.
+            win_fam != "L1" && n_highs > 0
+        } else if n_highs == 0 {
+            tail3
         } else {
-            tail3 || (consensus_end && b >= lib_len - TAIL_RUN as i64)
+            tail3 || b >= lib_len - TAIL_RUN as i64
         };
         if n_lows == 0 || !three_prime || b - a < MIN_LENGTH {
             continue;
