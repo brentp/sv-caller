@@ -86,6 +86,10 @@ pub struct Call {
     pub frags: FxHashSet<u64>,
     pub gap_reads: u32,
     pub split_reads: u32,
+    /// Direct `SA:Z` split-read fragments linking both breakends (excludes single-end clip piles).
+    pub sa_reads: u32,
+    /// Inversion pair/SA orientation bitmask (`1` = FF, `2` = RR, `3` = both).
+    pub inv_orient: u8,
     pub pairs: u32,
     pub ref_reads: u32,
     /// Reads spanning an assembled event and its repeat, for the alternate and reference.
@@ -127,6 +131,8 @@ impl Call {
             frags: FxHashSet::default(),
             gap_reads: 0,
             split_reads: 0,
+            sa_reads: 0,
+            inv_orient: 0,
             pairs: 0,
             ref_reads: 0,
             span: None,

@@ -45,6 +45,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=PairsOnly,Description=\"Imprecise deletion without depth evidence\">",
         "##FILTER=<ID=MaxDepth,Description=\"Depth at a breakend is above 3 times the contig median depth\">",
         "##FILTER=<ID=RepeatShift,Description=\"Cancelling opposite-sign tandem-repeat pair\">",
+        "##FILTER=<ID=Transitive,Description=\"Pair-only shadow call transitively explained by two adjacent primary junctions\">",
         "##FILTER=<ID=Germline,Description=\"Alternate allele supported in matched normal BAM\">",
         "##FILTER=<ID=LowNormalDepth,Description=\"Too few matched-normal reads spanning the locus to confirm somatic status\">",
         "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">",

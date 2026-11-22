@@ -143,32 +143,31 @@ python3 scripts/eval-colo829.py \
 - **Size filter (`--min-len 50`)**: Excludes truth and caller events with `0 < SVLEN < 50 bp` while retaining all `BND` and symbolic unknown-length `<INS>` calls (pass `--min-len 0` to score all 68 truth events including the six `33–49 bp` deletions).
 - **Breakpoint matching (`--max-dist 500`)**: Matches one-to-one when chromosomes, SV type, and both breakends agree within `±500 bp` (small tandem duplications `< 500 bp` emitted as sequence-resolved `INS` match truth `DUP`s of compatible length, and truth `INS` matches `INS`/`DUP` within `±500 bp`).
 
-## 5. Reference Results (`svx v27` vs `GRIDSS 2.10.2`)
+## 5. Reference Results (`svx v28` vs `svx v27` vs `GRIDSS 2.10.2`)
 
-Measured on `COLO829T.panel.cram` (~107×) + `COLO829R.panel.cram` (~35×), 8 threads, wall time **254.9s (4.2 min)**:
+Measured on `COLO829T.panel.cram` (~107×) + `COLO829R.panel.cram` (~35×):
 
 | Caller | DEL (32) | DUP (7) | INS (3) | INV (7) | BND (13) | Overall TP (`>=50 bp`) | FP | Precision | F1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **svx v27 (CRAM)** | **31 (96.9%)** | **7 (100.0%)** | **2 (66.7%)** | **7 (100.0%)** | **13 (100.0%)** | **60 / 62 (96.8%)** | 6 | 90.9% | 93.7% |
+| **`svx v28` (CRAM)** | **31 (96.9%)** | **7 (100.0%)** | **2 (66.7%)** | **7 (100.0%)** | **13 (100.0%)** | **60 / 62 (96.8%)** | **0** | **100.0%** | **98.4%** |
+| `svx v27` (CRAM) | 31 (96.9%) | 7 (100.0%) | 2 (66.7%) | 7 (100.0%) | 13 (100.0%) | 60 / 62 (96.8%) | 6 | 90.9% | 93.7% |
 | **GRIDSS 2.10.2** | 30 (93.8%) | 7 (100.0%) | 1 (33.3%) | 7 (100.0%) | 13 (100.0%) | 58 / 62 (93.5%) | 0 | 100.0% | 96.7% |
 
-### Breakdown of Missed Events & Non-Truth Calls (`svx v27`)
+### Breakdown of Missed Events & Improvements (`svx v27 -> v28`)
 
 - **Missed truth events (2/62)**:
   - `truthset_30` (`DEL 129,568 bp`, `7:143959226–144088794`, `ARHGEF34P`, `NOT_VALIDATED`): Left breakend lies in a segmental duplication where every spanning read has `MAPQ = 2` (below `svx`'s `MAPQ >= 20` discordant-pair threshold).
   - `truthset_51` (`INS 100 bp`, `14:106333876`, `SUPP_SEQ=PB`): PacBio-only insertion without Illumina support.
-- **Non-truth PASS calls (6)**:
-  - **3 complex-cluster somatic junctions** (29–40× tumor support, 0–1 normal reads, all adjacent to clustered truth events):
-    - `1:87337011 -> 10:33386464` (`BND`, `SUPPORT=40;SR=20;PE=31;NAD=32,1`) — links `truthset_1` to the left breakend of `truthset_41` (`10:33386453–36119061`).
-    - `3:26431916 -> 6:26194406` (`BND`, `SUPPORT=35;SR=29;PE=17;NAD=22,1`) — links `truthset_9` across the 289 bp inversion `truthset_18` (`6:26194117–26194406`).
-    - `15:23712619–23717165` (`DEL 4,546 bp`, `PE=29;DEPTHR=0.79;NAD=25,0`) — spans the interval between `truthset_20` (`15:23712617`) and `truthset_19` (`15:23717166`).
-  - **3 true FPs** across 5.70 Mb (`0.53 FPs/Mb`; `0` FPs in the 1 Mb `chr22` slice, `1` FP in the 2 Mb `chr20` slice):
-    - `5:178968014–178968329` (`DEL 315 bp`, `SUPPORT=7, BRIDGE=9, NAD=35,0`)
-    - `15:23686070` (`INS 60 bp`, `SUPPORT=5, BRIDGE=1, TR, NAD=15,0`)
-    - `20:15075950–15076392` (`DEL 442 bp`, `SUPPORT=4, BRIDGE=5, NAD=47,1`)
+- **Zero PASS FPs (`6 -> 0` inside panel BED; `0` outside panel BED as well — all 73 PASS records represent the 60 truth events)**:
+  - **Transitive breakend-graph shadow suppression (`FILTER=Transitive`)**: Eliminated all 3 paired-end-only (`!assembled && sa_reads == 0`) shadow calls across short (`67–124 bp`) chained segments (`1:87337011 -> 10:33386464`, `3:26431916 -> 6:26194406`, `15:23712619–23717165`). Also revealed that `truthset_7` (`3:25400602 -> 12:72666892`, 44 PE + 28 SA) had previously been masked by its own shadow call because `3:25400602` sits in a 357× uniquely-mappable cancer amplicon (`> 2.8×` median depth); relaxing the upper depth cap on high-MAPQ (`low <= 0.35 * mq20`) somatic breakends recovers the true primary `truthset_7` breakend directly.
+  - **Exact symmetric phased-haplotype matched-normal scoring (`NormalModel`)**: Preserving the exact phased `(alt_hap, no-SV bg_haps)` and `(ds, de, micro)` split-duplication junction models from tumor verification into `filter_calls_with_normal` (with `ma <= 4`, removing the asymmetric `bwa_clean_nm >= 4` normal veto, and adding bilateral discordant-mate checks for `<INS>` and widened imprecise-DEL pair matching) cleanly filters germline repeat/VNTR variants adjacent to flanking SNPs/indels (`15:23686070` `INS 60 bp`, plus `13 -> 5` FPs on the 58.6 Mb `HG002 chr19` 2:1 null check and `1 -> 0` FP on `somatic100x`).
+  - **Relative normal-vs-tumor VAF enrichment (`na >= 1 && naf >= 0.25 * taf`)** and **direct-repeat / Alu-Alu breakpoint-homology one-sided read-origin guard (`>= 70%` 60-bp identity on both flanks with zero `MAPQ >= 20` reads from one flank)**: Eliminated Alu-Alu copy-collapse FPs (`5:178968014–178968329`, `20:15075950–15076392`, and out-of-panel `7:104499677–104500079`) with zero TP loss.
 
 ## 6. Caveats & Complementary Somatic Checks
 
-- **Panel vs. whole-genome precision**: Because `colo829_panel.bed` covers 5.70 Mb (enriched around truth events plus 3 Mb of contiguous `chr20`/`chr22`), its precision number reflects ~0.5 FPs/Mb rather than a full 3 Gb WGS FP count. For larger contiguous background specificity checks, pair it with the **15 Mb real NovaSeq null somatic check** (`.sv-harness/somatic100x/real_halfA.bam` vs `real_halfB.bam`, disjoint read-pair halves of HG002 `chr20:1–15M`: **`0` PASS FPs**) and the **100× synthetic multi-VAF somatic benchmark** (`.sv-harness/somatic100x/tumor_100x.bam` vs `normal_100x.bam`, 90 somatic SVs across 5%/10%/20% VAF: **`74/90` TPs, `98.7%` precision**; see [`experiment-early-assembly.md`](experiment-early-assembly.md)).
+- **Panel vs. whole-genome precision**: Because `colo829_panel.bed` covers 5.70 Mb (enriched around truth events plus 3 Mb of contiguous `chr20`/`chr22`), pair it with larger contiguous background checks:
+  - **15 Mb real NovaSeq 1:1 null somatic check** (`.sv-harness/somatic100x/real_halfA.bam` vs `real_halfB.bam`, disjoint read-pair halves of HG002 `chr20:1–15M`): **`0` PASS FPs**.
+  - **123 Mb real NovaSeq 2:1 depth-asymmetric null somatic check** (disjoint 67% ~22× vs 33% ~11× read-pair splits of whole HG002 `chr19` [58.6 Mb, Alu/VNTR-dense] and strictly blind `chr20` [64.4 Mb]): `chr19` dropped **`13 -> 5` PASS FPs** (`-62%`), blind `chr20` had **`3` PASS FPs** (**`8` FPs / 123 Mb = `0.065 FPs/Mb`**).
+  - **100× synthetic multi-VAF somatic benchmark** (`.sv-harness/somatic100x/tumor_100x.bam` vs `normal_100x.bam` and `normal_30x.bam`, 90 somatic SVs across 5%/10%/20% VAF): **`71/90` strict (`78.9%`) / `74/90` location-aware (`82.2%`), `0` FP (`100.0%` precision)** on both 100× and 30× matched normals (see [`experiment-early-assembly.md`](experiment-early-assembly.md)).
 - **Sparse-contig library stats**: On sparse panel contigs (`1–19`), `sample_bam_stats` may sample empty windows and fall back to default insert-size parameters (`380 ± 165`) until a densely populated contig (`chr20`, `527 ± 119`) is reached. On full WGS BAMs/CRAMs, every contig auto-estimates its true insert distribution directly.
 - **Sex chromosomes**: COLO829 is a male donor (`X` is haploid in normal and hemizygous/rearranged in tumor). Somatic mode disables germline diploid depth-drop filters, so all 5 `chrX` `DMD` deletions (`truthset_64–68`) are called cleanly, though germline calling on `chrX`/`chrY` remains autosomal-diploid only.

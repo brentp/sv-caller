@@ -117,6 +117,38 @@ struct OhPair {
     l_flank: Vec<u8>,
 }
 
+/// Exact haplotype/junction model captured during tumor verification so matched-normal scoring
+/// evaluates normal reads against the exact same phased alleles (preserving flanking germline
+/// SNPs/small indels and split-duplication micro-insertions).
+enum NormalModel {
+    LocalHap {
+        win_lo: i64,
+        win_hi: i64,
+        alt_hap: Vec<u8>,
+        bg_haps: Vec<Vec<u8>>,
+        hs: usize,
+        he: usize,
+        rs: usize,
+        re: usize,
+    },
+    Junction {
+        alt_hap: Vec<u8>,
+        lref: Vec<u8>,
+        rref: Vec<u8>,
+        j_from: usize,
+        j_to: usize,
+        brk_l: i64,
+        brk_r: i64,
+        is_del: bool,
+    },
+    OhPair {
+        ohp: OhPair,
+        bg_haps: Vec<Vec<u8>>,
+    },
+}
+
+type CallModelKey = (Kind, i64, i64, i64);
+
 #[derive(Clone, Debug)]
 struct CandidateEvent {
     start: i64,
@@ -3559,7 +3591,7 @@ fn verify_cluster(
     cfg: &EarlyConfig,
     est_median_depth: f64,
     costs: &[f64; 256],
-    oh_pairs_out: &mut Vec<(i64, OhPair)>,
+    normal_models_out: &mut Vec<(CallModelKey, NormalModel)>,
 ) -> Vec<Call> {
     if candidates.is_empty() {
         return Vec::new();
@@ -3882,6 +3914,8 @@ fn verify_cluster(
                             let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut pos_left = 0usize;
                             let mut pos_right = 0usize;
+                            let mut pos_left_hq = 0usize;
+                            let mut pos_right_hq = 0usize;
                             let mut alt_tlens: Vec<i32> = Vec::new();
                             for (ri, l) in ll.iter().enumerate() {
                                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
@@ -3897,8 +3931,14 @@ fn verify_cluster(
                                     }
                                     if r.pos < cand.start {
                                         pos_left += 1;
+                                        if r.mismap <= 0.011 {
+                                            pos_left_hq += 1;
+                                        }
                                     } else {
                                         pos_right += 1;
+                                        if r.mismap <= 0.011 {
+                                            pos_right_hq += 1;
+                                        }
                                     }
                                     let tl = r.tlen.abs();
                                     if (50..=2000).contains(&tl) {
@@ -4043,6 +4083,29 @@ fn verify_cluster(
                                         {
                                             call.filters.push("RepeatShift");
                                         }
+                                    } else if cand.svlen <= -250
+                                        && *rs >= 60
+                                        && *re + 60 <= ref_hap.len()
+                                        && (pos_left_hq == 0 || pos_right_hq == 0)
+                                    {
+                                        // Direct-repeat breakpoint homology (e.g. Alu-Alu dimers
+                                        // whose period > 250 bp exceeds repeat_extent): a single
+                                        // read cannot span >120 bp of homology, so one-sided
+                                        // support with zero MAPQ>=20 reads from the opposite flank
+                                        // indicates paralogous/gene-conversion copy collapse.
+                                        let hl = ref_hap[*rs - 60..*rs]
+                                            .iter()
+                                            .zip(&ref_hap[*re - 60..*re])
+                                            .filter(|(a, b)| a == b)
+                                            .count();
+                                        let hr = ref_hap[*rs..*rs + 60]
+                                            .iter()
+                                            .zip(&ref_hap[*re..*re + 60])
+                                            .filter(|(a, b)| a == b)
+                                            .count();
+                                        if hl >= 42 && hr >= 42 {
+                                            call.filters.push("RepeatShift");
+                                        }
                                     }
                                 }
                             }
@@ -4076,6 +4139,33 @@ fn verify_cluster(
                                     .clamp(0.0, 999.0);
                             }
                             call.gap_reads = call.frags.len() as u32;
+                            if cfg.normal_bam.is_some()
+                                && (call.filters.is_empty()
+                                    || (call.filters.len() == 1 && call.filters[0] == "LowSupport"))
+                            {
+                                // Include ONLY pure no-SV background haplotypes (`ref_hap`, SNP/small-indel
+                                // contigs, and `h_nosv`) — never other SV alleles in the same cluster.
+                                let bg_haps: Vec<Vec<u8>> = non_carriers
+                                    .iter()
+                                    .copied()
+                                    .filter(|&i| hap_evs[i].is_empty())
+                                    .take(8)
+                                    .map(|i| haps[i].clone())
+                                    .collect();
+                                normal_models_out.push((
+                                    (call.kind, call.start, call.end, call.svlen),
+                                    NormalModel::LocalHap {
+                                        win_lo,
+                                        win_hi,
+                                        alt_hap: haps[h].clone(),
+                                        bg_haps,
+                                        hs: *hs,
+                                        he: *he,
+                                        rs: *rs,
+                                        re: *re,
+                                    },
+                                ));
+                            }
                             out.push(call);
                         }
                     }
@@ -4309,7 +4399,13 @@ fn verify_cluster(
             };
             (call.gt, call.gq, call.qual) = (gt, gq, qual);
             if cfg.normal_bam.is_some() {
-                oh_pairs_out.push((call.start, ohp.clone()));
+                normal_models_out.push((
+                    (call.kind, call.start, call.end, call.svlen),
+                    NormalModel::OhPair {
+                        ohp: ohp.clone(),
+                        bg_haps,
+                    },
+                ));
             }
             out.push(call);
             continue;
@@ -4414,6 +4510,24 @@ fn verify_cluster(
             call::genotype(call.frags.len() as u32, call.ref_reads)
         };
         (call.gt, call.gq, call.qual) = (gt, gq, qual);
+        if cfg.normal_bam.is_some()
+            && (call.filters.is_empty()
+                || (call.filters.len() == 1 && call.filters[0] == "LowSupport"))
+        {
+            normal_models_out.push((
+                (call.kind, call.start, call.end, call.svlen),
+                NormalModel::Junction {
+                    alt_hap,
+                    lref,
+                    rref,
+                    j_from,
+                    j_to,
+                    brk_l,
+                    brk_r,
+                    is_del: cand.dup_span.is_none(),
+                },
+            ));
+        }
         out.push(call);
     }
     out
@@ -4430,7 +4544,7 @@ struct InsAnchor {
 
 struct ChunkOut {
     calls: Vec<Call>,
-    oh_pairs: Vec<(i64, OhPair)>,
+    normal_models: Vec<(CallModelKey, NormalModel)>,
     depth_bins: Vec<(usize, u32)>,
     low_mq_depth_bins: Vec<(usize, u32)>,
     clips: Vec<ScanClip>,
@@ -4786,7 +4900,7 @@ fn process_chunk(
 
     let costs = mismatch_costs();
     let mut chunk_calls: Vec<Call> = Vec::new();
-    let mut chunk_oh_pairs: Vec<(i64, OhPair)> = Vec::new();
+    let mut chunk_normal_models: Vec<(CallModelKey, NormalModel)> = Vec::new();
     let mut t_start = chunk_start;
     let mut read_cursor = 0usize;
 
@@ -4954,7 +5068,7 @@ fn process_chunk(
                     cfg,
                     est_median_depth,
                     &costs,
-                    &mut chunk_oh_pairs,
+                    &mut chunk_normal_models,
                 ));
             }
         }
@@ -4963,7 +5077,7 @@ fn process_chunk(
 
     Ok(ChunkOut {
         calls: chunk_calls,
-        oh_pairs: chunk_oh_pairs,
+        normal_models: chunk_normal_models,
         depth_bins: depth_bins.into_iter().collect(),
         low_mq_depth_bins: low_mq_depth_bins.into_iter().collect(),
         clips: chunk_clips,
@@ -5239,6 +5353,22 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         }
     }
 
+    // Suppress PE-only shadow calls transitively explained by two adjacent primary junctions.
+    {
+        let ins_med = if cfg.insert_median > 0.0 {
+            cfg.insert_median
+        } else {
+            fallback_insert.map_or(380.0, |(m, _)| m)
+        };
+        let ins_sig = if cfg.insert_sigma > 0.0 {
+            cfg.insert_sigma
+        } else {
+            fallback_insert.map_or(165.0, |(_, s)| s)
+        };
+        let max_bridge = (ins_med + 3.0 * ins_sig).clamp(400.0, 1_500.0) as i64;
+        rearr::filter_transitive_shadows(&mut calls_by_tid, &contig_ids, max_bridge);
+    }
+
     let mut w = BufWriter::new(File::create(&cfg.out)?);
     vcf::header(&mut w, &contigs, &cfg.sample)?;
     let mut call_id = 0usize;
@@ -5388,7 +5518,7 @@ fn run_region(
     });
 
     let mut all_calls: Vec<Call> = Vec::new();
-    let mut oh_pair_map: FxHashMap<i64, OhPair> = FxHashMap::default();
+    let mut normal_model_map: FxHashMap<CallModelKey, NormalModel> = FxHashMap::default();
     let mut ev = ContigEvidence { tid, ..Default::default() };
     let max_bin = (contig_len / BIN) as usize + 1;
     ev.depth.resize(max_bin, 0);
@@ -5410,8 +5540,8 @@ fn run_region(
     for res in results.into_inner().unwrap() {
         let co = res?;
         all_calls.extend(co.calls);
-        for (pos, ohp) in co.oh_pairs {
-            oh_pair_map.entry(pos).or_insert(ohp);
+        for (key, model) in co.normal_models {
+            normal_model_map.entry(key).or_insert(model);
         }
         for (b, v) in co.depth_bins {
             if b < ev.depth.len() {
@@ -5836,7 +5966,7 @@ fn run_region(
         let costs = mismatch_costs();
         filter_calls_with_normal(
             &mut dedup_calls,
-            &oh_pair_map,
+            &normal_model_map,
             normal_bam,
             chrom,
             contig_len,
@@ -6091,7 +6221,7 @@ fn disc_mate_ins_calls(
 #[allow(clippy::too_many_arguments)]
 fn filter_calls_with_normal(
     calls: &mut [Call],
-    oh_pair_map: &FxHashMap<i64, OhPair>,
+    normal_models: &FxHashMap<CallModelKey, NormalModel>,
     normal_bam: &Path,
     chrom: &str,
     contig_len: i64,
@@ -6106,14 +6236,30 @@ fn filter_calls_with_normal(
     let mut nm_checked = 0usize;
     let mut nm_present = 0usize;
 
+    struct NormSlice {
+        reads: Vec<AsmRead>,
+        disc_pairs: Vec<(i64, i64, i64, u64)>,
+        rf_pairs: Vec<(i64, i64, u64)>,
+        clip_frags: FxHashSet<u64>,
+        disc_ins_fwd: FxHashSet<u64>,
+        disc_ins_rev: FxHashSet<u64>,
+    }
+
     let mut fetch_norm = |reader: &mut AlnReader,
                           lo: i64,
                           hi: i64|
-     -> std::io::Result<(Vec<AsmRead>, Vec<(i64, i64, i64, u64)>, FxHashSet<u64>)> {
+     -> std::io::Result<NormSlice> {
         let q_lo = lo.max(0);
         let q_hi = hi.min(contig_len);
         if q_hi <= q_lo {
-            return Ok((Vec::new(), Vec::new(), FxHashSet::default()));
+            return Ok(NormSlice {
+                reads: Vec::new(),
+                disc_pairs: Vec::new(),
+                rf_pairs: Vec::new(),
+                clip_frags: FxHashSet::default(),
+                disc_ins_fwd: FxHashSet::default(),
+                disc_ins_rev: FxHashSet::default(),
+            });
         }
         let local_ref = fasta.fetch(chrom, q_lo, q_hi);
         let is_cram = reader.is_cram();
@@ -6128,7 +6274,10 @@ fn filter_calls_with_normal(
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let mut raw: Vec<RawRead> = Vec::new();
         let mut disc_pairs: Vec<(i64, i64, i64, u64)> = Vec::new();
+        let mut rf_pairs: Vec<(i64, i64, u64)> = Vec::new();
         let mut clip_frags: FxHashSet<u64> = FxHashSet::default();
+        let mut disc_ins_fwd: FxHashSet<u64> = FxHashSet::default();
+        let mut disc_ins_rev: FxHashSet<u64> = FxHashSet::default();
         let mid_pos = (lo + hi) / 2;
         reader.query_each(&header, &region, |rec| {
             let flags = u16::from(rec.flags()?);
@@ -6204,19 +6353,32 @@ fn filter_calls_with_normal(
                         if (anchor_p - mid_pos).abs() <= 400 {
                             clip_frags.insert(frag);
                         }
+                        if right_facing && anchor_p >= mid_pos - 450 && anchor_p <= mid_pos + 50 {
+                            disc_ins_fwd.insert(frag);
+                        } else if !right_facing && anchor_p >= mid_pos - 50 && anchor_p <= mid_pos + 450 {
+                            disc_ins_rev.insert(frag);
+                        }
                     }
                 }
                 if mapq >= 20
                     && flags & scan::PAIRED != 0
                     && flags & scan::MATE_UNMAPPED == 0
                     && same_chr
-                    && flags & scan::REVERSE == 0
-                    && flags & scan::MATE_REVERSE != 0
-                    && tlen > (cfg.insert_median + 3.5 * cfg.insert_sigma) as i64
-                    && tlen <= MAX_INTRA_SPAN
                 {
                     let mpos = rec.mate_alignment_start().transpose()?.map_or(0, |s| usize::from(s) as i64 - 1);
-                    disc_pairs.push((ref_end, mpos, tlen, frag));
+                    if flags & scan::REVERSE == 0
+                        && flags & scan::MATE_REVERSE != 0
+                        && tlen > (cfg.insert_median + 3.5 * cfg.insert_sigma) as i64
+                        && tlen <= MAX_INTRA_SPAN
+                    {
+                        disc_pairs.push((ref_end, mpos, tlen, frag));
+                    } else if flags & scan::REVERSE != 0
+                        && flags & scan::MATE_REVERSE == 0
+                        && mpos > pos + rearr::MIN_RF_SEP
+                        && mpos - pos <= MAX_INTRA_SPAN
+                    {
+                        rf_pairs.push((pos, mpos, frag));
+                    }
                 }
             }
             for cp in clip_positions {
@@ -6271,7 +6433,14 @@ fn filter_calls_with_normal(
             )));
         }
         let (_, raw_verify, _) = prepare_tile_reads(&raw, &local_ref, cfg.mismap, &dummy_stats);
-        Ok((raw_verify, disc_pairs, clip_frags))
+        Ok(NormSlice {
+            reads: raw_verify,
+            disc_pairs,
+            rf_pairs,
+            clip_frags,
+            disc_ins_fwd,
+            disc_ins_rev,
+        })
     };
 
     for c in calls.iter_mut() {
@@ -6280,8 +6449,9 @@ fn filter_calls_with_normal(
         }
         let mut norm_alt: FxHashSet<u64> = FxHashSet::default();
         let mut norm_ref: FxHashSet<u64> = FxHashSet::default();
+        let mut norm_ref_override: Option<u32> = None;
 
-        if matches!(c.kind, Kind::Inv | Kind::Dup) {
+        if matches!(c.kind, Kind::Inv | Kind::Dup) && !c.assembled {
             let (nr, na) = rearr::score_rearr_in_normal(
                 &mut reader,
                 &header,
@@ -6297,7 +6467,9 @@ fn filter_calls_with_normal(
             )?;
             c.normal_ad = Some((nr, na));
             let naf = f64::from(na) / f64::from((na + nr).max(1));
-            if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && naf >= 0.05) {
+            let ta = c.frags.len() as f64;
+            let taf = ta / (ta + f64::from(c.ref_reads)).max(1.0);
+            if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && (naf >= 0.05 || naf >= 0.25 * taf)) {
                 c.filters.push("Germline");
             } else if nr < 3 {
                 c.filters.push("LowNormalDepth");
@@ -6307,9 +6479,9 @@ fn filter_calls_with_normal(
         if c.family.is_some() {
             // Direct MEI call (its ALT is a library consensus, not a sample-assembled contig):
             // check normal SV-clip pileups within +/- 40 bp of c.start.
-            let (nreads, _, clip_frags) = fetch_norm(&mut reader, c.start - 250, c.start + 250)?;
-            norm_alt.extend(clip_frags);
-            for r in &nreads {
+            let ns = fetch_norm(&mut reader, c.start - 250, c.start + 250)?;
+            norm_alt.extend(ns.clip_frags);
+            for r in &ns.reads {
                 if !norm_alt.contains(&r.frag)
                     && r.bwa_clean_nm <= 3
                     && r.pos <= c.start - 15
@@ -6318,97 +6490,73 @@ fn filter_calls_with_normal(
                     norm_ref.insert(r.frag);
                 }
             }
-        } else if let Some(alt) = &c.alt {
-            if c.kind == Kind::Ins && c.gap_reads == 0 && c.split_reads > 0 && c.svlen > 0 {
-                // Split-overhang tandem duplication: fetch both ends [ds, de] and score the
-                // exact tandem-dup junction (end of copy 1 -> start of copy 2).
-                let flank = 250i64;
-                let ds = c.start;
-                let de = (c.start + c.svlen).min(contig_len);
-                let lref = fasta.fetch(chrom, (ds - flank).max(0), ds + flank);
-                let rref = fasta.fetch(chrom, (de - flank).max(0), de + flank);
-                let lj = fasta.fetch(chrom, (de - flank).max(0), de);
-                let rj = fasta.fetch(chrom, ds, ds + flank);
-                let micro = alt.len().saturating_sub((de - ds) as usize);
-                let micro_seq = &alt[alt.len() - micro..];
-                let mut ah = Vec::with_capacity(lj.len() + micro_seq.len() + rj.len());
-                ah.extend_from_slice(&lj);
-                ah.extend_from_slice(micro_seq);
-                ah.extend_from_slice(&rj);
-                let idx_a = place_seed_index(&ah);
-                let idx_l = place_seed_index(&lref);
-                let idx_r = place_seed_index(&rref);
-                let j_from = lj.len() as i64;
-                let j_to = (lj.len() + micro_seq.len()) as i64;
-                let (reads_l, _, _) = fetch_norm(&mut reader, ds - 400, ds + 400)?;
-                let (reads_r, _, _) = if (de - ds).abs() >= 120 {
-                    fetch_norm(&mut reader, de - 400, de + 400)?
-                } else {
-                    (Vec::new(), Vec::new(), FxHashSet::default())
-                };
-                for r in reads_l.iter().chain(&reads_r) {
-                    let rlen = r.seq.len() as i64;
-                    let (ma, da, ca) = ungapped_place(&r.seq, &r.qual, &ah, &idx_a, costs);
-                    let (_, dl, cl) = ungapped_place(&r.seq, &r.qual, &lref, &idx_l, costs);
-                    let (_, dr, cr) = ungapped_place(&r.seq, &r.qual, &rref, &idx_r, costs);
-                    let cref = cl.min(cr);
-                    if r.bwa_clean_nm >= 4
-                        && ma <= 4
-                        && ca + 2.0 < cref
-                        && da != i64::MIN
-                        && da <= j_from - JUNCTION_ANCHOR
-                        && da + rlen >= j_to + JUNCTION_ANCHOR
-                    {
-                        norm_alt.insert(r.frag);
-                    } else if cref + 2.0 < ca
-                        && ((dl != i64::MIN && dl <= flank - JUNCTION_ANCHOR && dl + rlen >= flank + JUNCTION_ANCHOR)
-                            || (dr != i64::MIN && dr <= flank - JUNCTION_ANCHOR && dr + rlen >= flank + JUNCTION_ANCHOR))
-                    {
-                        norm_ref.insert(r.frag);
-                    }
-                }
-            } else if c.end - c.start <= 1_500 && alt.len() <= 1_500 {
-                // Local sequence-resolved DEL/INS.
-                let pad = 320i64;
-                let win_lo = (c.start - pad).max(0);
-                let win_hi = (c.end + pad).min(contig_len);
-                let ref_h = fasta.fetch(chrom, win_lo, win_hi);
-                let rs = (c.start - win_lo).max(0) as usize;
-                let re = (c.end - win_lo).max(0).min(ref_h.len() as i64) as usize;
-                if rs <= re && re <= ref_h.len() {
-                    let mut alt_h = Vec::with_capacity(ref_h.len() - (re - rs) + alt.len());
-                    alt_h.extend_from_slice(&ref_h[..rs]);
-                    alt_h.extend_from_slice(alt);
-                    alt_h.extend_from_slice(&ref_h[re..]);
-                    let hs = rs;
-                    let he = rs + alt.len();
-                    let idx_ref = place_seed_index(&ref_h);
-                    let idx_alt = place_seed_index(&alt_h);
+        } else if let Some(model) = normal_models.get(&(c.kind, c.start, c.end, c.svlen)) {
+            match model {
+                NormalModel::LocalHap {
+                    win_lo,
+                    win_hi,
+                    alt_hap,
+                    bg_haps,
+                    hs,
+                    he,
+                    rs,
+                    re,
+                } => {
+                    let idx_alt = place_seed_index(alt_hap);
+                    let bg_idxs: Vec<_> = bg_haps.iter().map(|h| place_seed_index(h)).collect();
                     let fetch_lo = if c.kind == Kind::Del && -c.svlen >= 400 {
-                        (c.start - reach).min(win_lo - 100)
+                        (c.start - reach).min(*win_lo - 100)
                     } else {
-                        win_lo - 100
+                        *win_lo - 100
                     };
-                    let (nreads, disc_l, _) = fetch_norm(&mut reader, fetch_lo, win_hi + 100)?;
-                    for r in &nreads {
+                    let ns = fetch_norm(&mut reader, fetch_lo, *win_hi + 100)?;
+                    let mut ref_l: FxHashSet<u64> = FxHashSet::default();
+                    let mut ref_r: FxHashSet<u64> = FxHashSet::default();
+                    for r in &ns.reads {
                         let rlen = r.seq.len() as i64;
-                        let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
-                        let (ma, da, ca) = ungapped_place(&r.seq, &r.qual, &alt_h, &idx_alt, costs);
-                        let over_alt = da != i64::MIN
-                            && ((da <= hs as i64 - JUNCTION_ANCHOR && da + rlen >= hs as i64 + JUNCTION_ANCHOR)
-                                || (da <= he as i64 - JUNCTION_ANCHOR && da + rlen >= he as i64 + JUNCTION_ANCHOR));
-                        let over_ref = dr != i64::MIN
-                            && ((dr <= rs as i64 - JUNCTION_ANCHOR && dr + rlen >= rs as i64 + JUNCTION_ANCHOR)
-                                || (dr <= re as i64 - JUNCTION_ANCHOR && dr + rlen >= re as i64 + JUNCTION_ANCHOR));
-                        if r.bwa_clean_nm >= 4 && ma < MAX_MISMATCHES && ca + 2.0 < cr && over_alt {
+                        let (ma, da, ca) = ungapped_place(&r.seq, &r.qual, alt_hap, &idx_alt, costs);
+                        let mut best_bg_m = u32::MAX;
+                        let mut best_bg_c = f64::INFINITY;
+                        let mut best_bg_d = i64::MIN;
+                        let mut ref0_d = i64::MIN;
+                        for (bi, (bh, bidx)) in bg_haps.iter().zip(&bg_idxs).enumerate() {
+                            let (mb, db, cb) = ungapped_place(&r.seq, &r.qual, bh, bidx, costs);
+                            if bi == 0 {
+                                ref0_d = db;
+                            }
+                            if cb < best_bg_c {
+                                best_bg_m = mb;
+                                best_bg_c = cb;
+                                best_bg_d = db;
+                            }
+                        }
+                        let over_pt = |d: i64, at: usize| {
+                            d != i64::MIN
+                                && d <= at as i64 - JUNCTION_ANCHOR
+                                && d + rlen >= at as i64 + JUNCTION_ANCHOR
+                        };
+                        if ma <= 4
+                            && ca + 2.0 < best_bg_c
+                            && (over_pt(da, *hs) || over_pt(da, *he))
+                        {
                             norm_alt.insert(r.frag);
-                        } else if mr < MAX_MISMATCHES && cr + 2.0 < ca && over_ref {
-                            norm_ref.insert(r.frag);
+                        } else if best_bg_m < MAX_MISMATCHES && best_bg_c + 2.0 < ca {
+                            let on_l = over_pt(best_bg_d, *rs) || over_pt(ref0_d, *rs);
+                            let on_r = over_pt(best_bg_d, *re) || over_pt(ref0_d, *re);
+                            if on_l || on_r {
+                                norm_ref.insert(r.frag);
+                                if on_l {
+                                    ref_l.insert(r.frag);
+                                }
+                                if on_r {
+                                    ref_r.insert(r.frag);
+                                }
+                            }
                         }
                     }
                     if c.kind == Kind::Del && -c.svlen >= 400 {
                         let del_len = c.end - c.start;
-                        for (left_end, right_start, tlen, frag) in disc_l {
+                        for (left_end, right_start, tlen, frag) in ns.disc_pairs {
                             if left_end <= c.start + 30
                                 && right_start >= c.end - 30
                                 && right_start <= c.end + reach
@@ -6419,181 +6567,196 @@ fn filter_calls_with_normal(
                             }
                         }
                     }
+                    if c.kind == Kind::Del && re.saturating_sub(*rs) >= 120 {
+                        norm_ref_override = Some(((ref_l.len() + ref_r.len() + 1) / 2) as u32);
+                    }
                 }
-            } else {
-                // Large sequence-resolved DEL (> 1.5 kb) or large resolved INS/DUP (> 1.5 kb).
-                let flank = 250i64;
-                if c.kind == Kind::Del {
-                    let lref = fasta.fetch(chrom, (c.start - flank).max(0), c.start + flank);
-                    let rref = fasta.fetch(chrom, (c.end - flank).max(0), c.end + flank);
-                    let lj = fasta.fetch(chrom, (c.start - flank).max(0), c.start);
-                    let rj = fasta.fetch(chrom, c.end, c.end + flank);
-                    let mut ah = Vec::with_capacity(lj.len() + alt.len() + rj.len());
-                    ah.extend_from_slice(&lj);
-                    ah.extend_from_slice(alt);
-                    ah.extend_from_slice(&rj);
-                    let idx_a = place_seed_index(&ah);
-                    let idx_l = place_seed_index(&lref);
-                    let idx_r = place_seed_index(&rref);
-                    let j_from = lj.len() as i64;
-                    let j_to = (lj.len() + alt.len()) as i64;
-                    let (reads_l, disc_l, _) = fetch_norm(&mut reader, c.start - reach, c.start + 400)?;
-                    let (reads_r, _, _) = fetch_norm(&mut reader, c.end - 400, c.end + 400)?;
-                    for r in reads_l.iter().chain(&reads_r) {
+                NormalModel::Junction {
+                    alt_hap,
+                    lref,
+                    rref,
+                    j_from,
+                    j_to,
+                    brk_l,
+                    brk_r,
+                    is_del,
+                } => {
+                    let flank = 250i64;
+                    let idx_a = place_seed_index(alt_hap);
+                    let idx_l = place_seed_index(lref);
+                    let idx_r = place_seed_index(rref);
+                    let fetch_l_lo = if *is_del { *brk_l - reach } else { *brk_l - 400 };
+                    let ns_l = fetch_norm(&mut reader, fetch_l_lo, *brk_l + 400)?;
+                    let ns_r = if (*brk_r - *brk_l).abs() >= 120 {
+                        Some(fetch_norm(&mut reader, *brk_r - 400, *brk_r + 400)?)
+                    } else {
+                        None
+                    };
+                    let mut ref_l: FxHashSet<u64> = FxHashSet::default();
+                    let mut ref_r: FxHashSet<u64> = FxHashSet::default();
+                    let empty_reads: &[AsmRead] = &[];
+                    let r_reads = ns_r.as_ref().map_or(empty_reads, |s| s.reads.as_slice());
+                    for r in ns_l.reads.iter().chain(r_reads) {
                         let rlen = r.seq.len() as i64;
-                        let (ma, da, ca) = ungapped_place(&r.seq, &r.qual, &ah, &idx_a, costs);
-                        let (_, dl, cl) = ungapped_place(&r.seq, &r.qual, &lref, &idx_l, costs);
-                        let (_, dr, cr) = ungapped_place(&r.seq, &r.qual, &rref, &idx_r, costs);
+                        let (ma, da, ca) = ungapped_place(&r.seq, &r.qual, alt_hap, &idx_a, costs);
+                        let (_, dl, cl) = ungapped_place(&r.seq, &r.qual, lref, &idx_l, costs);
+                        let (_, dr, cr) = ungapped_place(&r.seq, &r.qual, rref, &idx_r, costs);
                         let cref = cl.min(cr);
-                        if ma <= 4
+                        if ma <= 3
                             && ca + 2.0 < cref
                             && da != i64::MIN
-                            && da <= j_from - JUNCTION_ANCHOR
-                            && da + rlen >= j_to + JUNCTION_ANCHOR
+                            && da <= *j_from as i64 - JUNCTION_ANCHOR
+                            && da + rlen >= *j_to as i64 + JUNCTION_ANCHOR
                         {
                             norm_alt.insert(r.frag);
-                        } else if cref + 2.0 < ca
-                            && ((dl != i64::MIN && dl <= flank - JUNCTION_ANCHOR && dl + rlen >= flank + JUNCTION_ANCHOR)
-                                || (dr != i64::MIN && dr <= flank - JUNCTION_ANCHOR && dr + rlen >= flank + JUNCTION_ANCHOR))
-                        {
-                            norm_ref.insert(r.frag);
+                        } else if cref + 2.0 < ca {
+                            let sp_l = dl != i64::MIN
+                                && dl <= flank - JUNCTION_ANCHOR
+                                && dl + rlen >= flank + JUNCTION_ANCHOR;
+                            let sp_r = dr != i64::MIN
+                                && dr <= flank - JUNCTION_ANCHOR
+                                && dr + rlen >= flank + JUNCTION_ANCHOR;
+                            if sp_l || sp_r {
+                                norm_ref.insert(r.frag);
+                                if sp_l {
+                                    ref_l.insert(r.frag);
+                                }
+                                if sp_r {
+                                    ref_r.insert(r.frag);
+                                }
+                            }
                         }
                     }
-                    let del_len = c.end - c.start;
-                    for (left_end, right_start, tlen, frag) in disc_l {
-                        if left_end <= c.start + 30
-                            && right_start >= c.end - 30
-                            && right_start <= c.end + reach
-                            && ((tlen - del_len) as f64 - cfg.insert_median).abs() <= 4.0 * cfg.insert_sigma
-                        {
-                            norm_alt.insert(frag);
+                    if *is_del {
+                        let del_len = *brk_r - *brk_l;
+                        for (left_end, right_start, tlen, frag) in ns_l.disc_pairs {
+                            if left_end <= *brk_l + 30
+                                && right_start >= *brk_r - 30
+                                && right_start <= *brk_r + reach
+                                && ((tlen - del_len) as f64 - cfg.insert_median).abs()
+                                    <= 4.0 * cfg.insert_sigma
+                            {
+                                norm_alt.insert(frag);
+                            }
+                        }
+                    } else if *brk_r - *brk_l >= 500 {
+                        for (p1, mpos, frag) in ns_l.rf_pairs {
+                            if p1 >= *brk_l - 30
+                                && p1 <= *brk_l + reach
+                                && mpos <= *brk_r + 30
+                                && mpos >= *brk_r - reach
+                            {
+                                norm_alt.insert(frag);
+                            }
                         }
                     }
-                } else {
-                    // Large resolved INS or tandem DUP: test both entry and exit junctions.
-                    let pref = fasta.fetch(chrom, (c.start - flank).max(0), c.start);
-                    let suff = fasta.fetch(chrom, c.end, c.end + flank);
-                    let ref_h = fasta.fetch(chrom, (c.start - flank).max(0), c.end + flank);
-                    let mut j1 = Vec::with_capacity(pref.len() + 250);
-                    j1.extend_from_slice(&pref);
-                    j1.extend_from_slice(&alt[..alt.len().min(250)]);
-                    let mut j2 = Vec::with_capacity(250 + suff.len());
-                    j2.extend_from_slice(&alt[alt.len().saturating_sub(250)..]);
-                    j2.extend_from_slice(&suff);
-                    let idx_ref = place_seed_index(&ref_h);
-                    let idx_1 = place_seed_index(&j1);
-                    let idx_2 = place_seed_index(&j2);
-                    let (nreads, _, _) = fetch_norm(&mut reader, c.start - 400, c.end + 400)?;
-                    for r in &nreads {
+                    if (*brk_r - *brk_l).abs() >= 120 {
+                        norm_ref_override = Some(((ref_l.len() + ref_r.len() + 1) / 2) as u32);
+                    }
+                }
+                NormalModel::OhPair { ohp, bg_haps } => {
+                    let flank = 250i64;
+                    let lo = (ohp.r_brk.min(ohp.l_brk) - flank).max(0);
+                    let hi = (ohp.r_brk.max(ohp.l_brk) + flank).min(contig_len);
+                    let r_flank = &ohp.r_flank;
+                    let l_flank = &ohp.l_flank;
+                    let ref_after = fasta.fetch(chrom, ohp.r_brk, ohp.r_brk + ohp.r_seq.len() as i64 + 60);
+                    let ref_before = fasta.fetch(chrom, (ohp.l_brk - ohp.l_seq.len() as i64 - 60).max(0), ohp.l_brk);
+                    let mut left_junc = Vec::with_capacity(r_flank.len() + ohp.r_seq.len());
+                    left_junc.extend_from_slice(r_flank);
+                    left_junc.extend_from_slice(&ohp.r_seq);
+                    let mut left_ref = Vec::with_capacity(r_flank.len() + ref_after.len());
+                    left_ref.extend_from_slice(r_flank);
+                    left_ref.extend_from_slice(&ref_after);
+                    let mut right_junc = Vec::with_capacity(ohp.l_seq.len() + l_flank.len());
+                    right_junc.extend_from_slice(&ohp.l_seq);
+                    right_junc.extend_from_slice(l_flank);
+                    let mut right_ref = Vec::with_capacity(ref_before.len() + l_flank.len());
+                    right_ref.extend_from_slice(&ref_before);
+                    right_ref.extend_from_slice(l_flank);
+                    let idx_l = place_seed_index(&left_junc);
+                    let idx_r = place_seed_index(&right_junc);
+                    let idx_lr = place_seed_index(&left_ref);
+                    let idx_rr = place_seed_index(&right_ref);
+                    let bg_idxs: Vec<_> = bg_haps.iter().map(|h| place_seed_index(h)).collect();
+                    let lj = r_flank.len() as i64;
+                    let rj = ohp.l_seq.len() as i64;
+                    let r_shift = ref_before.len() as i64 - rj;
+                    let ns = fetch_norm(&mut reader, lo - 200, hi + 200)?;
+                    for r in &ns.reads {
                         let rlen = r.seq.len() as i64;
-                        let (_, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
-                        let (m1, d1, c1) = ungapped_place(&r.seq, &r.qual, &j1, &idx_1, costs);
-                        let (m2, d2, c2) = ungapped_place(&r.seq, &r.qual, &j2, &idx_2, costs);
-                        let hit1 = m1 <= 4
-                            && c1 + 2.0 < cr
-                            && d1 != i64::MIN
-                            && d1 <= pref.len() as i64 - JUNCTION_ANCHOR
-                            && d1 + rlen >= pref.len() as i64 + JUNCTION_ANCHOR;
-                        let j2_p = alt.len().min(250) as i64;
-                        let hit2 = m2 <= 4
-                            && c2 + 2.0 < cr
-                            && d2 != i64::MIN
-                            && d2 <= j2_p - JUNCTION_ANCHOR
-                            && d2 + rlen >= j2_p + JUNCTION_ANCHOR;
-                        if hit1 || hit2 {
+                        let mut bg_m = u32::MAX;
+                        let mut bg_c = f64::INFINITY;
+                        for (bh, bidx) in bg_haps.iter().zip(&bg_idxs) {
+                            let (mb, _, cb) = ungapped_place(&r.seq, &r.qual, bh, bidx, costs);
+                            if cb < bg_c {
+                                bg_m = mb;
+                                bg_c = cb;
+                            }
+                        }
+                        let lhit = ungapped_place_junc(&r.seq, &r.qual, &left_junc, &idx_l, &left_ref, lj, 0, true, costs);
+                        let rhit = ungapped_place_junc(&r.seq, &r.qual, &right_junc, &idx_r, &right_ref, rj, r_shift, false, costs);
+                        let lok = r.bwa_clean_nm == 255
+                            && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| {
+                                el + 3 <= el_ref && cl + 4.0 < cl_ref && !(bg_m <= 3 && bg_c <= cl + 2.0)
+                            });
+                        let rok = r.bwa_clean_nm == 255
+                            && rhit.is_some_and(|(er, _, cr, er_ref, cr_ref)| {
+                                er + 3 <= er_ref && cr + 4.0 < cr_ref && !(bg_m <= 3 && bg_c <= cr + 2.0)
+                            });
+                        if lok || rok {
                             norm_alt.insert(r.frag);
-                        } else if cr + 2.0 < c1.min(c2)
-                            && dr != i64::MIN
-                            && dr <= pref.len() as i64 - JUNCTION_ANCHOR
-                            && dr + rlen >= pref.len() as i64 + JUNCTION_ANCHOR
-                        {
-                            norm_ref.insert(r.frag);
+                        } else {
+                            let (ml, dl, _) = ungapped_place(&r.seq, &r.qual, &left_ref, &idx_lr, costs);
+                            let (mr, dr, _) = ungapped_place(&r.seq, &r.qual, &right_ref, &idx_rr, costs);
+                            if (ml <= 3 && dl != i64::MIN && dl <= lj - 10 && dl + rlen >= lj + 10)
+                                || (mr <= 3
+                                    && dr != i64::MIN
+                                    && dr <= ref_before.len() as i64 - 10
+                                    && dr + rlen >= ref_before.len() as i64 + 10)
+                            {
+                                norm_ref.insert(r.frag);
+                            }
+                        }
+                    }
+                    // Also detect germline insertions in normal via bilateral inward-facing
+                    // discordant/unmapped mate anchors when thin normal depth misses junction clips.
+                    if ns.disc_ins_fwd.len() >= 2 && ns.disc_ins_rev.len() >= 2 {
+                        let n_bilat = ns.disc_ins_fwd.len().min(ns.disc_ins_rev.len());
+                        for f in ns.disc_ins_fwd.iter().copied().take(n_bilat) {
+                            norm_alt.insert(f);
                         }
                     }
                 }
             }
         } else if c.kind == Kind::Ins {
-            // Symbolic unknown-length <INS> (oh_pair or MEI).
-            if let Some(ohp) = oh_pair_map.get(&c.start) {
-                let flank = 250i64;
-                let lo = (ohp.r_brk.min(ohp.l_brk) - flank).max(0);
-                let hi = (ohp.r_brk.max(ohp.l_brk) + flank).min(contig_len);
-                let r_flank = &ohp.r_flank;
-                let l_flank = &ohp.l_flank;
-                let ref_after = fasta.fetch(chrom, ohp.r_brk, ohp.r_brk + ohp.r_seq.len() as i64 + 60);
-                let ref_before = fasta.fetch(chrom, (ohp.l_brk - ohp.l_seq.len() as i64 - 60).max(0), ohp.l_brk);
-                let mut left_junc = Vec::with_capacity(r_flank.len() + ohp.r_seq.len());
-                left_junc.extend_from_slice(r_flank);
-                left_junc.extend_from_slice(&ohp.r_seq);
-                let mut left_ref = Vec::with_capacity(r_flank.len() + ref_after.len());
-                left_ref.extend_from_slice(r_flank);
-                left_ref.extend_from_slice(&ref_after);
-                let mut right_junc = Vec::with_capacity(ohp.l_seq.len() + l_flank.len());
-                right_junc.extend_from_slice(&ohp.l_seq);
-                right_junc.extend_from_slice(l_flank);
-                let mut right_ref = Vec::with_capacity(ref_before.len() + l_flank.len());
-                right_ref.extend_from_slice(&ref_before);
-                right_ref.extend_from_slice(l_flank);
-                let idx_l = place_seed_index(&left_junc);
-                let idx_r = place_seed_index(&right_junc);
-                let idx_lr = place_seed_index(&left_ref);
-                let idx_rr = place_seed_index(&right_ref);
-                let lj = r_flank.len() as i64;
-                let rj = ohp.l_seq.len() as i64;
-                let r_shift = ref_before.len() as i64 - rj;
-                let (nreads, _, _) = fetch_norm(&mut reader, lo - 100, hi + 100)?;
-                for r in &nreads {
-                    let rlen = r.seq.len() as i64;
-                    let lhit = ungapped_place_junc(&r.seq, &r.qual, &left_junc, &idx_l, &left_ref, lj, 0, true, costs);
-                    let rhit = ungapped_place_junc(&r.seq, &r.qual, &right_junc, &idx_r, &right_ref, rj, r_shift, false, costs);
-                    let lok = r.bwa_clean_nm == 255
-                        && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| el + 3 <= el_ref && cl + 4.0 < cl_ref);
-                    let rok = r.bwa_clean_nm == 255
-                        && rhit.is_some_and(|(er, _, cr, er_ref, cr_ref)| er + 3 <= er_ref && cr + 4.0 < cr_ref);
-                    if lok || rok {
-                        norm_alt.insert(r.frag);
-                    } else {
-                        let (ml, dl, _) = ungapped_place(&r.seq, &r.qual, &left_ref, &idx_lr, costs);
-                        let (mr, dr, _) = ungapped_place(&r.seq, &r.qual, &right_ref, &idx_rr, costs);
-                        if (ml <= 3 && dl != i64::MIN && dl <= lj - 10 && dl + rlen >= lj + 10)
-                            || (mr <= 3
-                                && dr != i64::MIN
-                                && dr <= ref_before.len() as i64 - 10
-                                && dr + rlen >= ref_before.len() as i64 + 10)
-                        {
-                            norm_ref.insert(r.frag);
-                        }
-                    }
-                }
-            } else {
-                // Direct MEI or discordant-mate <INS> call: check normal clip pileups and
-                // discordant-mate anchors around c.start.
-                let (nreads, _, clip_frags) = fetch_norm(&mut reader, c.start - 450, c.start + 450)?;
-                norm_alt.extend(clip_frags);
-                for r in &nreads {
-                    if !norm_alt.contains(&r.frag)
-                        && r.bwa_clean_nm <= 3
-                        && r.pos <= c.start - 15
-                        && r.ref_end >= c.start + 15
-                    {
-                        norm_ref.insert(r.frag);
-                    }
+            // Direct MEI or discordant-mate <INS> call: check normal clip pileups and
+            // discordant-mate anchors around c.start.
+            let ns = fetch_norm(&mut reader, c.start - 450, c.start + 450)?;
+            norm_alt.extend(ns.clip_frags);
+            for r in &ns.reads {
+                if !norm_alt.contains(&r.frag)
+                    && r.bwa_clean_nm <= 3
+                    && r.pos <= c.start - 15
+                    && r.ref_end >= c.start + 15
+                {
+                    norm_ref.insert(r.frag);
                 }
             }
         } else {
-            // Imprecise pair-only DEL: check normal discordant pairs spanning [start, end).
-            let del_len = c.end - c.start;
-            let (nreads, disc, _) = fetch_norm(&mut reader, c.start - reach, c.start + 300)?;
-            for (left_end, right_start, tlen, frag) in disc {
-                if left_end <= c.start + 30
-                    && right_start >= c.end - 30
-                    && right_start <= c.end + reach
-                    && ((tlen - del_len) as f64 - cfg.insert_median).abs() <= 4.0 * cfg.insert_sigma
+            // Imprecise pair-only DEL: check normal discordant pairs spanning [start, end)
+            // with generous slack for imprecise breakpoint estimation.
+            let ns = fetch_norm(&mut reader, c.start - reach - 500, c.start + 500)?;
+            for (left_end, right_start, tlen, frag) in ns.disc_pairs {
+                if left_end <= c.start + 300
+                    && right_start >= c.end - 300
+                    && right_start <= c.end + reach + 500
+                    && tlen > (cfg.insert_median + 3.5 * cfg.insert_sigma) as i64
                 {
                     norm_alt.insert(frag);
                 }
             }
-            for r in &nreads {
+            for r in &ns.reads {
                 if !norm_alt.contains(&r.frag)
                     && r.bwa_clean_nm <= 3
                     && r.pos <= c.start - 15
@@ -6605,10 +6768,12 @@ fn filter_calls_with_normal(
         }
 
         let na = norm_alt.len() as u32;
-        let nr = norm_ref.len() as u32;
+        let nr = norm_ref_override.unwrap_or(norm_ref.len() as u32);
         c.normal_ad = Some((nr, na));
         let naf = f64::from(na) / f64::from((na + nr).max(1));
-        if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && naf >= 0.05) {
+        let ta = c.frags.len() as f64;
+        let taf = ta / (ta + f64::from(c.ref_reads)).max(1.0);
+        if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && (naf >= 0.05 || naf >= 0.25 * taf)) {
             c.filters.push("Germline");
         } else if nr < 3 {
             c.filters.push("LowNormalDepth");

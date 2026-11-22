@@ -272,16 +272,18 @@ fn has_n_gap(fasta: &Fasta, chrom: &str, pos: i64) -> bool {
     seq.iter().filter(|&&b| b == b'N').count() >= 10
 }
 
-fn breakend_mappable_ok(ev_depth: &[u32], low_mq_depth: &[u32], pos: i64, med: f64) -> bool {
+fn breakend_mappable_ok(ev_depth: &[u32], low_mq_depth: &[u32], pos: i64, med: f64, somatic: bool) -> bool {
     if med < 4.0 {
         return false;
     }
     let mq20 = mean_depth_slice(ev_depth, pos - 150, pos + 150);
     let low = mean_depth_slice(low_mq_depth, pos - 150, pos + 150);
-    mq20 >= 0.30 * med && (mq20 + low) <= 2.8 * med && low <= 0.50 * mq20
+    let max_tot = if somatic { 20.0 * med } else { 2.8 * med };
+    let max_low_frac = if somatic && mq20 + low > 2.8 * med { 0.35 } else { 0.50 };
+    mq20 >= 0.30 * med && (mq20 + low) <= max_tot && low <= max_low_frac * mq20
 }
 
-fn breakend_mappable_map_ok(bins: &FxHashMap<usize, (u32, u32)>, pos: i64, med: f64) -> bool {
+fn breakend_mappable_map_ok(bins: &FxHashMap<usize, (u32, u32)>, pos: i64, med: f64, somatic: bool) -> bool {
     if med < 4.0 {
         return false;
     }
@@ -298,7 +300,9 @@ fn breakend_mappable_map_ok(bins: &FxHashMap<usize, (u32, u32)>, pos: i64, med: 
     let denom = ((hi - lo) as f64) * (BIN as f64);
     let mq20 = mq20_sum as f64 / denom;
     let low = low_sum as f64 / denom;
-    mq20 >= 0.30 * med && (mq20 + low) <= 2.8 * med && low <= 0.50 * mq20
+    let max_tot = if somatic { 20.0 * med } else { 2.8 * med };
+    let max_low_frac = if somatic && mq20 + low > 2.8 * med { 0.35 } else { 0.50 };
+    mq20 >= 0.30 * med && (mq20 + low) <= max_tot && low <= max_low_frac * mq20
 }
 
 /// A cluster of discordant pairs and/or `SA` split reads with a single orientation `(left1, left2)`.
@@ -524,7 +528,7 @@ pub fn call_intra(
         let n_sa = c.sa_frags.len();
         let n_tot = frags.len();
         if n_sa >= 2 {
-            if n_tot < min_sr_sup || (n_pe < 2 && n_sa < min_sr_sup) {
+            if n_tot < min_sr_sup || (n_pe < 2 && n_sa < min_sr_sup) || (svlen >= 1_000 && n_pe == 0) {
                 continue;
             }
         } else if precise {
@@ -539,15 +543,15 @@ pub fn call_intra(
                 continue;
             }
         }
-        if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med)
-            || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med)
+        if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med, p.somatic)
+            || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med, p.somatic)
             || has_n_gap(fasta, chrom, bp1)
             || has_n_gap(fasta, chrom, bp2)
         {
             continue;
         }
         // In germline mode, require modest copy-number elevation inside a large tandem DUP
-        // (or strong bilateral split/SA confirmation >= 6) to guard against RF mapping noise.
+        // (>= 500 bp), matching the split-overhang germline tandem-DUP guard (`DR >= 1.20`).
         if !p.somatic {
             let flank = svlen.min(5_000);
             if let (Some(inside), Some(l), Some(r)) = (
@@ -557,7 +561,7 @@ pub fn call_intra(
             ) && l + r > 0.0
             {
                 let dr = inside / (0.5 * (l + r));
-                if dr < 1.18 && (!precise || n_tot < 6) {
+                if dr < 1.18 {
                     continue;
                 }
             }
@@ -577,6 +581,7 @@ pub fn call_intra(
         call.precise_bp = precise;
         call.pairs = n_pe as u32;
         call.split_reads = sr;
+        call.sa_reads = n_sa as u32;
         call.frags = frags;
         out.push(call);
     }
@@ -596,6 +601,7 @@ pub fn call_intra(
         p1_span: i64,
         p2_span: i64,
         both_orient: bool,
+        orient_mask: u8,
     }
 
     let mut inv_cands: Vec<InvCand> = Vec::new();
@@ -617,6 +623,7 @@ pub fn call_intra(
             p1_span: c.p1_max - c.p1_min,
             p2_span: c.p2_max - c.p2_min,
             both_orient: false,
+            orient_mask: 1,
         });
     }
     for c in rr_clusters {
@@ -641,6 +648,7 @@ pub fn call_intra(
             m.sr += sr;
             m.frags.extend(frags);
             m.both_orient = true;
+            m.orient_mask |= 2;
         } else {
             inv_cands.push(InvCand {
                 bp1,
@@ -653,6 +661,7 @@ pub fn call_intra(
                 p1_span: c.p1_max - c.p1_min,
                 p2_span: c.p2_max - c.p2_min,
                 both_orient: false,
+                orient_mask: 2,
             });
         }
     }
@@ -664,7 +673,7 @@ pub fn call_intra(
         }
         let n_tot = ic.frags.len();
         if ic.sa >= 2 {
-            if n_tot < min_sr_sup || (ic.pe < 2 && ic.sa < min_sr_sup) {
+            if n_tot < min_sr_sup || (ic.pe < 2 && ic.sa < min_sr_sup) || (svlen >= 1_500 && ic.pe == 0) {
                 continue;
             }
         } else if ic.precise {
@@ -680,8 +689,8 @@ pub fn call_intra(
                 continue;
             }
         }
-        if !breakend_mappable_ok(&ev.depth, low_mq_depth, ic.bp1, med)
-            || !breakend_mappable_ok(&ev.depth, low_mq_depth, ic.bp2, med)
+        if !breakend_mappable_ok(&ev.depth, low_mq_depth, ic.bp1, med, p.somatic)
+            || !breakend_mappable_ok(&ev.depth, low_mq_depth, ic.bp2, med, p.somatic)
             || has_n_gap(fasta, chrom, ic.bp1)
             || has_n_gap(fasta, chrom, ic.bp2)
         {
@@ -692,6 +701,8 @@ pub fn call_intra(
         call.precise_bp = ic.precise;
         call.pairs = ic.pe as u32;
         call.split_reads = ic.sr;
+        call.sa_reads = ic.sa as u32;
+        call.inv_orient = ic.orient_mask;
         call.frags = ic.frags;
         out.push(call);
     }
@@ -715,8 +726,8 @@ pub fn call_intra(
             if svlen < 500 || svlen > MAX_INTRA_SPAN {
                 continue;
             }
-            if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med)
-                || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med)
+            if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med, p.somatic)
+                || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med, p.somatic)
             {
                 continue;
             }
@@ -730,6 +741,7 @@ pub fn call_intra(
             call.kind = Kind::Del;
             call.precise_bp = true;
             call.split_reads = c.sa_frags.len() as u32;
+            call.sa_reads = c.sa_frags.len() as u32;
             call.frags = c.sa_frags;
             out.push(call);
         }
@@ -978,7 +990,7 @@ pub fn call_bnd(
             let n_sa = c.sa_frags.len();
             let n_tot = frags.len();
             if n_sa >= 2 {
-                if n_tot < min_sr_sup || (n_pe < 2 && n_sa < min_sr_sup) {
+                if n_tot < min_sr_sup || n_pe == 0 || (n_pe < 2 && n_sa < min_sr_sup) {
                     continue;
                 }
             } else if precise {
@@ -993,8 +1005,8 @@ pub fn call_bnd(
                     continue;
                 }
             }
-            if !breakend_mappable_map_ok(&d1.depth_bins, bp1, med1)
-                || !breakend_mappable_map_ok(&d2.depth_bins, bp2, med2)
+            if !breakend_mappable_map_ok(&d1.depth_bins, bp1, med1, p.somatic)
+                || !breakend_mappable_map_ok(&d2.depth_bins, bp2, med2, p.somatic)
                 || has_n_gap(fasta, &contigs[t1 as usize].0, bp1)
                 || has_n_gap(fasta, &contigs[t2 as usize].0, bp2)
             {
@@ -1045,6 +1057,7 @@ pub fn call_bnd(
             c1.precise_bp = precise;
             c1.pairs = n_pe as u32;
             c1.split_reads = sr;
+            c1.sa_reads = n_sa as u32;
             c1.ref_reads = ref_reads;
             c1.frags = frags.clone();
             c1.gt = gt;
@@ -1067,6 +1080,7 @@ pub fn call_bnd(
             c2.precise_bp = precise;
             c2.pairs = n_pe as u32;
             c2.split_reads = sr;
+            c2.sa_reads = n_sa as u32;
             c2.ref_reads = ref_reads;
             c2.frags = frags;
             c2.gt = gt;
@@ -1336,9 +1350,11 @@ pub fn filter_bnds_with_normal(
             reach,
         )?;
         let naf = f64::from(na) / f64::from((na + nr).max(1));
+        let ta = bnds[i].1.frags.len() as f64;
+        let taf = ta / (ta + f64::from(bnds[i].1.ref_reads)).max(1.0);
         for k in [i, i + 1] {
             bnds[k].1.normal_ad = Some((nr, na));
-            if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && naf >= 0.05) {
+            if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && (naf >= 0.05 || naf >= 0.25 * taf)) {
                 bnds[k].1.filters.push("Germline");
             } else if nr < 3 {
                 bnds[k].1.filters.push("LowNormalDepth");
@@ -1347,6 +1363,215 @@ pub fn filter_bnds_with_normal(
         i += 2;
     }
     Ok(())
+}
+
+/// Suppress paired-end-only (`!assembled && sa_reads == 0`) rearrangement calls that are
+/// transitively explained by two other passing junctions bridged across a short (`<= max_bridge`)
+/// intervening reference segment with compatible breakend orientations (e.g., chromothripsis,
+/// templated insertions, and fold-back inversions where paired-end inserts span across a short
+/// chained segment).
+pub fn filter_transitive_shadows(
+    calls_by_tid: &mut FxHashMap<usize, Vec<Call>>,
+    contig_ids: &FxHashMap<String, u32>,
+    max_bridge: i64,
+) {
+    #[derive(Clone, Copy)]
+    struct End {
+        tid: u32,
+        pos: i64,
+        left: bool,
+    }
+    struct Edge {
+        /// Unique identifier for the logical call (`(tid, idx)` for intra, `event_id` hash for BND).
+        owner_tid: usize,
+        owner_idx: usize,
+        bnd_event: Option<String>,
+        e1: End,
+        e2: End,
+        direct: bool,
+    }
+
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut seen_bnd: FxHashSet<String> = FxHashSet::default();
+    let mut tids: Vec<usize> = calls_by_tid.keys().copied().collect();
+    tids.sort_unstable();
+    for tid in tids {
+        let Some(calls) = calls_by_tid.get(&tid) else { continue };
+        for (idx, c) in calls.iter().enumerate() {
+            if !c.filters.is_empty() {
+                continue;
+            }
+            let direct = c.assembled || c.sa_reads > 0;
+            match c.kind {
+                Kind::Del => {
+                    if c.end > c.start {
+                        edges.push(Edge {
+                            owner_tid: tid,
+                            owner_idx: idx,
+                            bnd_event: None,
+                            e1: End { tid: tid as u32, pos: c.start, left: true },
+                            e2: End { tid: tid as u32, pos: c.end, left: false },
+                            direct,
+                        });
+                    }
+                }
+                Kind::Dup => {
+                    if c.end > c.start {
+                        edges.push(Edge {
+                            owner_tid: tid,
+                            owner_idx: idx,
+                            bnd_event: None,
+                            e1: End { tid: tid as u32, pos: c.start, left: false },
+                            e2: End { tid: tid as u32, pos: c.end, left: true },
+                            direct,
+                        });
+                    }
+                }
+                Kind::Inv => {
+                    if c.end > c.start {
+                        let mask = if c.inv_orient == 0 { 3 } else { c.inv_orient };
+                        if mask & 1 != 0 {
+                            edges.push(Edge {
+                                owner_tid: tid,
+                                owner_idx: idx,
+                                bnd_event: None,
+                                e1: End { tid: tid as u32, pos: c.start, left: true },
+                                e2: End { tid: tid as u32, pos: c.end, left: true },
+                                direct,
+                            });
+                        }
+                        if mask & 2 != 0 {
+                            edges.push(Edge {
+                                owner_tid: tid,
+                                owner_idx: idx,
+                                bnd_event: None,
+                                e1: End { tid: tid as u32, pos: c.start, left: false },
+                                e2: End { tid: tid as u32, pos: c.end, left: false },
+                                direct,
+                            });
+                        }
+                    }
+                }
+                Kind::Bnd => {
+                    if let Some(b) = &c.bnd
+                        && seen_bnd.insert(b.event_id.clone())
+                        && let Some(&mtid) = contig_ids.get(&b.mate_chrom)
+                    {
+                        edges.push(Edge {
+                            owner_tid: tid,
+                            owner_idx: idx,
+                            bnd_event: Some(b.event_id.clone()),
+                            e1: End { tid: tid as u32, pos: c.start, left: b.left_side },
+                            e2: End { tid: mtid, pos: b.mate_pos, left: b.mate_left },
+                            direct,
+                        });
+                    }
+                }
+                Kind::Ins => {}
+            }
+        }
+    }
+    if edges.len() < 3 {
+        return;
+    }
+
+    let end_matches = |a: End, b: End, tol: i64| -> bool {
+        a.tid == b.tid && a.left == b.left && (a.pos - b.pos).abs() <= tol
+    };
+    let can_bridge = |m1: End, m2: End| -> Option<i64> {
+        if m1.tid != m2.tid || m1.left == m2.left {
+            return None;
+        }
+        let span = if !m1.left && m2.left {
+            m2.pos - m1.pos
+        } else {
+            m1.pos - m2.pos
+        };
+        (-30..=max_bridge).contains(&span).then_some(span.max(0))
+    };
+    let same_call = |a: &Edge, b: &Edge| -> bool {
+        match (&a.bnd_event, &b.bnd_event) {
+            (Some(ea), Some(eb)) => ea == eb,
+            (None, None) => a.owner_tid == b.owner_tid && a.owner_idx == b.owner_idx,
+            _ => false,
+        }
+    };
+
+    let tol = 500i64;
+    let mut shadow_intra: Vec<(usize, usize)> = Vec::new();
+    let mut shadow_bnds: FxHashSet<String> = FxHashSet::default();
+
+    for cand in &edges {
+        if cand.direct {
+            continue;
+        }
+        let cand_intra_span = if cand.e1.tid == cand.e2.tid {
+            Some((cand.e2.pos - cand.e1.pos).abs())
+        } else {
+            None
+        };
+        let mut explained = false;
+        'outer: for j1 in &edges {
+            if same_call(cand, j1) {
+                continue;
+            }
+            // Check which end of j1 matches cand.e1; the other end of j1 is m1.
+            let m1_list = [
+                end_matches(j1.e1, cand.e1, tol).then_some(j1.e2),
+                end_matches(j1.e2, cand.e1, tol).then_some(j1.e1),
+            ];
+            for m1 in m1_list.into_iter().flatten() {
+                for j2 in &edges {
+                    if same_call(cand, j2) || same_call(j1, j2) {
+                        continue;
+                    }
+                    let m2_list = [
+                        end_matches(j2.e1, cand.e2, tol).then_some(j2.e2),
+                        end_matches(j2.e2, cand.e2, tol).then_some(j2.e1),
+                    ];
+                    for m2 in m2_list.into_iter().flatten() {
+                        if let Some(seg_len) = can_bridge(m1, m2) {
+                            if let Some(cspan) = cand_intra_span
+                                && seg_len >= cspan
+                            {
+                                continue;
+                            }
+                            explained = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        if explained {
+            if let Some(ev) = &cand.bnd_event {
+                shadow_bnds.insert(ev.clone());
+            } else {
+                shadow_intra.push((cand.owner_tid, cand.owner_idx));
+            }
+        }
+    }
+
+    for (tid, idx) in shadow_intra {
+        if let Some(list) = calls_by_tid.get_mut(&tid)
+            && let Some(c) = list.get_mut(idx)
+            && !c.filters.contains(&"Transitive")
+        {
+            c.filters.push("Transitive");
+        }
+    }
+    if !shadow_bnds.is_empty() {
+        for list in calls_by_tid.values_mut() {
+            for c in list.iter_mut() {
+                if let Some(b) = &c.bnd
+                    && shadow_bnds.contains(&b.event_id)
+                    && !c.filters.contains(&"Transitive")
+                {
+                    c.filters.push("Transitive");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1439,5 +1664,62 @@ mod tests {
         assert!(dprec);
         assert_eq!((db1, db2), (30_000, 50_000));
         assert_eq!(dsr, 4);
+    }
+
+    #[test]
+    fn transitive_shadow_filter_catches_chained_pe_shadows_and_keeps_primaries() {
+        let mut cids = FxHashMap::default();
+        cids.insert("1".to_owned(), 0u32);
+        cids.insert("6".to_owned(), 1u32);
+        cids.insert("10".to_owned(), 2u32);
+        cids.insert("15".to_owned(), 3u32);
+
+        let mk_bnd = |t1: usize, p1: i64, l1: bool, mc: &str, p2: i64, l2: bool, eid: &str, sa: u32| -> Call {
+            let mut c = Call::new(t1, p1, p1, None, 0);
+            c.kind = Kind::Bnd;
+            c.sa_reads = sa;
+            c.bnd = Some(BndInfo {
+                id: format!("{eid}_1"),
+                mate_chrom: mc.to_owned(),
+                mate_pos: p2,
+                left_side: l1,
+                mate_left: l2,
+                mate_id: format!("{eid}_2"),
+                event_id: eid.to_owned(),
+                inserted: Vec::new(),
+            });
+            c
+        };
+
+        let mut by_tid: FxHashMap<usize, Vec<Call>> = FxHashMap::default();
+        // Case 1: BND(1:87337011 T -- 10:36119127 T, sa=9) + DEL(10:33386390..36119060)
+        // shadows PE-only BND(1:87337011 T -- 10:33386464 T, sa=0) across 67 bp segment.
+        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 36_119_127, true, "e_prim", 9));
+        by_tid.entry(2).or_default().push(mk_bnd(2, 36_119_127, true, "1", 87_337_011, true, "e_prim", 9));
+        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 33_386_464, true, "e_shad", 0));
+        by_tid.entry(2).or_default().push(mk_bnd(2, 33_386_464, true, "1", 87_337_011, true, "e_shad", 0));
+        let del10 = Call::new(2, 33_386_390, 36_119_060, None, -2_732_670);
+        by_tid.entry(2).or_default().push(del10);
+
+        // Case 2: Templated 124 bp chr6 insertion between 15:23712619 and 15:23717165
+        // shadows PE-only DEL(15:23712619..23717165).
+        by_tid.entry(3).or_default().push(mk_bnd(3, 23_712_619, true, "6", 138_774_182, true, "e_t1", 10));
+        by_tid.entry(1).or_default().push(mk_bnd(1, 138_774_182, true, "15", 23_712_619, true, "e_t1", 10));
+        by_tid.entry(3).or_default().push(mk_bnd(3, 23_717_165, false, "6", 138_774_058, false, "e_t2", 10));
+        by_tid.entry(1).or_default().push(mk_bnd(1, 138_774_058, false, "15", 23_717_165, false, "e_t2", 10));
+        let shad_del = Call::new(3, 23_712_619, 23_717_165, None, -4_546);
+        by_tid.entry(3).or_default().push(shad_del);
+
+        // Direct SA-supported BND at same locus must NOT be filtered even if transitively reachable.
+        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 33_386_464, true, "e_dir", 12));
+
+        filter_transitive_shadows(&mut by_tid, &cids, 900);
+
+        assert!(by_tid[&0][0].filters.is_empty(), "primary BND must pass");
+        assert!(by_tid[&0][1].filters.contains(&"Transitive"), "shadow BND must be filtered");
+        assert!(by_tid[&2][1].filters.contains(&"Transitive"), "shadow BND mate must be filtered");
+        assert!(by_tid[&2][2].filters.is_empty(), "primary DEL must pass");
+        assert!(by_tid[&3][2].filters.contains(&"Transitive"), "shadow templated-ins DEL must be filtered");
+        assert!(by_tid[&0][2].filters.is_empty(), "direct SA-supported BND must not be filtered");
     }
 }
