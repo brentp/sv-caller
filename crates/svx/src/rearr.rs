@@ -369,6 +369,10 @@ impl JuncCluster {
     fn add_sa(&mut self, bp1: i64, bp2: i64, frag: u64) {
         self.sa_frags.insert(frag);
         *self.sa_coords.entry((bp1, bp2)).or_default() += 1;
+        if let Some((&(b1, b2), _)) = self.sa_coords.iter().max_by_key(|&(_, &n)| n) {
+            self.bp1 = b1;
+            self.bp2 = b2;
+        }
     }
 
     fn total_frags(&self) -> FxHashSet<u64> {
@@ -517,14 +521,14 @@ pub fn call_intra(
         let mut frags = c.total_frags();
         frags.extend(clip_frags);
         let n_pe = c.pe_frags.len();
+        let n_sa = c.sa_frags.len();
         let n_tot = frags.len();
-        let has_split = !c.sa_frags.is_empty() || precise;
-        if has_split {
-            if n_tot < min_sr_sup {
+        if n_sa >= 2 {
+            if n_tot < min_sr_sup || (n_pe < 2 && n_sa < min_sr_sup) {
                 continue;
             }
-            // Require at least 2 PE pairs or >= 4 SA splits so stray single-end clips don't fire.
-            if n_pe < 2 && c.sa_frags.len() < min_sr_sup {
+        } else if precise {
+            if n_pe < min_sr_sup.max(4) || n_tot < min_sr_sup {
                 continue;
             }
         } else {
@@ -659,12 +663,12 @@ pub fn call_intra(
             continue;
         }
         let n_tot = ic.frags.len();
-        let has_split = ic.sa > 0 || ic.precise;
-        if has_split {
-            if n_tot < min_sr_sup {
+        if ic.sa >= 2 {
+            if n_tot < min_sr_sup || (ic.pe < 2 && ic.sa < min_sr_sup) {
                 continue;
             }
-            if ic.pe < 2 && ic.sa < min_sr_sup {
+        } else if ic.precise {
+            if ic.pe < min_sr_sup.max(4) || n_tot < min_sr_sup {
                 continue;
             }
         } else {
@@ -971,10 +975,14 @@ pub fn call_bnd(
             let mut frags = c.total_frags();
             frags.extend(clip_frags);
             let n_pe = c.pe_frags.len();
+            let n_sa = c.sa_frags.len();
             let n_tot = frags.len();
-            let has_split = !c.sa_frags.is_empty() || precise;
-            if has_split {
-                if n_tot < min_sr_sup || (n_pe < 2 && c.sa_frags.len() < min_sr_sup) {
+            if n_sa >= 2 {
+                if n_tot < min_sr_sup || (n_pe < 2 && n_sa < min_sr_sup) {
+                    continue;
+                }
+            } else if precise {
+                if n_pe < min_sr_sup.max(4) || n_tot < min_sr_sup {
                     continue;
                 }
             } else {
@@ -1110,14 +1118,20 @@ pub fn score_rearr_in_normal(
 
     let mut alt_frags: FxHashSet<u64> = FxHashSet::default();
     let mut ref_frags: FxHashSet<u64> = FxHashSet::default();
+    // Track directional soft-clips per end `(left_clip_frags, right_clip_frags)` separately so
+    // an unrelated repeat/homopolymer clip pile at only ONE breakend never triggers `Germline`.
+    let mut clips_end1: (FxHashSet<u64>, FxHashSet<u64>) = (FxHashSet::default(), FxHashSet::default());
+    let mut clips_end2: (FxHashSet<u64>, FxHashSet<u64>) = (FxHashSet::default(), FxHashSet::default());
 
     let mut scan_end = |reader: &mut AlnReader,
                         chrom: &str,
                         clen: i64,
                         bp: i64,
+                        partner_chrom: &str,
                         partner_tid: usize,
                         partner_bp: i64,
-                        is_first_end: bool|
+                        is_first_end: bool,
+                        end_clips: &mut (FxHashSet<u64>, FxHashSet<u64>)|
      -> std::io::Result<()> {
         let q_lo = (bp - reach - 200).max(0);
         let q_hi = (bp + reach + 200).min(clen);
@@ -1142,22 +1156,43 @@ pub fn score_rearr_in_normal(
             let ops = aln::cigar_ops(rec)?;
             let mut r = pos;
             let mut max_clip = 0u32;
-            let mut clip_near = false;
+            let non_h: Vec<(u8, u32)> = ops.iter().copied().filter(|&(op, _)| op != b'H').collect();
             for &(op, len) in &ops {
                 match op {
                     b'M' | b'=' | b'X' | b'D' | b'N' => r += i64::from(len),
-                    b'S' => {
-                        max_clip = max_clip.max(len);
-                        if len >= 12 && (r - bp).abs() <= 25 {
-                            clip_near = true;
-                        }
-                    }
+                    b'S' => max_clip = max_clip.max(len),
                     _ => {}
                 }
             }
             let ref_end = r;
-            if clip_near && mapq >= 10 {
-                alt_frags.insert(frag);
+            if mapq >= 10 {
+                if let Some(&(b'S', len)) = non_h.first()
+                    && len >= 12
+                    && (pos - bp).abs() <= 12
+                {
+                    end_clips.0.insert(frag);
+                }
+                if let Some(&(b'S', len)) = non_h.last()
+                    && len >= 12
+                    && non_h.len() > 1
+                    && (ref_end - bp).abs() <= 12
+                {
+                    end_clips.1.insert(frag);
+                }
+                // Check SA split linking directly to the partner breakend.
+                if let Some(sa_str) = aln::sa_tag(rec)? {
+                    for entry in sa_str.split(';') {
+                        let mut f = entry.split(',');
+                        if let (Some(rn), Some(ps)) = (f.next(), f.next())
+                            && rn == partner_chrom
+                            && let Ok(p1) = ps.parse::<i64>()
+                            && (p1 - 1 - partner_bp).abs() <= 200
+                        {
+                            alt_frags.insert(frag);
+                            break;
+                        }
+                    }
+                }
             }
             if flags & scan::PAIRED != 0 && flags & scan::MATE_UNMAPPED == 0 {
                 let mtid = rec.mate_reference_sequence_id(header).transpose()?;
@@ -1175,9 +1210,9 @@ pub fn score_rearr_in_normal(
                         Kind::Inv => rev == mrev,
                         Kind::Dup => {
                             if is_first_end {
-                                rev && !mrev
+                                rev && !mrev && mp > pos + MIN_RF_SEP
                             } else {
-                                !rev && mrev
+                                !rev && mrev && pos > mp + MIN_RF_SEP
                             }
                         }
                         Kind::Bnd => {
@@ -1205,8 +1240,45 @@ pub fn score_rearr_in_normal(
         })
     };
 
-    scan_end(reader, chrom1, len1, bp1, tid2, bp2, true)?;
-    scan_end(reader, chrom2, len2, bp2, tid1, bp1, false)?;
+    scan_end(reader, chrom1, len1, bp1, chrom2, tid2, bp2, true, &mut clips_end1)?;
+    scan_end(reader, chrom2, len2, bp2, chrom1, tid1, bp1, false, &mut clips_end2)?;
+    // Only count normal directional clips when BOTH breakends show >= 2 clips on the expected side.
+    let bilateral_clips: Vec<u64> = match kind {
+        Kind::Dup => {
+            if clips_end1.0.len() >= 2 && clips_end2.1.len() >= 2 {
+                let n = clips_end1.0.len().min(clips_end2.1.len());
+                clips_end1.0.iter().copied().take(n).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Kind::Inv => {
+            let ff = clips_end1.1.len().min(clips_end2.1.len());
+            let rr = clips_end1.0.len().min(clips_end2.0.len());
+            if ff >= 2 && ff >= rr {
+                clips_end1.1.iter().copied().take(ff).collect()
+            } else if rr >= 2 {
+                clips_end1.0.iter().copied().take(rr).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Kind::Bnd => {
+            if let Some((l1, l2)) = bnd_orient {
+                let s1 = if l1 { &clips_end1.1 } else { &clips_end1.0 };
+                let s2 = if l2 { &clips_end2.1 } else { &clips_end2.0 };
+                if s1.len() >= 2 && s2.len() >= 2 {
+                    s1.iter().copied().take(s1.len().min(s2.len())).collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    alt_frags.extend(bilateral_clips);
     for f in &alt_frags {
         ref_frags.remove(f);
     }

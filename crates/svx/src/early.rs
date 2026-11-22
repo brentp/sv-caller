@@ -4385,7 +4385,16 @@ fn verify_cluster(
                 }
             }
         }
-        let mut call = Call::new(tid, cand.start, cand.end, Some(alt.clone()), cand.svlen);
+        let mut call = if let Some((ds, de)) = cand.dup_span
+            && de - ds >= 1_000
+        {
+            let mut c = Call::new(tid, ds.max(1), de, None, de - ds);
+            c.kind = Kind::Dup;
+            c.precise_bp = true;
+            c
+        } else {
+            Call::new(tid, cand.start, cand.end, Some(alt.clone()), cand.svlen)
+        };
         if sv_bwa_frags.len() < 2 {
             call.filters.push("LowSupport");
         }
@@ -5210,8 +5219,23 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             rearr::filter_bnds_with_normal(&mut bnd_calls, &contigs, normal_bam, &cfg.reference, reach)?;
         }
         bnd_pass_events = bnd_calls.iter().filter(|(_, c)| c.filters.is_empty()).count() / 2;
+        let mut bnd_bps_by_tid: FxHashMap<usize, Vec<i64>> = FxHashMap::default();
         for (tid, c) in bnd_calls {
+            if c.filters.is_empty() {
+                bnd_bps_by_tid.entry(tid).or_default().push(c.start);
+            }
             calls_by_tid.entry(tid).or_default().push(c);
+        }
+        // Suppress symbolic unknown-length <INS> calls sitting on a PASS BND breakend.
+        for (tid, bps) in bnd_bps_by_tid {
+            if let Some(list) = calls_by_tid.get_mut(&tid) {
+                list.retain(|c| {
+                    !(c.kind == Kind::Ins
+                        && c.alt.is_none()
+                        && c.svlen == 0
+                        && bps.iter().any(|&p| (p - c.start).abs() <= 300))
+                });
+            }
         }
     }
 
@@ -5492,6 +5516,9 @@ fn run_region(
             }
             if !pe_frags.is_empty() {
                 c.pairs = pe_frags.len() as u32;
+                if c.pairs >= 4 && c.frags.len() >= cfg.min_support {
+                    c.filters.retain(|&f| f != "LowSupport");
+                }
                 if c.gap_reads == 0 {
                     let (gt, gq, qual) = if cfg.somatic {
                         call::genotype_somatic(c.frags.len() as u32, c.ref_reads)
@@ -5500,6 +5527,39 @@ fn run_region(
                     };
                     (c.gt, c.gq, c.qual) = (gt, gq, qual);
                 }
+            }
+        }
+    }
+    // Attach fitting outward-facing `RF` pairs to assembled large tandem duplications (`DUP >= 500 bp`)
+    // so split-read and paired-end evidence combine seamlessly just like large deletions.
+    if !rf_pairs.is_empty() {
+        let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma).max(400.0) as i64;
+        for c in &mut dedup_calls {
+            if c.kind != Kind::Dup || c.svlen < 500 {
+                continue;
+            }
+            let mut pe_frags: FxHashSet<u64> = FxHashSet::default();
+            for &(p1, p2, frag) in &rf_pairs {
+                if p1 >= c.start - 30
+                    && p1 <= c.start + reach
+                    && p2 <= c.end + 30
+                    && p2 >= c.end - reach
+                {
+                    pe_frags.insert(frag);
+                    c.frags.insert(frag);
+                }
+            }
+            if !pe_frags.is_empty() {
+                c.pairs = pe_frags.len() as u32;
+                if c.frags.len() >= cfg.min_support {
+                    c.filters.retain(|&f| f != "LowSupport");
+                }
+                let (gt, gq, qual) = if cfg.somatic {
+                    call::genotype_somatic(c.frags.len() as u32, c.ref_reads)
+                } else {
+                    call::genotype(c.frags.len() as u32, c.ref_reads)
+                };
+                (c.gt, c.gq, c.qual) = (gt, gq, qual);
             }
         }
     }
@@ -5599,12 +5659,24 @@ fn run_region(
         {
             c.filters.push("FlatDepth");
         }
-        // A tandem-repeat deletion >= 1.5 kb without any spanning discordant pairs is a repeat
-        // copy jump rather than a genuine kilobase deletion.
+        // An assembled deletion >= 250 bp without discordant-pair support whose junction bridge
+        // exceeds 2x its supporting fragment count means reference reads align cleanly across the
+        // deletion junction (repeat / Alu homology collapse, since each alt fragment has <= 2 reads).
         if c.filters.is_empty()
             && c.kind == Kind::Del
+            && c.assembled
+            && -c.svlen >= 250
+            && c.pairs == 0
+            && c.bridge.is_some_and(|b| b > 2 * c.frags.len() as u32)
+        {
+            c.filters.push("RepeatShift");
+        }
+        // A tandem-repeat deletion or duplication >= 1.5 kb without any spanning discordant pairs
+        // is a repeat copy jump rather than a genuine kilobase SV.
+        if c.filters.is_empty()
+            && matches!(c.kind, Kind::Del | Kind::Dup)
             && c.tr
-            && -c.svlen >= 1_500
+            && c.svlen.abs() >= 1_500
             && c.pairs == 0
         {
             c.filters.push("RepeatShift");
@@ -5613,7 +5685,7 @@ fn run_region(
         // copy-number depth inside [start, start + svlen) relative to flanking bins (DR >= 1.20).
         if !cfg.somatic
             && c.filters.is_empty()
-            && c.kind == Kind::Ins
+            && matches!(c.kind, Kind::Ins | Kind::Dup)
             && c.assembled
             && c.gap_reads == 0
             && c.split_reads > 0
@@ -5714,14 +5786,24 @@ fn run_region(
     let mut added_direct = 0usize;
     for d in direct_calls {
         let already = dedup_calls.iter().any(|a| {
-            a.kind == d.kind
-                && a.start - 200 <= d.end
-                && d.start - 200 <= a.end
-                && if d.svlen == 0 {
-                    a.filters.is_empty()
-                } else {
-                    a.svlen != 0 && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
-                }
+            if a.kind != d.kind {
+                return false;
+            }
+            if d.svlen == 0 {
+                a.filters.is_empty() && (a.start - d.start).abs() <= 250
+            } else if matches!(d.kind, Kind::Del | Kind::Dup | Kind::Inv) {
+                let both_close = (a.start - d.start).abs() <= 500 && (a.end - d.end).abs() <= 500;
+                let same_event_ovl = a.start - 200 <= d.end
+                    && d.start - 200 <= a.end
+                    && a.svlen != 0
+                    && call::similar(a.svlen, d.svlen, 0.70);
+                both_close || same_event_ovl
+            } else {
+                a.start - 200 <= d.end
+                    && d.start - 200 <= a.end
+                    && a.svlen != 0
+                    && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
+            }
         });
         if !already {
             if d.filters.is_empty() {
@@ -5731,15 +5813,21 @@ fn run_region(
         }
     }
     // Drop unknown-length <INS> calls that are already explained by a resolved PASS INS (or MEI)
-    // within 250 bp so we never emit a duplicate symbolic record beside a sequence-resolved call.
+    // or sit on top of a PASS INV/DUP breakend within 300 bp.
     let resolved_ins: Vec<i64> = dedup_calls
         .iter()
         .filter(|c| c.filters.is_empty() && c.kind == Kind::Ins && c.svlen > 0)
         .map(|c| c.start)
         .collect();
+    let rearr_bps: Vec<i64> = dedup_calls
+        .iter()
+        .filter(|c| c.filters.is_empty() && matches!(c.kind, Kind::Inv | Kind::Dup))
+        .flat_map(|c| [c.start, c.end])
+        .collect();
     dedup_calls.retain(|c| {
         if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
             !resolved_ins.iter().any(|&p| (p - c.start).abs() <= 250)
+                && !rearr_bps.iter().any(|&p| (p - c.start).abs() <= 300)
         } else {
             true
         }
