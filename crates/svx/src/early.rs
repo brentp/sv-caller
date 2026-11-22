@@ -25,6 +25,7 @@ use crate::aln::{self, AlnReader};
 use crate::call::{self, Call, CallParams, Kind};
 use crate::fasta::Fasta;
 use crate::mei;
+use crate::rearr::{self, ContigBndData, InterRead, SaSplit, MAX_INTRA_SPAN, MIN_RF_SEP};
 use crate::scan::{self, Clip as ScanClip, ContigEvidence, Pair as ScanPair, Span as ScanSpan, BIN};
 use crate::vcf;
 
@@ -4431,13 +4432,31 @@ struct ChunkOut {
     disc_left: Vec<(i64, i64, i64, u64)>,
     /// All MAPQ >= 20 reverse reads with |tlen| > discordant_lim: (frag, pos) for mate verification without MQ tags.
     disc_right_ok: Vec<(u64, i64)>,
+    /// Outward-facing RF reads (pos, mate_pos, frag) and right-mate verification (frag, pos, ref_end).
+    rf_left: Vec<(i64, i64, u64)>,
+    rf_right_ok: Vec<(u64, i64, i64)>,
+    /// Same-strand FF reads (ref_end, mate_pos, frag) and right-mate verification (frag, pos, ref_end).
+    inv_ff_left: Vec<(i64, i64, u64)>,
+    inv_ff_right_ok: Vec<(u64, i64, i64)>,
+    /// Same-strand RR reads (pos, mate_pos, frag) and right-mate verification (frag, pos).
+    inv_rr_left: Vec<(i64, i64, u64)>,
+    inv_rr_right_ok: Vec<(u64, i64)>,
+    /// High-MAPQ interchromosomal paired reads for cross-contig BND calling.
+    inter_reads: Vec<InterRead>,
+    /// Intrachromosomal SA split junctions.
+    local_sa: Vec<SaSplit>,
+    /// Interchromosomal SA split junctions.
+    inter_sa: Vec<SaSplit>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_chunk(
-    bam_path: &Path,
+    reader: &mut AlnReader,
+    header: &noodles_sam::Header,
     fasta: &Fasta,
     contig_name: &str,
     tid: usize,
+    contig_ids: &FxHashMap<String, u32>,
     chunk_start: i64,
     chunk_end: i64,
     contig_len: i64,
@@ -4445,8 +4464,6 @@ fn process_chunk(
     est_median_depth: f64,
     stats: &TileStats,
 ) -> std::io::Result<ChunkOut> {
-    let mut reader = AlnReader::open(bam_path, &cfg.reference)?;
-    let header = reader.read_header()?;
     let fetch_lo = (chunk_start - TILE_PAD - 200).max(0);
     let fetch_hi = (chunk_end + TILE_SIZE + TILE_PAD + 200).min(contig_len);
     let region: noodles_core::Region = format!("{contig_name}:{}-{}", fetch_lo + 1, fetch_hi)
@@ -4462,17 +4479,23 @@ fn process_chunk(
     let mut chunk_spans: Vec<ScanSpan> = Vec::new();
     let mut disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
     let mut disc_right_ok: Vec<(u64, i64)> = Vec::new();
+    let mut rf_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut rf_right_ok: Vec<(u64, i64, i64)> = Vec::new();
+    let mut inv_ff_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut inv_ff_right_ok: Vec<(u64, i64, i64)> = Vec::new();
+    let mut inv_rr_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut inv_rr_right_ok: Vec<(u64, i64)> = Vec::new();
+    let mut inter_reads: Vec<InterRead> = Vec::new();
+    let mut local_sa: Vec<SaSplit> = Vec::new();
+    let mut inter_sa: Vec<SaSplit> = Vec::new();
+    const FIRST_SEGMENT: u16 = 0x40;
     let discordant_lim = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
     let signal_disc_lim = (cfg.insert_median + 4.5 * cfg.insert_sigma) as i64;
     let is_cram = reader.is_cram();
     let cram_ref_lo = (fetch_lo - 500).max(0);
-    let cram_ref = if is_cram {
-        fasta.fetch(contig_name, cram_ref_lo, (fetch_hi + 500).min(contig_len))
-    } else {
-        Vec::new()
-    };
+    let mut cram_ref: Option<Vec<u8>> = None;
 
-    reader.query_each(&header, &region, |rec| {
+    reader.query_each(header, &region, |rec| {
         let flags = u16::from(rec.flags()?);
         if flags & (scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
             return Ok(());
@@ -4591,7 +4614,12 @@ fn process_chunk(
             if mapq >= 20 && max_clip < 8 && max_indel < 12 {
                 let nm = match aln::edit_distance(rec)? {
                     Some(n) => Some(n),
-                    None if is_cram => Some(aln::compute_nm(pos, &ops, &seq, &cram_ref, cram_ref_lo)),
+                    None if is_cram => {
+                        let cref = cram_ref.get_or_insert_with(|| {
+                            fasta.fetch(contig_name, cram_ref_lo, (fetch_hi + 500).min(contig_len))
+                        });
+                        Some(aln::compute_nm(pos, &ops, &seq, cref, cram_ref_lo))
+                    }
                     None => None,
                 };
                 if let Some(n) = nm {
@@ -4626,8 +4654,8 @@ fn process_chunk(
                 }
             }
             let tlen = i64::from(rec_tlen);
-            let mate_tid_opt = rec.mate_reference_sequence_id(&header).transpose()?;
-            let same_chr = mate_tid_opt == rec.reference_sequence_id(&header).transpose()?;
+            let mate_tid_opt = rec.mate_reference_sequence_id(header).transpose()?;
+            let same_chr = mate_tid_opt == rec.reference_sequence_id(header).transpose()?;
             if owned && mapq >= 20 && flags & scan::PAIRED != 0 {
                 let mate_unmapped = flags & scan::MATE_UNMAPPED != 0;
                 if mate_unmapped || !same_chr || tlen.abs() > 5_000 {
@@ -4655,14 +4683,71 @@ fn process_chunk(
                 && mapq >= 20
                 && flags & scan::PAIRED != 0
                 && flags & scan::MATE_UNMAPPED == 0
-                && same_chr
             {
-                if flags & scan::REVERSE == 0 && flags & scan::MATE_REVERSE != 0 && tlen > discordant_lim && tlen <= 1_000_000 {
-                    if let Some(mpos) = rec.mate_alignment_start().transpose()? {
-                        disc_left.push((ref_end, usize::from(mpos) as i64 - 1, tlen, frag));
+                let rev = flags & scan::REVERSE != 0;
+                let mate_rev = flags & scan::MATE_REVERSE != 0;
+                if let Some(mstart) = rec.mate_alignment_start().transpose()? {
+                    let mpos = usize::from(mstart) as i64 - 1;
+                    if same_chr {
+                        if !rev && mate_rev && tlen > discordant_lim && tlen <= MAX_INTRA_SPAN {
+                            disc_left.push((ref_end, mpos, tlen, frag));
+                        } else if rev && !mate_rev && (-tlen) > discordant_lim && (-tlen) <= MAX_INTRA_SPAN {
+                            disc_right_ok.push((frag, pos));
+                        }
+                        // Outward-facing RF pairs for large tandem duplications (DUP).
+                        if rev && !mate_rev && mpos > pos + MIN_RF_SEP && mpos - pos <= MAX_INTRA_SPAN {
+                            rf_left.push((pos, mpos, frag));
+                        } else if !rev && mate_rev && pos > mpos + MIN_RF_SEP && pos - mpos <= MAX_INTRA_SPAN {
+                            rf_right_ok.push((frag, pos, ref_end));
+                        }
+                        // Same-strand FF pairs for inversions (INV).
+                        if !rev && !mate_rev {
+                            if (mpos > pos && mpos - pos <= MAX_INTRA_SPAN)
+                                || (mpos == pos && flags & FIRST_SEGMENT != 0)
+                            {
+                                inv_ff_left.push((ref_end, mpos, frag));
+                            } else if (pos > mpos && pos - mpos <= MAX_INTRA_SPAN)
+                                || (pos == mpos && flags & FIRST_SEGMENT == 0)
+                            {
+                                inv_ff_right_ok.push((frag, pos, ref_end));
+                            }
+                        }
+                        // Same-strand RR pairs for inversions (INV).
+                        if rev && mate_rev {
+                            if (mpos > pos && mpos - pos <= MAX_INTRA_SPAN)
+                                || (mpos == pos && flags & FIRST_SEGMENT != 0)
+                            {
+                                inv_rr_left.push((pos, mpos, frag));
+                            } else if (pos > mpos && pos - mpos <= MAX_INTRA_SPAN)
+                                || (pos == mpos && flags & FIRST_SEGMENT == 0)
+                            {
+                                inv_rr_right_ok.push((frag, pos));
+                            }
+                        }
+                    } else if let Some(mtid) = mate_tid_opt {
+                        inter_reads.push(InterRead {
+                            tid: tid as u32,
+                            pos,
+                            ref_end,
+                            is_rev: rev,
+                            mate_tid: mtid as u32,
+                            mate_pos: mpos,
+                            mate_rev,
+                            frag,
+                        });
                     }
-                } else if flags & scan::REVERSE != 0 && flags & scan::MATE_REVERSE == 0 && (-tlen) > discordant_lim && (-tlen) <= 1_000_000 {
-                    disc_right_ok.push((frag, pos));
+                }
+            }
+            if owned && mapq >= 20
+                && let Some(sa_str) = aln::sa_tag(rec)?
+            {
+                let rev = flags & scan::REVERSE != 0;
+                for sp in rearr::parse_sa_splits(tid as u32, pos, &ops, rev, &sa_str, contig_ids, frag) {
+                    if sp.tid1 == sp.tid2 {
+                        local_sa.push(sp);
+                    } else {
+                        inter_sa.push(sp);
+                    }
                 }
             }
             if tlen.abs() > signal_disc_lim || flags & scan::MATE_UNMAPPED != 0 || !same_chr {
@@ -4878,6 +4963,15 @@ fn process_chunk(
         spans: chunk_spans,
         disc_left,
         disc_right_ok,
+        rf_left,
+        rf_right_ok,
+        inv_ff_left,
+        inv_ff_right_ok,
+        inv_rr_left,
+        inv_rr_right_ok,
+        inter_reads,
+        local_sa,
+        inter_sa,
     })
 }
 
@@ -5041,17 +5135,19 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         list
     };
 
-    let mut w = BufWriter::new(File::create(&cfg.out)?);
-    vcf::header(&mut w, &contigs, &cfg.sample)?;
+    let contig_ids: FxHashMap<String, u32> = contigs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _))| (n.clone(), i as u32))
+        .collect();
 
     let mut fallback_insert: Option<(f64, f64)> = None;
     let mut fallback_rlen: Option<i64> = None;
-    let mut call_id = 0usize;
-    let mut total_calls = 0usize;
-    let mut total_pass = 0usize;
+    let mut calls_by_tid: FxHashMap<usize, Vec<Call>> = FxHashMap::default();
+    let mut bnd_data_all: Vec<ContigBndData> = Vec::new();
 
     for (tid, chrom, reg_start, reg_end, contig_len) in &targets {
-        let (n_calls, n_pass) = run_region(
+        let (calls, bnd_data) = run_region(
             &cfg,
             &fasta,
             &mut reader,
@@ -5059,21 +5155,113 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             mei_lib.as_ref(),
             *tid,
             chrom,
+            &contig_ids,
             *reg_start,
             *reg_end,
             *contig_len,
             &mut fallback_insert,
             &mut fallback_rlen,
-            &mut w,
-            &mut call_id,
         )?;
-        total_calls += n_calls;
-        total_pass += n_pass;
+        calls_by_tid.entry(*tid).or_default().extend(calls);
+        bnd_data_all.push(bnd_data);
+    }
+
+    // Call interchromosomal translocations (`BND`) across all processed contigs.
+    let mut bnd_pass_events = 0usize;
+    if targets.len() >= 2 {
+        let ins_med = if cfg.insert_median > 0.0 {
+            cfg.insert_median
+        } else {
+            fallback_insert.map_or(380.0, |(m, _)| m)
+        };
+        let ins_sig = if cfg.insert_sigma > 0.0 {
+            cfg.insert_sigma
+        } else {
+            fallback_insert.map_or(165.0, |(_, s)| s)
+        };
+        let rlen = if cfg.read_length > 0 {
+            cfg.read_length
+        } else {
+            fallback_rlen.unwrap_or(151)
+        };
+        let bnd_params = CallParams {
+            insert_median: ins_med,
+            insert_sigma: ins_sig,
+            read_len: rlen,
+            gap_window: 150,
+            size_similarity: 0.75,
+            split_window: 20,
+            min_support: cfg.min_support,
+            min_len: cfg.min_len,
+            anchor: 20,
+            depth_min_len: 1_000,
+            depth_test_min_len: 200,
+            min_pair_only: 3,
+            min_qual: 20.0,
+            min_allele_fraction: cfg.min_allele_fraction,
+            min_support_fraction: cfg.min_support_fraction,
+            min_bridge_fraction: cfg.min_bridge_fraction,
+            max_depth_factor: 3.0,
+            somatic: cfg.somatic,
+        };
+        let mut bnd_calls = rearr::call_bnd(&bnd_data_all, &contigs, &fasta, &bnd_params);
+        if let Some(normal_bam) = &cfg.normal_bam {
+            let reach = (ins_med + 4.0 * ins_sig).max(400.0) as i64;
+            rearr::filter_bnds_with_normal(&mut bnd_calls, &contigs, normal_bam, &cfg.reference, reach)?;
+        }
+        bnd_pass_events = bnd_calls.iter().filter(|(_, c)| c.filters.is_empty()).count() / 2;
+        for (tid, c) in bnd_calls {
+            calls_by_tid.entry(tid).or_default().push(c);
+        }
+    }
+
+    let mut w = BufWriter::new(File::create(&cfg.out)?);
+    vcf::header(&mut w, &contigs, &cfg.sample)?;
+    let mut call_id = 0usize;
+    let mut total_calls = 0usize;
+    let mut total_pass = 0usize;
+    let mut written_tids: FxHashSet<usize> = FxHashSet::default();
+
+    for (tid, chrom, _, _, _) in &targets {
+        if !written_tids.insert(*tid) {
+            continue;
+        }
+        let Some(mut calls) = calls_by_tid.remove(tid) else {
+            continue;
+        };
+        // Sort by exact emitted VCF position (accounting for vcf::record's common-prefix trimming)
+        // so tabix indexing never fails on adjacent shifted records.
+        calls.sort_by_cached_key(|c| {
+            let pos = if matches!(c.kind, Kind::Del | Kind::Ins)
+                && let Some(alt) = c
+                    .alt
+                    .as_ref()
+                    .filter(|a| c.end - c.start <= 10_000 && a.len() as i64 <= 10_000)
+            {
+                let mut r = fasta.fetch(chrom, c.start, c.end);
+                let mut a = alt.clone();
+                while !r.is_empty() && !a.is_empty() && r.last() == a.last() {
+                    r.pop();
+                    a.pop();
+                }
+                let common = r.iter().zip(&a).take_while(|(x, y)| x == y).count();
+                c.start + common as i64
+            } else {
+                c.start.max(1)
+            };
+            (c.tid, pos, c.end)
+        });
+        total_calls += calls.len();
+        total_pass += calls.iter().filter(|c| c.filters.is_empty()).count();
+        for c in &calls {
+            vcf::record(&mut w, c, chrom, &fasta, call_id)?;
+            call_id += 1;
+        }
     }
 
     if targets.len() > 1 {
         eprintln!(
-            "[{:>6.1}s] svx done ({} contigs): wrote {total_calls} calls ({total_pass} PASS)",
+            "[{:>6.1}s] svx done ({} contigs, {bnd_pass_events} PASS BND events): wrote {total_calls} calls ({total_pass} PASS)",
             started.elapsed().as_secs_f64(),
             targets.len(),
         );
@@ -5090,14 +5278,13 @@ fn run_region(
     mei_lib: Option<&mei::Library>,
     tid: usize,
     chrom: &str,
+    contig_ids: &FxHashMap<String, u32>,
     reg_start: i64,
     reg_end: i64,
     contig_len: i64,
     fallback_insert: &mut Option<(f64, f64)>,
     fallback_rlen: &mut Option<i64>,
-    w: &mut BufWriter<File>,
-    call_id: &mut usize,
-) -> std::io::Result<(usize, usize)> {
+) -> std::io::Result<(Vec<Call>, ContigBndData)> {
     let started = Instant::now();
     let mut cfg = base_cfg.clone();
     let (est_median_depth, est_insert, est_rlen) =
@@ -5135,25 +5322,43 @@ fn run_region(
 
     std::thread::scope(|scope| {
         for _ in 0..n_threads {
-            scope.spawn(|| loop {
-                let idx = next_chunk.fetch_add(1, Ordering::Relaxed) as usize;
-                if idx >= chunks.len() {
-                    break;
+            scope.spawn(|| {
+                let mut t_reader = match AlnReader::open(&cfg.bam, &cfg.reference) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        results.lock().unwrap().push(Err(e));
+                        return;
+                    }
+                };
+                let t_header = match t_reader.read_header() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        results.lock().unwrap().push(Err(e));
+                        return;
+                    }
+                };
+                loop {
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed) as usize;
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let (cs, ce) = chunks[idx];
+                    let res = process_chunk(
+                        &mut t_reader,
+                        &t_header,
+                        fasta,
+                        chrom,
+                        tid,
+                        contig_ids,
+                        cs,
+                        ce,
+                        contig_len,
+                        &cfg,
+                        est_median_depth,
+                        &stats,
+                    );
+                    results.lock().unwrap().push(res);
                 }
-                let (cs, ce) = chunks[idx];
-                let res = process_chunk(
-                    &cfg.bam,
-                    fasta,
-                    chrom,
-                    tid,
-                    cs,
-                    ce,
-                    contig_len,
-                    &cfg,
-                    est_median_depth,
-                    &stats,
-                );
-                results.lock().unwrap().push(res);
             });
         }
     });
@@ -5168,6 +5373,15 @@ fn run_region(
     let mut all_ins_anchors: Vec<InsAnchor> = Vec::new();
     let mut all_disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
     let mut disc_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
+    let mut all_rf_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut rf_right_map: FxHashMap<(u64, i64), i64> = FxHashMap::default();
+    let mut all_inv_ff_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut inv_ff_right_map: FxHashMap<(u64, i64), i64> = FxHashMap::default();
+    let mut all_inv_rr_left: Vec<(i64, i64, u64)> = Vec::new();
+    let mut inv_rr_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
+    let mut all_inter_reads: Vec<InterRead> = Vec::new();
+    let mut all_local_sa: Vec<SaSplit> = Vec::new();
+    let mut all_inter_sa: Vec<SaSplit> = Vec::new();
 
     for res in results.into_inner().unwrap() {
         let co = res?;
@@ -5191,6 +5405,19 @@ fn run_region(
         ev.spans.extend(co.spans);
         all_disc_left.extend(co.disc_left);
         disc_right_set.extend(co.disc_right_ok);
+        all_rf_left.extend(co.rf_left);
+        for (f, p, re) in co.rf_right_ok {
+            rf_right_map.insert((f, p), re);
+        }
+        all_inv_ff_left.extend(co.inv_ff_left);
+        for (f, p, re) in co.inv_ff_right_ok {
+            inv_ff_right_map.insert((f, p), re);
+        }
+        all_inv_rr_left.extend(co.inv_rr_left);
+        inv_rr_right_set.extend(co.inv_rr_right_ok);
+        all_inter_reads.extend(co.inter_reads);
+        all_local_sa.extend(co.local_sa);
+        all_inter_sa.extend(co.inter_sa);
     }
     ev.spans.sort_unstable_by_key(|s| (s.start, s.end));
     ev.clips.sort_unstable_by_key(|c| c.pos);
@@ -5200,6 +5427,18 @@ fn run_region(
             ev.pairs.push(ScanPair { left_end, right_start, tlen, frag });
         }
     }
+    let rf_pairs: Vec<(i64, i64, u64)> = all_rf_left
+        .into_iter()
+        .filter_map(|(pos, mpos, frag)| rf_right_map.get(&(frag, mpos)).map(|&m_end| (pos, m_end, frag)))
+        .collect();
+    let ff_pairs: Vec<(i64, i64, u64)> = all_inv_ff_left
+        .into_iter()
+        .filter_map(|(ref_end, mpos, frag)| inv_ff_right_map.get(&(frag, mpos)).map(|&m_end| (ref_end, m_end, frag)))
+        .collect();
+    let rr_pairs: Vec<(i64, i64, u64)> = all_inv_rr_left
+        .into_iter()
+        .filter(|&(_, mpos, frag)| inv_rr_right_set.contains(&(frag, mpos)))
+        .collect();
 
     all_calls.sort_by(|a, b| {
         a.start
@@ -5417,13 +5656,30 @@ fn run_region(
     }
 
     // Supplement with MEI calling (built-in or custom library), pair-only long deletions (>= 1 kb),
-    // and bilateral discordant-mate + tight-clip-pile unknown-length <INS> calls.
+    // large tandem duplications (RF pairs / SA), inversions (FF/RR pairs / SA), and bilateral
+    // discordant-mate + tight-clip-pile unknown-length <INS> calls.
+    all_clip_sites.sort_unstable_by_key(|c| c.0);
     let mut direct_calls = match mei_lib {
         Some(lib) => mei::calls(tid, chrom, &ev, lib, fasta, cfg.mei_symbolic, None),
         None => Vec::new(),
     };
     let pair_calls = call::candidates(&ev, &call_params);
     direct_calls.extend(pair_calls);
+    let intra_rearr = rearr::call_intra(
+        tid,
+        chrom,
+        fasta,
+        &ev,
+        &low_mq_depth,
+        &all_clip_sites,
+        rf_pairs,
+        ff_pairs,
+        rr_pairs,
+        &all_local_sa,
+        &dedup_calls,
+        &call_params,
+    );
+    direct_calls.extend(intra_rearr);
     if cfg.emit_unknown_ins {
         let disc_ins = disc_mate_ins_calls(
             tid,
@@ -5501,38 +5757,20 @@ fn run_region(
             &costs,
         )?;
     }
-    // Sort by exact emitted VCF position (accounting for vcf::record's common-prefix trimming)
-    // so tabix indexing never fails on adjacent shifted records.
-    dedup_calls.sort_by_cached_key(|c| {
-        let pos = if let Some(alt) = c
-            .alt
-            .as_ref()
-            .filter(|a| c.end - c.start <= 10_000 && a.len() as i64 <= 10_000)
-        {
-            let mut r = fasta.fetch(chrom, c.start, c.end);
-            let mut a = alt.clone();
-            while !r.is_empty() && !a.is_empty() && r.last() == a.last() {
-                r.pop();
-                a.pop();
-            }
-            let common = r.iter().zip(&a).take_while(|(x, y)| x == y).count();
-            c.start + common as i64
-        } else {
-            c.start
-        };
-        (c.tid, pos, c.end)
-    });
-
-    for c in &dedup_calls {
-        vcf::record(w, c, chrom, fasta, *call_id)?;
-        *call_id += 1;
-    }
+    let bnd_data = rearr::summarize_contig_bnd(
+        tid,
+        &ev,
+        &low_mq_depth,
+        &all_clip_sites,
+        all_inter_reads,
+        all_inter_sa,
+    );
 
     let pass = dedup_calls.iter().filter(|c| c.filters.is_empty()).count();
     let pairs_seen = stats.pairs_seen.load(Ordering::Relaxed);
     let pairs_merged = stats.pairs_merged.load(Ordering::Relaxed);
     eprintln!(
-        "[{:>6.1}s] {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), wrote {} calls ({} PASS)",
+        "[{:>6.1}s] {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), calls {} ({} PASS)",
         started.elapsed().as_secs_f64(),
         reg_start + 1,
         reg_end,
@@ -5556,7 +5794,7 @@ fn run_region(
         dedup_calls.len(),
         pass,
     );
-    Ok((dedup_calls.len(), pass))
+    Ok((dedup_calls, bnd_data))
 }
 
 /// Detect symbolic unknown-length `<INS>` events from bilateral inward-facing discordant or
@@ -5887,7 +6125,7 @@ fn filter_calls_with_normal(
                     && flags & scan::REVERSE == 0
                     && flags & scan::MATE_REVERSE != 0
                     && tlen > (cfg.insert_median + 3.5 * cfg.insert_sigma) as i64
-                    && tlen < 1_000_000
+                    && tlen <= MAX_INTRA_SPAN
                 {
                     let mpos = rec.mate_alignment_start().transpose()?.map_or(0, |s| usize::from(s) as i64 - 1);
                     disc_pairs.push((ref_end, mpos, tlen, frag));
@@ -5955,6 +6193,29 @@ fn filter_calls_with_normal(
         let mut norm_alt: FxHashSet<u64> = FxHashSet::default();
         let mut norm_ref: FxHashSet<u64> = FxHashSet::default();
 
+        if matches!(c.kind, Kind::Inv | Kind::Dup) {
+            let (nr, na) = rearr::score_rearr_in_normal(
+                &mut reader,
+                &header,
+                chrom,
+                contig_len,
+                c.start,
+                chrom,
+                contig_len,
+                c.end,
+                c.kind,
+                None,
+                reach,
+            )?;
+            c.normal_ad = Some((nr, na));
+            let naf = f64::from(na) / f64::from((na + nr).max(1));
+            if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && naf >= 0.05) {
+                c.filters.push("Germline");
+            } else if nr < 3 {
+                c.filters.push("LowNormalDepth");
+            }
+            continue;
+        }
         if c.family.is_some() {
             // Direct MEI call (its ALT is a library consensus, not a sample-assembled contig):
             // check normal SV-clip pileups within +/- 40 bp of c.start.

@@ -5,6 +5,7 @@ mod call;
 mod early;
 mod fasta;
 mod mei;
+mod rearr;
 mod scan;
 mod vcf;
 
@@ -21,9 +22,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Call germline or somatic SVs from a coordinate-sorted, indexed BAM.
+    /// Call germline or somatic SVs from a coordinate-sorted, indexed BAM or CRAM.
     Call {
-        /// Coordinate-sorted, indexed BAM (tumor BAM in somatic mode).
+        /// Coordinate-sorted, indexed BAM (.bai) or CRAM (.crai); tumor alignment in somatic mode.
         #[arg(long)]
         bam: PathBuf,
         /// Indexed reference FASTA (.fai required).
@@ -75,7 +76,7 @@ enum Command {
         /// Somatic / low-VAF calling mode (mixture-VAF likelihood, GLRT genotyping, no diploid depth-drop filter).
         #[arg(long)]
         somatic: bool,
-        /// Optional matched normal BAM for tumor-normal somatic filtering (implies --somatic).
+        /// Optional matched normal BAM or CRAM for tumor-normal somatic filtering (implies --somatic).
         #[arg(long)]
         normal_bam: Option<PathBuf>,
         /// Custom FASTA of mobile-element consensus sequences for clip-based MEI calling.

@@ -1,8 +1,15 @@
 # svx
 
-`svx` is a standalone, pure-Rust short-read structural variant (SV) caller for germline and somatic calling across sequencing depths (15×–100×+).
+`svx` is a standalone, pure-Rust short-read structural variant (SV) caller for **human** germline and somatic calling across sequencing depths (15×–100×+).
 
-It streams reads in overlapping genomic tiles, merges unambiguous overlapping read pairs, error-corrects singleton k-mers, runs iterative multi-*k* de Bruijn graph assembly (`k = 31, 61, 95, 135`), aligns contigs back to the reference, and verifies/genotypes SVs (deletions, insertions, tandem duplications, symbolic unknown-length `<INS>`, pair-supported long deletions, and mobile-element insertions).
+It streams reads in overlapping genomic tiles, merges unambiguous overlapping read pairs, error-corrects singleton k-mers, runs iterative multi-*k* de Bruijn graph assembly (`k = 31, 61, 95, 135`), aligns contigs back to the reference, calls inversions (`INV`), large tandem duplications (`DUP`), and interchromosomal translocations (`BND`) from reciprocally MAPQ-verified discordant pairs, `SA` splits, and tight soft-clip piles, and verifies/genotypes SVs (deletions, insertions, tandem duplications, inversions, translocations/breakends, symbolic unknown-length `<INS>`, and mobile-element insertions).
+
+## Scope & Requirements
+
+- **Human genomes only**: `svx` is tuned and validated for human WGS (`GRCh37`/`GRCh38`) with a built-in human mobile-element library (`AluY`, `L1`, `SVA`, `HERV-K`). Non-human genomes are not supported out of the box (though `--no-mei` / `--mei-library` exist for experimentation).
+- **~150 bp paired-end short reads**: Assembly *k*-mer ladder (`k = 31, 61, 95, 135`), pair-merging thresholds, and discordant-pair models are designed for standard Illumina ~150 bp paired-end WGS libraries (`2×150` / `2×151`). Very short reads (e.g. `2×75` / `2×100`), single-end reads, and long reads (PacBio/ONT) are not supported.
+- **Autosomal diploidy only (no `chrX`/`chrY` haploid ploidy model)**: Germline genotyping and depth-ratio filters assume diploid copy number (2n). `svx` does not currently model haploid male `chrX`/`chrY` ploidy or PAR/non-PAR sex-chromosome regions, so germline calls on `chrX`/`chrY` (especially in XY samples) may have biased genotypes or depth filters.
+- **`NM` tag required on BAM inputs**: Every mapped primary read in a BAM file must carry the standard SAM `NM` (edit distance) tag (written by `bwa mem`, `bwa-mem2`, `minimap2`, or `samtools calmd`). `svx` exits with an error if it detects a BAM without `NM` tags. For CRAM inputs (which omit redundant `NM` tags by specification), `svx` computes exact `NM` directly from `--reference`. `MQ` and `MC` tags are **not** required.
 
 ## Dependencies
 
@@ -10,13 +17,13 @@ It streams reads in overlapping genomic tiles, merges unambiguous overlapping re
 - **Rust toolchain** with Rust 2024 edition support (`rustc >= 1.85` and `cargo`).
 
 ### Runtime
-- **No external runtime libraries or binaries are required** to run `svx` itself — it compiles to a single self-contained binary using `noodles` for BAM/BGZF reading.
+- **No external runtime libraries or binaries are required** to run `svx` itself — it compiles to a single self-contained binary using `noodles` for BAM, CRAM, and BGZF reading.
 - **Input file requirements**:
-  - Coordinate-sorted, indexed BAM (`.bam` + `.bam.bai`). `MQ` / `MC` tags are **not** required.
-  - Reference FASTA with a `.fai` index (`.fa` + `.fa.fai`, e.g. created with `samtools faidx`).
+  - Coordinate-sorted, indexed **BAM** (`.bam` + `.bam.bai`) with `NM` tags on mapped reads, **or** indexed **CRAM** (`.cram` + `.cram.crai`). `MQ` / `MC` tags are **not** required.
+  - Reference FASTA with a `.fai` index (`.fa` + `.fa.fai`, e.g. created with `samtools faidx`), matching the reference used to align the BAM/CRAM.
 - **Optional external tools** (for compressing/indexing output VCFs or running benchmarks):
   - `bgzip` and `tabix` (from `htslib`) to compress and index output VCFs.
-  - `samtools` / `bcftools` for BAM/VCF preparation.
+  - `samtools` / `bcftools` for BAM/CRAM/VCF preparation.
   - `truvari` and `uv` (Python) for running the evaluation scripts in `scripts/`.
   - `curl` and `awk` only if rebuilding the built-in human MEI consensus FASTA via `scripts/fetch-mei-library.sh`.
 
@@ -37,13 +44,13 @@ Library statistics (median depth, insert-size median/sigma, and read length) are
 
 ## Usage Examples
 
-### 1. Whole-BAM germline SV calling
+### 1. Whole-BAM / Whole-CRAM germline SV calling
 
-Omit `--region` to process all contigs in the BAM that are present in the reference FASTA (empty contigs are skipped automatically via the BAM index):
+Omit `--region` to process all contigs with reads in the BAM/CRAM that are present in the reference FASTA (empty contigs are skipped automatically via the index). Interchromosomal translocations (`BND`) require whole-file mode so both partner chromosomes are scanned and reciprocally mate-verified:
 
 ```bash
 target/release/svx call \
-  --bam sample.bam \
+  --bam sample.cram \
   --reference GRCh38.fa \
   --sample SAMPLE \
   --threads 8 \
@@ -141,8 +148,8 @@ To regenerate or inspect the Dfam accessions used, see [`scripts/fetch-mei-libra
 
 | Option | Default | Description |
 |---|---:|---|
-| `--bam <PATH>` | *(required)* | Input coordinate-sorted, indexed BAM (tumor BAM in somatic mode) |
-| `--normal-bam <PATH>` | *(none)* | Optional matched normal BAM for tumor-normal somatic filtering (implies `--somatic`) |
+| `--bam <PATH>` | *(required)* | Input coordinate-sorted, indexed BAM (`.bai`) or CRAM (`.crai`) (tumor in somatic mode) |
+| `--normal-bam <PATH>` | *(none)* | Optional matched normal BAM or CRAM for tumor-normal somatic filtering (implies `--somatic`) |
 | `--reference <PATH>` | *(required)* | Indexed reference FASTA (`.fai` required) |
 | `--out <PATH>` | *(required)* | Output VCF path |
 | `--region <REGION>` | *(all contigs)* | Optional contig or 1-based interval (e.g. `chr20` or `chr20:30000000-35000000`) |

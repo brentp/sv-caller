@@ -46,6 +46,31 @@ pub struct CallParams {
 pub enum Kind {
     Del,
     Ins,
+    Dup,
+    Inv,
+    Bnd,
+}
+
+#[derive(Debug, Clone)]
+pub struct BndInfo {
+    /// Custom VCF record ID so `MATEID` matches the exact emitted partner record ID.
+    pub id: String,
+    /// Partner chromosome name.
+    pub mate_chrom: String,
+    /// Partner 1-based VCF breakpoint position.
+    pub mate_pos: i64,
+    /// `true` if reference to the left of `start` is retained (`t[...` / `t]...`);
+    /// `false` if reference to the right of `start` is retained (`[...t` / `]...t`).
+    pub left_side: bool,
+    /// `true` if the mate retains reference to the left of `mate_pos` (`]p]`),
+    /// `false` if the mate retains reference to the right of `mate_pos` (`[p[`).
+    pub mate_left: bool,
+    /// Partner record VCF ID.
+    pub mate_id: String,
+    /// Shared event ID linking both breakend records.
+    pub event_id: String,
+    /// Optional micro-insertion bases at the junction (oriented on this breakend's strand).
+    pub inserted: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +79,7 @@ pub struct Call {
     /// Reference `[start, end)` is replaced by `alt`; for an insertion `start == end`.
     pub start: i64,
     pub end: i64,
-    /// `None` for an imprecise call, known only by `svlen`.
+    /// `None` for an imprecise or symbolic call (`<DEL>`, `<INS>`, `<DUP>`, `<INV>`, `BND`).
     pub alt: Option<Vec<u8>>,
     pub svlen: i64,
     pub kind: Kind,
@@ -76,6 +101,10 @@ pub struct Call {
     pub filters: Vec<&'static str>,
     /// Allele, genotype and support come from local assembly.
     pub assembled: bool,
+    /// Breakpoints refined to single-base precision (e.g. via SA split reads on INV/DUP/BND).
+    pub precise_bp: bool,
+    /// Breakend partner metadata for `Kind::Bnd`.
+    pub bnd: Option<BndInfo>,
     /// Library family of a mobile-element insertion.
     pub family: Option<String>,
     /// A breakpoint lies in a tandem repeat of at least two copies (`in_repeat`).
@@ -109,6 +138,8 @@ impl Call {
             qual: 0.0,
             filters: Vec::new(),
             assembled: false,
+            precise_bp: false,
+            bnd: None,
             family: None,
             tr: false,
             joined: false,
@@ -117,7 +148,7 @@ impl Call {
     }
 
     pub fn precise(&self) -> bool {
-        self.alt.is_some()
+        self.alt.is_some() || self.precise_bp
     }
 }
 
@@ -495,21 +526,33 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
     };
     let noise = DepthNoise::new(ev);
     for c in calls.iter_mut() {
-        c.tr = in_repeat(fasta, contig, c.start, c.end);
+        c.tr = if c.kind == Kind::Bnd {
+            in_repeat(fasta, contig, c.start, c.start)
+        } else {
+            in_repeat(fasta, contig, c.start, c.end)
+        };
         if !c.assembled {
             // Reads must reach past any tandem repeat around the event to show which allele
             // they carry; inside one, the event's written position is arbitrary.
             let pad = 2_000;
-            let lo = (c.start - pad).max(0);
-            let window = fasta.fetch(contig, lo, c.end + pad);
-            let (a, _) = repeat_extent(&window, (c.start - lo) as usize, 100);
-            let (_, b) = repeat_extent(&window, ((c.end - lo) as usize).min(window.len()), 100);
-            let (from, to) = ((lo + a as i64).min(c.start), (lo + b as i64).max(c.end));
-            c.ref_reads = if to - from + 2 * p.anchor <= p.read_len {
-                spanning(ev, from, to, p.anchor, &c.frags)
+            if matches!(c.kind, Kind::Inv | Kind::Dup) || (c.kind == Kind::Del && c.end - c.start > 10_000) {
+                c.ref_reads = (spanning(ev, c.start, c.start, p.anchor, &c.frags)
+                    + spanning(ev, c.end, c.end, p.anchor, &c.frags))
+                    / 2;
+            } else if c.kind == Kind::Bnd {
+                c.ref_reads = spanning(ev, c.start, c.start, p.anchor, &c.frags);
             } else {
-                (spanning(ev, from, from, p.anchor, &c.frags) + spanning(ev, to, to, p.anchor, &c.frags)) / 2
-            };
+                let lo = (c.start - pad).max(0);
+                let window = fasta.fetch(contig, lo, c.end + pad);
+                let (a, _) = repeat_extent(&window, (c.start - lo) as usize, 100);
+                let (_, b) = repeat_extent(&window, ((c.end - lo) as usize).min(window.len()), 100);
+                let (from, to) = ((lo + a as i64).min(c.start), (lo + b as i64).max(c.end));
+                c.ref_reads = if to - from + 2 * p.anchor <= p.read_len {
+                    spanning(ev, from, to, p.anchor, &c.frags)
+                } else {
+                    (spanning(ev, from, from, p.anchor, &c.frags) + spanning(ev, to, to, p.anchor, &c.frags)) / 2
+                };
+            }
             let (gt, gq, qual) = if p.somatic {
                 genotype_somatic(c.frags.len() as u32, c.ref_reads)
             } else {
@@ -518,7 +561,9 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             (c.gt, c.gq, c.qual) = (gt, gq, qual);
         }
         let mut depth_limit = None;
-        if c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len {
+        if (c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len)
+            || (c.kind == Kind::Dup && c.svlen >= p.depth_test_min_len)
+        {
             let len = c.end - c.start;
             let flank = len.min(5_000);
             if let (Some(inside), Some(left), Some(right)) = (
@@ -528,13 +573,15 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             ) && left + right > 0.0
             {
                 c.depth_ratio = Some(inside / (0.5 * (left + right)));
-                depth_limit = noise.het_limit(len, flank);
+                if c.kind == Kind::Del {
+                    depth_limit = noise.het_limit(len, flank);
+                }
             }
         }
         if c.frags.len() < min_support {
             c.filters.push("LowSupport");
         }
-        if c.svlen.abs() < p.min_len {
+        if c.kind != Kind::Bnd && c.svlen.abs() < p.min_len {
             c.filters.push("Small");
         }
         if c.gt == (0, 0) {
@@ -557,8 +604,12 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
         }
         // Depth at a breakend far above the contig's median suggests reads from other copies
         // of the sequence, as Manta checks it (3 times the median by default). One breakend
-        // for an insertion, both for a deletion.
-        let breakends: &[i64] = if c.kind == Kind::Del { &[c.start, c.end] } else { &[c.start] };
+        // for an insertion/BND, both for DEL/DUP/INV.
+        let breakends: &[i64] = if matches!(c.kind, Kind::Del | Kind::Dup | Kind::Inv) {
+            &[c.start, c.end]
+        } else {
+            &[c.start]
+        };
         if breakends
             .iter()
             .any(|&b| ev.depth(b - BIN, b + BIN).is_some_and(|d| d > p.max_depth_factor * median))

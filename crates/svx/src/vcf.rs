@@ -12,9 +12,15 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         writeln!(out, "##contig=<ID={name},length={len}>")?;
     }
     for line in [
+        "##ALT=<ID=DEL,Description=\"Deletion\">",
+        "##ALT=<ID=INS,Description=\"Insertion\">",
+        "##ALT=<ID=DUP,Description=\"Tandem duplication\">",
+        "##ALT=<ID=INV,Description=\"Inversion\">",
         "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type of structural variant\">",
         "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"Net change in length\">",
         "##INFO=<ID=END,Number=1,Type=Integer,Description=\"Last reference base\">",
+        "##INFO=<ID=MATEID,Number=1,Type=String,Description=\"ID of mate breakend\">",
+        "##INFO=<ID=EVENT,Number=1,Type=String,Description=\"ID of event associated to breakend\">",
         "##INFO=<ID=IMPRECISE,Number=0,Type=Flag,Description=\"Breakpoints from pairs only\">",
         "##INFO=<ID=SUPPORT,Number=1,Type=Integer,Description=\"Supporting fragments\">",
         "##INFO=<ID=GAPR,Number=1,Type=Integer,Description=\"Fragments with the event as a CIGAR gap\">",
@@ -63,40 +69,67 @@ pub fn record(
     let svtype = match c.kind {
         Kind::Del => "DEL",
         Kind::Ins => "INS",
+        Kind::Dup => "DUP",
+        Kind::Inv => "INV",
+        Kind::Bnd => "BND",
+    };
+    let rec_id = match &c.bnd {
+        Some(b) if !b.id.is_empty() => b.id.clone(),
+        _ => format!("svx{id}"),
     };
     // Long replaced stretches are written symbolically: their sequence is no use to a reader
     // and would make the file enormous.
-    let precise = c.alt.as_ref().filter(|a| c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE);
-    let (pos, end, reference, alt) = match precise {
-        Some(alt) => {
-            let mut start = c.start;
-            let mut ref_seq = fasta.fetch(contig, c.start, c.end);
-            let mut alt = alt.clone();
-            while !ref_seq.is_empty() && !alt.is_empty() && ref_seq.last() == alt.last() {
-                ref_seq.pop();
-                alt.pop();
+    let precise = c
+        .alt
+        .as_ref()
+        .filter(|a| matches!(c.kind, Kind::Del | Kind::Ins) && c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE);
+    let (pos, end, reference, alt) = if let Some(bnd) = &c.bnd {
+        let p = c.start.max(1);
+        let anchor = fasta.fetch(contig, p - 1, p);
+        let ref_base = String::from_utf8_lossy(if anchor.is_empty() { b"N" } else { &anchor }).into_owned();
+        let br = if bnd.mate_left { ']' } else { '[' };
+        let ins = String::from_utf8_lossy(&bnd.inserted);
+        let alt = if bnd.left_side {
+            format!("{ref_base}{ins}{br}{}:{}{br}", bnd.mate_chrom, bnd.mate_pos.max(1))
+        } else {
+            format!("{br}{}:{}{br}{ins}{ref_base}", bnd.mate_chrom, bnd.mate_pos.max(1))
+        };
+        (p, p, ref_base, alt)
+    } else {
+        match precise {
+            Some(alt) => {
+                let mut start = c.start;
+                let mut ref_seq = fasta.fetch(contig, c.start, c.end);
+                let mut alt = alt.clone();
+                while !ref_seq.is_empty() && !alt.is_empty() && ref_seq.last() == alt.last() {
+                    ref_seq.pop();
+                    alt.pop();
+                }
+                let common = ref_seq.iter().zip(&alt).take_while(|(a, b)| a == b).count();
+                ref_seq.drain(..common);
+                alt.drain(..common);
+                start += common as i64;
+                let anchor = fasta.fetch(contig, start - 1, start);
+                let anchor = anchor.first().copied().unwrap_or(b'N');
+                let mut r = vec![anchor];
+                r.extend_from_slice(&ref_seq);
+                let mut a = vec![anchor];
+                a.extend_from_slice(&alt);
+                let end = start + ref_seq.len() as i64;
+                (start, end, String::from_utf8_lossy(&r).into_owned(), String::from_utf8_lossy(&a).into_owned())
             }
-            let common = ref_seq.iter().zip(&alt).take_while(|(a, b)| a == b).count();
-            ref_seq.drain(..common);
-            alt.drain(..common);
-            start += common as i64;
-            let anchor = fasta.fetch(contig, start - 1, start);
-            let anchor = anchor.first().copied().unwrap_or(b'N');
-            let mut r = vec![anchor];
-            r.extend_from_slice(&ref_seq);
-            let mut a = vec![anchor];
-            a.extend_from_slice(&alt);
-            let end = start + ref_seq.len() as i64;
-            (start, end, String::from_utf8_lossy(&r).into_owned(), String::from_utf8_lossy(&a).into_owned())
-        }
-        None => {
-            let anchor = fasta.fetch(contig, c.start - 1, c.start);
-            let anchor = String::from_utf8_lossy(&anchor).into_owned();
-            (c.start, c.end, anchor, format!("<{svtype}>"))
+            None => {
+                let p = c.start.max(1);
+                let anchor = fasta.fetch(contig, p - 1, p);
+                let anchor = String::from_utf8_lossy(if anchor.is_empty() { b"N" } else { &anchor }).into_owned();
+                (p, c.end.max(p), anchor, format!("<{svtype}>"))
+            }
         }
     };
     let filter = if c.filters.is_empty() { "PASS".to_owned() } else { c.filters.join(";") };
-    let mut info = if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
+    let mut info = if let Some(bnd) = &c.bnd {
+        format!("SVTYPE=BND;MATEID={};EVENT={}", bnd.mate_id, bnd.event_id)
+    } else if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
         format!("SVTYPE={svtype};END={end}")
     } else {
         format!("SVTYPE={svtype};SVLEN={};END={end}", c.svlen)
@@ -138,7 +171,7 @@ pub fn record(
     }
     writeln!(
         out,
-        "{contig}\t{pos}\tsvx{id}\t{reference}\t{alt}\t{:.1}\t{filter}\t{info}\tGT:GQ:AD\t{}/{}:{:.0}:{},{}",
+        "{contig}\t{pos}\t{rec_id}\t{reference}\t{alt}\t{:.1}\t{filter}\t{info}\tGT:GQ:AD\t{}/{}:{:.0}:{},{}",
         c.qual,
         c.gt.0,
         c.gt.1,
