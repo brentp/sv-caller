@@ -465,26 +465,11 @@ fn refine_cluster_bps(
     };
     let pile1 = best_clip_pile(clip_sites, lo1, hi1, c.left1, edge1, 2);
     let pile2 = best_clip_pile(clip_sites, lo2, hi2, c.left2, edge2, 2);
-    let mut extra_frags = Vec::new();
-    let mut sr = 0u32;
-    let bp1 = match &pile1 {
-        Some((n, p, fs)) => {
-            sr += *n as u32;
-            extra_frags.extend_from_slice(fs);
-            *p
-        }
-        None => edge1,
-    };
-    let bp2 = match &pile2 {
-        Some((n, p, fs)) => {
-            sr += *n as u32;
-            extra_frags.extend_from_slice(fs);
-            *p
-        }
-        None => edge2,
-    };
-    let precise = pile1.is_some() && pile2.is_some();
-    (bp1, bp2, precise, sr, extra_frags)
+    // When there is no SA split linking bp1 <-> bp2, refine breakend coordinates from local
+    // soft-clip piles without inflating fragment support / SR or marking the call PRECISE.
+    let bp1 = pile1.as_ref().map_or(edge1, |(_, p, _)| *p);
+    let bp2 = pile2.as_ref().map_or(edge2, |(_, p, _)| *p);
+    (bp1, bp2, false, 0, Vec::new())
 }
 
 /// Detect intrachromosomal inversions (`INV`) and large tandem duplications (`DUP`) on one contig.
@@ -681,7 +666,11 @@ pub fn call_intra(
                 continue;
             }
         } else {
-            let need_pe = if ic.both_orient { min_sr_sup } else { min_pe_only };
+            let need_pe = if ic.both_orient {
+                min_sr_sup.max(6)
+            } else {
+                min_pe_only.max(10)
+            };
             if ic.pe < need_pe {
                 continue;
             }
@@ -725,6 +714,20 @@ pub fn call_intra(
             let svlen = bp2 - bp1;
             if svlen < 500 || svlen > MAX_INTRA_SPAN {
                 continue;
+            }
+            // SA-only large DELs (`>= 1 kb`) with zero discordant pairs require clear local depth
+            // drop (< 0.85) so repeat/paralogous SA splits do not emit false deletions.
+            if svlen >= 1_000 {
+                let flank = svlen.min(5_000);
+                if let (Some(inside), Some(l), Some(r)) = (
+                    ev.depth(bp1, bp2),
+                    ev.depth(bp1 - flank, bp1),
+                    ev.depth(bp2, bp2 + flank),
+                ) && l + r > 0.0
+                    && inside / (0.5 * (l + r)) >= 0.85
+                {
+                    continue;
+                }
             }
             if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med, p.somatic)
                 || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med, p.somatic)
@@ -1642,10 +1645,10 @@ mod tests {
         ];
         clips.sort_unstable_by_key(|c| c.0);
         let (bp1, bp2, precise, sr, extra) = refine_cluster_bps(&clusters[0], &clips, reach);
-        assert!(precise);
+        assert!(!precise);
         assert_eq!((bp1, bp2), (10_000, 25_000));
-        assert_eq!(sr, 5);
-        assert_eq!(extra.len(), 5);
+        assert_eq!(sr, 0);
+        assert!(extra.is_empty());
 
         // 5 RF pairs supporting a tandem DUP [30_000, 50_000]
         let rf_pairs: Vec<(i64, i64, u64)> = (0..5)
@@ -1660,10 +1663,11 @@ mod tests {
             (50_000, true, 404),
         ];
         dclips.sort_unstable_by_key(|c| c.0);
-        let (db1, db2, dprec, dsr, _) = refine_cluster_bps(&dclusters[0], &dclips, reach);
-        assert!(dprec);
+        let (db1, db2, dprec, dsr, dextra) = refine_cluster_bps(&dclusters[0], &dclips, reach);
+        assert!(!dprec);
         assert_eq!((db1, db2), (30_000, 50_000));
-        assert_eq!(dsr, 4);
+        assert_eq!(dsr, 0);
+        assert!(dextra.is_empty());
     }
 
     #[test]

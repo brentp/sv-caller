@@ -3908,10 +3908,12 @@ fn verify_cluster(
                             };
                             let mut alt_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut sv_bwa_frags: FxHashSet<u64> = FxHashSet::default();
+                            let mut sv_bwa_hq_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut sv_clip_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_left_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
+                            let mut ref_junc_frags: FxHashSet<u64> = FxHashSet::default();
                             let mut pos_left = 0usize;
                             let mut pos_right = 0usize;
                             let mut pos_left_hq = 0usize;
@@ -3925,6 +3927,9 @@ fn verify_cluster(
                                     alt_frags.insert(r.frag);
                                     if r.bwa_clean_nm >= 4 {
                                         sv_bwa_frags.insert(r.frag);
+                                        if r.mismap <= 0.11 {
+                                            sv_bwa_hq_frags.insert(r.frag);
+                                        }
                                     }
                                     if r.has_sv_clip {
                                         sv_clip_frags.insert(r.frag);
@@ -3944,22 +3949,38 @@ fn verify_cluster(
                                     if (50..=2000).contains(&tl) {
                                         alt_tlens.push(tl);
                                     }
-                                } else if without > with + 1.0 {
-                                    // Best non-carrier haplotype (REF or SNP-only background) across the reference span.
-                                    let best_nc = non_carriers
-                                        .iter()
-                                        .copied()
-                                        .max_by(|&x, &y| l[x].total_cmp(&l[y]))
-                                        .unwrap_or(0);
-                                    let on_l = over_point(ri, best_nc, *rs) || over_point(ri, 0, *rs);
-                                    let on_r = over_point(ri, best_nc, *re) || over_point(ri, 0, *re);
-                                    if on_l || on_r {
-                                        ref_frags.insert(local_reads[ri].frag);
-                                        if on_l {
-                                            ref_left_frags.insert(local_reads[ri].frag);
+                                } else {
+                                    // Track non-alt reads that still align cleanly across the deletion junction
+                                    // on `haps[h]`, diagnosing direct-repeat / Alu-Alu junction homology collapse.
+                                    if cand.svlen <= -150 {
+                                        let (mh, dh, _) = placed[ri][h];
+                                        let rlen = local_reads[ri].seq.len() as i64;
+                                        let jat = *hs as i64;
+                                        if mh <= 2
+                                            && dh != i64::MIN
+                                            && dh <= jat - JUNCTION_ANCHOR
+                                            && dh + rlen >= jat + JUNCTION_ANCHOR
+                                        {
+                                            ref_junc_frags.insert(local_reads[ri].frag);
                                         }
-                                        if on_r {
-                                            ref_right_frags.insert(local_reads[ri].frag);
+                                    }
+                                    if without > with + 1.0 {
+                                        // Best non-carrier haplotype (REF or SNP-only background) across the reference span.
+                                        let best_nc = non_carriers
+                                            .iter()
+                                            .copied()
+                                            .max_by(|&x, &y| l[x].total_cmp(&l[y]))
+                                            .unwrap_or(0);
+                                        let on_l = over_point(ri, best_nc, *rs) || over_point(ri, 0, *rs);
+                                        let on_r = over_point(ri, best_nc, *re) || over_point(ri, 0, *re);
+                                        if on_l || on_r {
+                                            ref_frags.insert(local_reads[ri].frag);
+                                            if on_l {
+                                                ref_left_frags.insert(local_reads[ri].frag);
+                                            }
+                                            if on_r {
+                                                ref_right_frags.insert(local_reads[ri].frag);
+                                            }
                                         }
                                     }
                                 }
@@ -4105,6 +4126,51 @@ fn verify_cluster(
                                             .count();
                                         if hl >= 42 && hr >= 42 {
                                             call.filters.push("RepeatShift");
+                                        }
+                                    }
+                                    // Somatic assembled DEL (`>= 150 bp`) repeat/Alu-collapse screening:
+                                    // flag suspect collapses here, then enforce after PE and DEPTHR are
+                                    // attached so genuine deletions with PE >= 2 or DEPTHR < 0.72 are never lost.
+                                    if cfg.somatic
+                                        && call.filters.is_empty()
+                                        && cand.svlen <= -150
+                                    {
+                                        let ref_junc_collapse = ref_junc_frags.len() >= 3
+                                            && ref_junc_frags.len() * 2 >= alt_frags.len();
+                                        let no_hq_bwa = sv_bwa_hq_frags.len() < 2;
+                                        let mut tlen_unshifted = false;
+                                        if cand.svlen <= -180 && alt_tlens.len() >= 4 && cfg.insert_median > 0.0 {
+                                            alt_tlens.sort_unstable();
+                                            let med_tl = f64::from(alt_tlens[alt_tlens.len() / 2]);
+                                            let p75_tl = f64::from(alt_tlens[(alt_tlens.len() * 3) / 4]);
+                                            let del_len = (-cand.svlen) as f64;
+                                            if med_tl < cfg.insert_median + 20.0
+                                                && p75_tl < cfg.insert_median + 0.30 * del_len
+                                            {
+                                                tlen_unshifted = true;
+                                            }
+                                        }
+                                        let mut dr_hom = false;
+                                        if *rs >= 50
+                                            && *re + 50 <= ref_hap.len()
+                                            && (pos_left_hq == 0 || pos_right_hq == 0)
+                                        {
+                                            let hl = ref_hap[*rs - 50..*rs]
+                                                .iter()
+                                                .zip(&ref_hap[*re - 50..*re])
+                                                .filter(|(a, b)| a == b)
+                                                .count();
+                                            let hr = ref_hap[*rs..*rs + 50]
+                                                .iter()
+                                                .zip(&ref_hap[*re..*re + 50])
+                                                .filter(|(a, b)| a == b)
+                                                .count();
+                                            if hl >= 35 && hr >= 35 {
+                                                dr_hom = true;
+                                            }
+                                        }
+                                        if ref_junc_collapse || no_hq_bwa || tlen_unshifted || dr_hom {
+                                            call.del_collapse_suspect = true;
                                         }
                                     }
                                 }
@@ -5854,6 +5920,15 @@ fn run_region(
         // uncertainty), never when QUAL >= 30 (which only reflects 0/1-vs-1/1 zygosity ties).
         if c.gq < 18.0 && c.qual < 30.0 && !large_del_depth {
             c.filters.push("LowQual");
+        }
+        // Enforce somatic assembled DEL collapse guard only when unsupported by discordant pairs
+        // (`PE < 2`) and without a real coverage drop (`DEPTHR >= 0.72` or absent).
+        if c.filters.is_empty()
+            && c.del_collapse_suspect
+            && c.pairs < 2
+            && c.depth_ratio.is_none_or(|r| r >= 0.72)
+        {
+            c.filters.push("RepeatShift");
         }
     }
 

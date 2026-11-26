@@ -171,3 +171,30 @@ Measured on `COLO829T.panel.cram` (~107×) + `COLO829R.panel.cram` (~35×):
   - **100× synthetic multi-VAF somatic benchmark** (`.sv-harness/somatic100x/tumor_100x.bam` vs `normal_100x.bam` and `normal_30x.bam`, 90 somatic SVs across 5%/10%/20% VAF): **`71/90` strict (`78.9%`) / `74/90` location-aware (`82.2%`), `0` FP (`100.0%` precision)** on both 100× and 30× matched normals (see [`experiment-early-assembly.md`](experiment-early-assembly.md)).
 - **Sparse-contig library stats**: On sparse panel contigs (`1–19`), `sample_bam_stats` may sample empty windows and fall back to default insert-size parameters (`380 ± 165`) until a densely populated contig (`chr20`, `527 ± 119`) is reached. On full WGS BAMs/CRAMs, every contig auto-estimates its true insert distribution directly.
 - **Sex chromosomes**: COLO829 is a male donor (`X` is haploid in normal and hemizygous/rearranged in tumor). Somatic mode disables germline diploid depth-drop filters, so all 5 `chrX` `DMD` deletions (`truthset_64–68`) are called cleanly, though germline calling on `chrX`/`chrY` remains autosomal-diploid only.
+
+## 7. Full chr19 + chr20 Tumor-Only Benchmark & `v29` Precision Improvements
+
+Using the full repaired GRCh37 tumor BAM (`COLO829T_dedup.realigned.bam`, MD5 `feeec993550db2afb048c5823038eb3a`, 122.2 Mb across chr19 [`86.6×`] and chr20 [`124.6×`]) scored against the public GRCh37 long-read COLO829/COLO829BL truthsets from Zenodo `4716169` (`COLO829_COLO829BL.pacbio.pbsv.vcf` + `COLO829[BL].nanopore.sniffles.vcf` + `truthset_somaticSVs_COLO829.vcf`; Recall on `980` 2-tech `>=50 bp` Consensus events [`410 DEL`, `570 INS`], Precision on `2,667` `>=30 bp` Union events):
+
+### Structural Precision Improvements (`svx v28 -> v29`)
+
+1. **Assembled somatic `DEL >= 150 bp` Alu/direct-repeat collapse guard (`crates/svx/src/early.rs`, `call.rs`)**: Flags local-assembly somatic deletions with any of four homology-collapse signatures — non-alt/reference reads crossing the deletion junction cleanly (`ref_junc_frags >= 3 && 2 * ref_junc_frags >= alt_frags`), `< 2` `MAPQ >= 10` SV-supporting fragments, unshifted supporting-fragment `TLEN` (`med_tl < insert_median + 20 && p75_tl < insert_median + 0.30 * svlen` for `>= 180 bp`), or direct-repeat breakpoint homology (`>= 35/50` on both flanks with one-sided `MAPQ >= 20` read origin) — and filters them as `RepeatShift` **only when** `PE < 2` and `DEPTHR >= 0.72` (so genuine deletions with pair or depth support are never lost). Cuts chr19+chr20 tumor-only `DEL` FPs **`665 -> 171` (`-74.3%`)** at `-3/410` (`-0.7%`) DEL recall.
+2. **Eliminate phantom soft-clip inflation on pair-only `INV`/`DUP` and add `SA`-only `>= 1 kb` `DEL` depth check (`crates/svx/src/rearr.rs`)**: When `SA == 0`, `refine_cluster_bps` refines coordinates from local clip piles without adding unrelated soft-clips to `call.frags` / `SR` or marking the call `PRECISE`; pair-only `INV`s require `PE >= 6` (reciprocal) or `>= 10` (single-orientation); `SA`-only `DEL >= 1 kb` with `PE == 0` requires `DEPTHR < 0.85`. Cuts chr19+chr20 `INV` FPs **`63 -> 32` (`-49.2%`)** with `0` TP loss.
+3. **MEI alignment-length and bilateral support guard (`crates/svx/src/mei.rs`)**: Requires `aligned_max >= 40 bp` (or `>= 32 bp` with `>= 2` fragments per side), and for `SVA` (whose consensus carries a `(CCCTCT)n` hexamer/VNTR) requires `aligned_max >= 45 bp && min_side >= 2`. Cuts chr19+chr20 `MEI` FPs **`69 -> 26` (`-62.3%`)** with `0` TP loss (`29 -> 29` TPs; `100%` of `somatic100x` 5%–20% VAF Alu TPs retained).
+4. **Prototyped & rejected (`P4`: tighter symbolic `<INS>` clip/TSD/low-MQ thresholds)**: Adding `low_mq / total > 0.40` or `min_hq_side = 2` on overhang `<INS>` and `(pos_r - pos_l).abs() <= 40` on `disc_mate_ins_calls` dropped `15` real tandem-repeat Consensus INS TPs (`PE = 30–167`), so it was reverted.
+
+### Results on Full chr19 + chr20 (`122.2 Mb`, `>= 50 bp`, Tumor-Only vs Germline/Diploid)
+
+| Caller & Mode | Calls | Strict P | Strict R | Strict F1 | Loc-aware P | Loc-aware R | Loc-aware F1 | Loc FPs | Manta-only (Loc) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`svx v29 --somatic` (tumor-only)** | **1,320** | **40.2%** | **46.1%** | **43.0%** | **59.5%** | **65.7%** | **62.4%** | **535** | **25** |
+| `svx v28 --somatic` (tumor-only) | 1,892 | 28.4% | 46.4% | 35.2% | 41.8% | 66.0% | 51.2% | 1,101 | 26 |
+| `Manta 1.6.0 --tumorBam` (tumor-only) | 931 | 39.6% | 31.4% | 35.1% | 47.4% | 38.0% | 42.1% | 490 | — |
+| `svx` germline (repaired BAM) | 682 | 62.9% | 38.6% | 47.8% | 84.2% | 50.7% | 63.3% | 108 | 64 |
+| `Manta 1.6.0` diploid (repaired BAM) | 529 | 73.5% | 34.3% | 46.8% | 83.9% | 39.3% | 53.5% | 85 | — |
+
+All tumor-normal and synthetic somatic regression checks remained unchanged on `v29`: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% Prec)`**, `somatic100x` `tn100` **`74/90, 0 FP`**, and 15 Mb real NovaSeq null **`0 FP`**.
+
+### Open Avenues for Further Tumor-Only Precision Gains
+- **`INV` (`32` FPs) & `DUP` (`31` FPs)**: Remaining `DUP`/`INV` tumor-only calls are mostly tandem-repeat or segmental-duplication pair/SA clusters with flat copy-number depth (`DR ≈ 0.9–1.15`) or inverted-Alu micro-homology; checking breakend inverted-repeat homology and requiring reciprocal/copy-number support for low-AF non-SA `DUP`s in `TR` regions should further reduce these without hurting real somatic rearrangements.
+- **Symbolic `<INS>` (`~275` unconfirmed calls)**: Many high-AF `<INS>` calls appear to be real germline VNTR/MEI expansions absent from 2019-era CLR PacBio/Sniffles1 calls; evaluating against modern HiFi/ONT assemblies (e.g. PacBio Revio `2024Q4` COLO829/COLO829BL or GIAB HG002 v5.0q) will cleanly separate real insertions from true `<INS>` FPs.

@@ -117,6 +117,9 @@ pub struct Call {
     pub joined: bool,
     /// Matched-normal `(ref_reads, alt_reads)` support when `--normal-bam` is supplied.
     pub normal_ad: Option<(u32, u32)>,
+    /// Assembled somatic deletion flagged as a direct-repeat / homology collapse unless rescued by
+    /// discordant-pair support (`PE >= 2`) or a real depth drop (`DEPTHR < 0.72`).
+    pub del_collapse_suspect: bool,
 }
 
 impl Call {
@@ -150,6 +153,7 @@ impl Call {
             tr: false,
             joined: false,
             normal_ad: None,
+            del_collapse_suspect: false,
         }
     }
 

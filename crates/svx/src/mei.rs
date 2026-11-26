@@ -500,6 +500,22 @@ pub fn calls(
         if !two_sided {
             continue;
         }
+        let aligned_max = fam
+            .iter()
+            .filter_map(|m| m.hit.map(|h| h.aligned))
+            .max()
+            .unwrap_or(0);
+        let min_side = frags_r.len().min(frags_l.len());
+        // Reject short-clip random hits to consensus repeats (especially SVA hexamer/VNTR
+        // and 20-38 bp Alu clip fragments with only 1 stray clip on the opposite side).
+        let mei_len_ok = if win_fam == "SVA" {
+            aligned_max >= 45 && min_side >= 2
+        } else {
+            aligned_max >= 40 || (aligned_max >= 32 && min_side >= 2)
+        };
+        if !mei_len_ok {
+            continue;
+        }
         // Library coordinate of each aligned segment's insert end, extrapolated from its
         // alignment. On the forward strand the right junction is the low end of the insert
         // and the left junction the high end; on the reverse strand, the other way round.
