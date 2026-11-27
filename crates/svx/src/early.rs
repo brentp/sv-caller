@@ -3022,13 +3022,30 @@ fn stitch_overhangs(
             }
             let max_o = r.seq.len().min(l.seq.len()).saturating_sub(1);
             if max_o >= min_o {
-                let best_o = (min_o..=max_o).rev().find(|&o| {
-                    let end = &r.seq[r.seq.len() - o..];
-                    end == &l.seq[..o]
-                        && occurrences(local_ref, end) == 0
-                        && occurrences(&r.seq, end) == 1
-                        && occurrences(&l.seq, end) == 1
-                });
+                let best_o = (min_o..=max_o)
+                    .rev()
+                    .find(|&o| {
+                        let end = &r.seq[r.seq.len() - o..];
+                        end == &l.seq[..o]
+                            && occurrences(local_ref, end) == 0
+                            && occurrences(&r.seq, end) == 1
+                            && occurrences(&l.seq, end) == 1
+                    })
+                    .or_else(|| {
+                        // Tolerate a single mismatch in long (>= 18 bp) unique overlaps so a single
+                        // error base never prevents resolving an insertion's exact length.
+                        let min_mm = min_o.max(18);
+                        (min_mm..=max_o).rev().find(|&o| {
+                            let end = &r.seq[r.seq.len() - o..];
+                            let beg = &l.seq[..o];
+                            let mm = end.iter().zip(beg).filter(|(a, b)| a != b).count();
+                            mm <= 1
+                                && occurrences(local_ref, end) == 0
+                                && occurrences(local_ref, beg) == 0
+                                && occurrences(&r.seq, end) == 1
+                                && occurrences(&l.seq, beg) == 1
+                        })
+                    });
                 if let Some(o) = best_o {
                     let mut ins = Vec::new();
                     let (start, end);
@@ -3603,6 +3620,7 @@ fn verify_cluster(
     cfg: &EarlyConfig,
     est_median_depth: f64,
     costs: &[f64; 256],
+    mei_lib: Option<&mei::Library>,
     normal_models_out: &mut Vec<(CallModelKey, NormalModel)>,
 ) -> Vec<Call> {
     if candidates.is_empty() {
@@ -4369,14 +4387,6 @@ fn verify_cluster(
                     brk_frags.insert(r.frag);
                 }
                 let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, costs);
-                let (mut bg_m, mut bg_c) = (mr, cr);
-                for (bh, bidx) in bg_haps.iter().zip(&bg_idxs) {
-                    let (mb, _, cb) = ungapped_place(&r.seq, &r.qual, bh, bidx, costs);
-                    if cb < bg_c {
-                        bg_m = mb;
-                        bg_c = cb;
-                    }
-                }
                 let lhit = ungapped_place_junc(
                     &r.seq, &r.qual, &left_junc, &idx_l, &left_ref, lj, 0, true, costs,
                 );
@@ -4386,14 +4396,39 @@ fn verify_cluster(
                 // Require genuinely clipped / large-indel / unmapped / low-MAPQ BWA reads
                 // (`bwa_clean_nm == 255`) not already explained by reference or a spanning
                 // non-SV/<48bp assembled contig; assign each read exclusively to its better side.
-                let left_ok = r.bwa_clean_nm == 255
+                let left_cand = r.bwa_clean_nm == 255
                     && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| {
-                        el + 3 <= el_ref && cl + 4.0 < cl_ref && !(bg_m <= 3 && bg_c <= cl + 2.0)
+                        el + 3 <= el_ref && cl + 4.0 < cl_ref
                     });
-                let right_ok = r.bwa_clean_nm == 255
+                let right_cand = r.bwa_clean_nm == 255
                     && rhit.is_some_and(|(er, _, crr, er_ref, crr_ref)| {
-                        er + 3 <= er_ref && crr + 4.0 < crr_ref && !(bg_m <= 3 && bg_c <= crr + 2.0)
+                        er + 3 <= er_ref && crr + 4.0 < crr_ref
                     });
+                let (mut bg_m, mut bg_c) = (mr, cr);
+                if left_cand || right_cand {
+                    let min_cand_c = match (left_cand, right_cand) {
+                        (true, true) => lhit.unwrap().2.min(rhit.unwrap().2),
+                        (true, false) => lhit.unwrap().2,
+                        (false, true) => rhit.unwrap().2,
+                        (false, false) => unreachable!(),
+                    };
+                    if !(bg_m <= 3 && bg_c <= min_cand_c + 2.0) {
+                        for (bh, bidx) in bg_haps.iter().zip(&bg_idxs) {
+                            let (mb, _, cb) = ungapped_place(&r.seq, &r.qual, bh, bidx, costs);
+                            if cb < bg_c {
+                                bg_m = mb;
+                                bg_c = cb;
+                                if bg_m <= 3 && bg_c <= min_cand_c + 2.0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let left_ok = left_cand
+                    && lhit.is_some_and(|(_, _, cl, _, _)| !(bg_m <= 3 && bg_c <= cl + 2.0));
+                let right_ok = right_cand
+                    && rhit.is_some_and(|(_, _, crr, _, _)| !(bg_m <= 3 && bg_c <= crr + 2.0));
                 let mut is_alt = false;
                 let hq = r.mismap <= 0.011 && r.has_sv_clip; // MAPQ >= 20 with clip>=12 or indel>=30 or unmapped
                 if left_ok && (!right_ok || lhit.unwrap().2 <= rhit.unwrap().2) {
@@ -4484,10 +4519,20 @@ fn verify_cluster(
             if (sup.len() as f64) < min_brk_frac * (brk_n as f64) {
                 continue;
             }
-            let mut call = Call::new(tid, cand.start, cand.end, None, 0);
+            let (call_alt, call_len, call_fam) =
+                if let Some(lib) = mei_lib
+                    && let Some((fam, seq)) = mei::place_overhang_pair(&ohp.r_seq, &ohp.l_seq, lib)
+                {
+                    let len = seq.len() as i64;
+                    ((!cfg.mei_symbolic).then_some(seq), len, Some(fam))
+                } else {
+                    (None, 0, None)
+                };
+            let mut call = Call::new(tid, cand.start, cand.end, call_alt, call_len);
             call.kind = Kind::Ins;
             call.assembled = true;
             call.joined = true;
+            call.family = call_fam;
             call.split_reads = sup.len() as u32;
             call.frags = sup;
             call.ref_reads = if wide_pair {
@@ -4700,6 +4745,7 @@ fn process_chunk(
     contig_len: i64,
     cfg: &EarlyConfig,
     est_median_depth: f64,
+    mei_lib: Option<&mei::Library>,
     stats: &TileStats,
 ) -> std::io::Result<ChunkOut> {
     let fetch_lo = (chunk_start - TILE_PAD - 200).max(0);
@@ -5217,6 +5263,7 @@ fn process_chunk(
                     cfg,
                     est_median_depth,
                     &costs,
+                    mei_lib,
                     &mut chunk_normal_models,
                 ));
             }
@@ -5659,6 +5706,7 @@ fn run_region(
                         contig_len,
                         &cfg,
                         est_median_depth,
+                        mei_lib,
                         &stats,
                     );
                     results.lock().unwrap().push(res);
@@ -5970,6 +6018,8 @@ fn run_region(
             && c.filters.is_empty()
             && matches!(c.kind, Kind::Ins | Kind::Dup)
             && c.assembled
+            && !c.joined
+            && c.family.is_none()
             && c.gap_reads == 0
             && c.split_reads > 0
             && af >= 0.25
@@ -5997,9 +6047,17 @@ fn run_region(
         // Collapsed high-depth / low-MAPQ satellite guard: `MaxDepth` in `call::finish` only
         // checks MAPQ >= 20 depth, missing collapsed pericentromeric/satellite regions where
         // MAPQ < 20 reads inflate total depth or dominate alignment support.
-        let is_oh_ins = c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 && c.pairs == 0;
-        let is_split_ins =
-            c.kind == Kind::Ins && c.assembled && c.gap_reads == 0 && c.split_reads > 0 && c.alt.is_some();
+        let is_oh_ins = c.kind == Kind::Ins
+            && c.joined
+            && c.gap_reads == 0
+            && c.pairs == 0
+            && (c.alt.is_none() || c.family.is_some());
+        let is_split_ins = c.kind == Kind::Ins
+            && c.assembled
+            && !c.joined
+            && c.gap_reads == 0
+            && c.split_reads > 0
+            && c.alt.is_some();
         if c.filters.is_empty() && (is_oh_ins || is_split_ins) {
             let med = ev.median_depth();
             if med >= 4.0 {
@@ -6016,8 +6074,8 @@ fn run_region(
                 }
             }
         }
-        // Somatic AF floor for unknown-length overhang-only `<INS>`.
-        if cfg.somatic && c.filters.is_empty() && is_oh_ins && af < 0.10 {
+        // Somatic AF floor for unknown-length overhang-only `<INS>` (skip sequence-verified MEIs).
+        if cfg.somatic && c.filters.is_empty() && is_oh_ins && c.family.is_none() && af < 0.10 {
             c.filters.push("LowAlleleFraction");
         }
         if c.tr

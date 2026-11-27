@@ -276,3 +276,42 @@ To close the remaining `INV`/`DUP` and tumor-only `DEL` precision gaps without i
   - **Germline**: `INV` FPs dropped **`12 -> 4` (`-67%`)**, `DEL` unchanged (`95.4%`, `271/284`), `INS` gained **`+1` TP** (`347 -> 348`, `96.9%` P, `29.4%` R), overall **`96.3% P / 33.5% R / 49.7% F1`**.
   - **`--somatic` tumor-only**: `DEL` precision jumped **`86.9% -> 89.9%`** (`+3.0 pp`, `-11` FPs, `0` TP loss), `INV` dropped **`15 -> 4` (`-73%`)**, `DUP` dropped **`20 -> 9` (`-55%`)**, `INS` gained **`+2` TPs** (`376 -> 378`, `93.8%` P), overall `DEL+INS` Loc-aware **`92.1% P / 35.9% R / 51.7% F1`**.
 - **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90, 0 FP (100.0% P)`**.
+
+## 10. Overhang-Pair MEI Resolution, 1-Mismatch Stitching & Lazy `bg_haps` Scoring (`svx v31 -> v32`)
+
+To resolve unknown-length `<INS>` calls (`OhPair`) to exact sequence/length without overfitting or introducing fixed depth cutoffs (`15×` to `300×+` depth-invariant):
+
+### Structural Changes (`crates/svx/src/mei.rs`, `crates/svx/src/early.rs`)
+1. **Overhang-pair MEI resolution (`mei::place_overhang_pair`)**: In `verify_cluster`, when an opposing assembled overhang pair (`OhPair`) passes bilateral read-likelihood verification, align both overhangs (`r_seq`, `l_seq`) against the MEI consensus library (excluding variable-VNTR `SVA`). When both ends agree on family/strand (or one end aligns `>= 40 bp` and the opposite overhang carries the matching 3' poly-A/T tail) and reach the consensus 3' end with `>= 150 bp` span, upgrade the symbolic `<INS>` to a sequence-resolved MEI call (`SVLEN`, exact oriented sequence, `MEI=<family>`). Exempt sequence-verified interspersed `MEI_OhPair` calls (`c.joined && c.family.is_some()`) from the local tandem-duplication `FlatDepth` check (`!c.joined && c.family.is_none()`) and the unknown-length somatic `AF < 0.10` floor (`c.family.is_none()`), preserving low-VAF somatic MEIs (`5%–10%` VAF) while retaining the `MaxDepth` satellite guard.
+2. **1-mismatch tolerant overhang stitching (`stitch_overhangs`)**: When exact unique overlap fails for an opposing overhang pair, allow a single substitution mismatch (`mm <= 1`) across long (`>= 18 bp`) unique overlaps (`occurrences(local_ref, end/beg) == 0`), recovering exact inserted sequence when a single sequencing error sits in the overlap zone.
+3. **Lazy `bg_haps` evaluation in `verify_cluster`**: Evaluate `< 50 bp` background contigs (`bg_haps`) only on candidate `OhPair` alt reads (`r.bwa_clean_nm == 255` and beating reference on `left_junc`/`right_junc`) with early exit once `bg_m <= 3 && bg_c <= min_cand_c + 2.0`, eliminating ~95% of redundant alignments with mathematically identical results.
+
+### Prototyped & Reverted Ideas (Documented to Prevent Regressions)
+- **Tip-probe widening in `reenters_ref_small` (`15-mer` tip / `350 bp` window) & `±4 bp` banded `bg_haps` scoring**: Tested to eliminate the remaining `6` HG002 germline `sym_oh` FPs (`chr19:17450776`, `23265565`, `29391076`, `48290282`, `chr20:31887855`, `57391962`). Inspection showed all `6/6` are genuine `18–44 bp` sub-threshold expansions inside `50–120 bp` STRs/homopolymers where neither overhangs nor spanning `bg_haps` reach unique flanking sequence; both changes removed `0/6` HG002 `sym_oh` FPs while dropping `7` real COLO829 Consensus insertions (including `1,456 bp`, `431 bp`, and `222 bp` events), so both were reverted.
+
+### Cross-Dataset Validation (`svx v31` vs `svx v32` vs `Manta`)
+
+#### A. HG002 30× NovaSeq chr19 + chr20 (`123 Mb`, GRCh38 GIAB v5.0q official Truvari + `scripts/sv-funnel.py`, `1,790` truth SVs)
+
+| Caller & Mode | Strict TP | Strict FP | Strict P | Strict R | Strict F1 | Loc-aware TP | Loc-aware FP | Loc-aware P | Loc-aware R | Manta-only (Strict) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`svx v32` germline** | **503** | **40** | **92.1%** | **28.1%** | **43.1%** | **780** | **25** | **96.15%** | **43.6%** | **20** (vs **249** svx-only) |
+| `Manta 1.6.0` diploid | 274 | 25 | 91.0% | 15.3% | 26.3% | 361 | 12 | 96.12% | 20.2% | — |
+| `svx v32 --somatic` | 526 | 65 | 88.2% | 29.4% | 44.1% | 843 | 54 | 92.55% | 47.1% | — |
+
+- **`MEI_OhPair` impact on HG002**: Upgraded `20` germline (`22` `--somatic`) `<INS>` calls in GIAB BED to full-length sequence-resolved `Alu`/`MEI` records with **`0` FPs (`100.0%` precision)**, lifting `INS 300–999 nonTR` Strict recall by **`+52%` (`21 -> 32` of `101`)**. `svx v32` germline beats Manta diploid in **both Strict precision (`92.1%` vs `91.0%`) and Location-aware precision (`96.15%` vs `96.12%`)** at **`1.84×` Strict / `2.16×` Location-aware recall**.
+- **HG002 germline missed-event funnel (`1,790` truth SVs)**: `503` strict, `277` ins-location, `20` wrong-length, `70` wrong-type, `211` filtered (`LowSupport`: 107, `RepeatShift`: 44, `Small`: 23, `Unbridged`: 11, `MaxDepth`: 9, `FlatDepth`: 8, `LowQual`: 5, `LowAlleleFraction`: 3, `RefGenotype`: 1), `709` none.
+
+#### B. COLO829T Full chr19 + chr20 (`122.2 Mb`, 107× GRCh37, `--somatic` tumor-only; `999` LR Consensus [`413 DEL`, `586 INS`], `1,821` LR+Somatic Union, `±500 bp` 1-to-1 matching)
+
+| Caller | Scope | Calls | Strict P | Strict R | Strict F1 | Loc-aware P | Loc-aware R | Loc-aware F1 | Manta-only (Strict / Loc) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `svx v31 --somatic` | `DEL+INS` | 1,109 | 47.3% | 46.0% | 46.7% | 68.1% | 68.4% | 68.2% | — |
+| **`svx v32 --somatic`** | **`DEL+INS`** | **1,110** | **47.5%** | **46.2%** | **46.9%** | **68.0%** | **68.4%** | **68.2%** | **33 / 23** (vs **165 / 330** svx-only) |
+| `Manta 1.6.0 --tumorBam` | `DEL+INS` | 734 | 48.1% | 31.3% | 37.9% | 53.8% | 35.9% | 43.1% | — |
+| `svx v31 --somatic` | `ALL_SV` | 1,146 | 46.5% | 46.0% | 46.3% | 66.7% | 68.4% | 67.5% | — |
+| **`svx v32 --somatic`** | **`ALL_SV`** | **1,148** | **46.7%** | **46.2%** | **46.5%** | **66.6%** | **68.4%** | **67.4%** | — |
+| `Manta 1.6.0 --tumorBam` | `ALL_SV` | 852 | 46.8% | 33.0% | 38.7% | 51.8% | 37.6% | 43.6% | — |
+
+- **`MEI_OhPair` & stitching on COLO829**: `27/27 (100.0%)` Loc-aware and `25/27 (92.6%)` Strict precision on `MEI_OhPair`; `Assem_gap` grew `194 -> 200` (`190/200 = 95.0%` Loc-aware, `+2` Strict TPs, `0` lost TPs across both Strict and Loc-aware).
+- **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90 (82.2%), 0 FP (100.0% P)`** (`21.6s`).

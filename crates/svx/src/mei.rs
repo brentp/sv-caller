@@ -611,6 +611,89 @@ pub fn calls(
     out
 }
 
+/// Place an assembled opposing overhang pair (`r_seq` at the left junction, `l_seq` at the right
+/// junction) onto the built-in/custom MEI consensus library to recover the exact mobile-element
+/// family and full inserted sequence for fixed-length families (`Alu`, `L1`, `HERVK`, etc.; skips
+/// variable-VNTR `SVA`). Returns `(entry_name, oriented_insert_seq)`.
+pub fn place_overhang_pair(
+    r_seq: &[u8],
+    l_seq: &[u8],
+    lib: &Library,
+) -> Option<(String, Vec<u8>)> {
+    let hr = align(r_seq, lib);
+    let hl = align(l_seq, lib);
+    let tr = tail_strand(r_seq, true);
+    let tl = tail_strand(l_seq, false);
+
+    // Choose winning family/entry/strand requiring >= 40 bp aligned on at least one overhang and
+    // bilateral agreement (either both align to the same family+strand, or one aligns and the
+    // opposite overhang carries the matching 3' poly-A/T tail).
+    let (entry, rev, low_opt, high_opt, tail3) = match (hr, hl) {
+        (Some(a), Some(b)) => {
+            let fam_a = family_of(&lib.entries[a.entry].0);
+            let fam_b = family_of(&lib.entries[b.entry].0);
+            if a.rev != b.rev
+                || fam_a != fam_b
+                || fam_a == "SVA"
+                || a.aligned.max(b.aligned) < 40
+                || (fam_a == "L1" && a.entry != b.entry)
+            {
+                return None;
+            }
+            let win_entry = if a.aligned >= b.aligned { a.entry } else { b.entry };
+            let r_is_low = !a.rev;
+            let (low, high) = if r_is_low {
+                (a.la - a.qa as i64, b.la + l_seq.len() as i64 - b.qa as i64)
+            } else {
+                (b.la - b.qa as i64, a.la + r_seq.len() as i64 - a.qa as i64)
+            };
+            let t3 = if a.rev { tr == Some(true) } else { tl == Some(false) };
+            (win_entry, a.rev, Some(low), Some(high), t3)
+        }
+        (Some(a), None) => {
+            let fam_a = family_of(&lib.entries[a.entry].0);
+            if fam_a == "SVA" || a.aligned < 40 || tl != Some(a.rev) || a.rev {
+                // Only right overhang aligned -> must be sense (`rev == false`) so left overhang
+                // carries the 3' poly-A tail (`tl == Some(false)`).
+                return None;
+            }
+            (a.entry, false, Some(a.la - a.qa as i64), None, true)
+        }
+        (None, Some(b)) => {
+            let fam_b = family_of(&lib.entries[b.entry].0);
+            if fam_b == "SVA" || b.aligned < 40 || tr != Some(b.rev) || !b.rev {
+                // Only left overhang aligned -> must be antisense (`rev == true`) so right
+                // overhang carries the 3' poly-T tail (`tr == Some(true)`).
+                return None;
+            }
+            (b.entry, true, Some(b.la - b.qa as i64), None, true)
+        }
+        (None, None) => return None,
+    };
+
+    let lib_seq = &lib.entries[entry].1;
+    let lib_len = lib_seq.len() as i64;
+    let a = low_opt?.clamp(0, lib_len);
+    let b = high_opt.unwrap_or(lib_len).clamp(0, lib_len);
+    let consensus_end = poly_a_end(lib_seq);
+    let fam = family_of(&lib.entries[entry].0);
+    let three_prime = if !consensus_end {
+        fam != "L1" && high_opt.is_some()
+    } else if high_opt.is_none() {
+        tail3
+    } else {
+        tail3 || b >= lib_len - TAIL_RUN as i64
+    };
+    if !three_prime || b - a < MIN_LENGTH {
+        return None;
+    }
+    let mut seq = lib_seq[a as usize..b as usize].to_vec();
+    if rev {
+        seq = revcomp(&seq);
+    }
+    Some((lib.entries[entry].0.clone(), seq))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +749,41 @@ mod tests {
     fn only_a_poly_a_end_is_a_three_prime_end() {
         assert!(poly_a_end(b"GGCCGTGCAAAAAAAAAAAAAAAAAAAAAAAAA"));
         assert!(!poly_a_end(b"AAAAAAAAAAGCGCGCGCGCGTT"));
+    }
+
+    #[test]
+    fn place_overhang_pair_resolves_sense_and_antisense_mei() {
+        let mut cons = random(280, 42);
+        cons.extend_from_slice(&[b'A'; 25]);
+        let lib = lib_of(&cons);
+
+        // Sense insert of cons[20..]: both overhangs align.
+        let ins_fwd = &cons[20..];
+        let (fam, seq) =
+            place_overhang_pair(&ins_fwd[..80], &ins_fwd[ins_fwd.len() - 80..], &lib)
+                .expect("sense two-sided");
+        assert_eq!(fam, "test");
+        assert_eq!(seq.len(), ins_fwd.len());
+        assert_eq!(seq, ins_fwd);
+
+        // Sense insert with poly-A only on left overhang (too short to align directly).
+        let (_, seq_tail) =
+            place_overhang_pair(&ins_fwd[..80], b"AAAAAAAAAAAAAAAA", &lib)
+                .expect("sense tail-only");
+        assert_eq!(seq_tail, ins_fwd);
+
+        // Antisense insert of revcomp(cons[20..]): both overhangs align.
+        let ins_rc = revcomp(ins_fwd);
+        let (_, seq_rc) =
+            place_overhang_pair(&ins_rc[..80], &ins_rc[ins_rc.len() - 80..], &lib)
+                .expect("antisense two-sided");
+        assert_eq!(seq_rc.len(), ins_rc.len());
+        assert_eq!(seq_rc, ins_rc);
+
+        // Antisense insert with poly-T only on right overhang (too short to align directly).
+        let (_, seq_rc_tail) =
+            place_overhang_pair(b"TTTTTTTTTTTTTTTT", &ins_rc[ins_rc.len() - 80..], &lib)
+                .expect("antisense tail-only");
+        assert_eq!(seq_rc_tail, ins_rc);
     }
 }
