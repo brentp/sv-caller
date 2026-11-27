@@ -197,4 +197,59 @@ All tumor-normal and synthetic somatic regression checks remained unchanged on `
 
 ### Open Avenues for Further Tumor-Only Precision Gains
 - **`INV` (`32` FPs) & `DUP` (`31` FPs)**: Remaining `DUP`/`INV` tumor-only calls are mostly tandem-repeat or segmental-duplication pair/SA clusters with flat copy-number depth (`DR ≈ 0.9–1.15`) or inverted-Alu micro-homology; checking breakend inverted-repeat homology and requiring reciprocal/copy-number support for low-AF non-SA `DUP`s in `TR` regions should further reduce these without hurting real somatic rearrangements.
-- **Symbolic `<INS>` (`~275` unconfirmed calls)**: Many high-AF `<INS>` calls appear to be real germline VNTR/MEI expansions absent from 2019-era CLR PacBio/Sniffles1 calls; evaluating against modern HiFi/ONT assemblies (e.g. PacBio Revio `2024Q4` COLO829/COLO829BL or GIAB HG002 v5.0q) will cleanly separate real insertions from true `<INS>` FPs.
+- **Symbolic `<INS>` in tandem repeats (`10–49 bp` small indels)**: On HG002 GIAB v5.0q, `6/6` germline `sym_oh` FPs and `10/17` `--somatic` `sym_oh` FPs are genuine `10–49 bp` tandem-repeat insertions where `reenters_ref_small` cannot use unique 18-mers inside the repeat array; a tandem-repeat-aware phased length check (without blindly filtering heterozygous alleles via raw spanning CIGARs) could further close the last precision gap to Manta without sacrificing `3.4×` higher recall.
+
+## 8. Insertion Precision Improvements (`svx v29 -> v30`)
+
+To close the insertion (`INS`) precision gap to Manta without overfitting to COLO829 or regressing HG002 germline accuracy, all ideas were evaluated jointly across four independent benchmarks: **HG002 30× NovaSeq GRCh38 chr19+chr20** (germline & `--somatic`, GIAB v5.0q gold-standard truth: `1,846 >=50 bp` [`661 DEL`, `1,185 INS`]), **COLO829T 107× HiSeq X Ten GRCh37 chr19+chr20** (`122.2 Mb`, `--somatic` tumor-only), **`somatic100x`** (`5%/10%/20%` VAF T/N), and the **COLO829 5.70 Mb tumor-normal panel**.
+
+### Structural Insertion Precision Improvements (`crates/svx/src/early.rs`)
+
+1. **Paired-end inward-anchor confirmation for `>= 250 bp` MEIs**: Any genuine Alu (`~300 bp`), L1, or SVA insertion generates inward-facing interchromosomal or unmapped discordant mate anchors (`mate_tid != tid`) within `±500 bp` of the insertion site (including every `5%` VAF somatic Alu in `somatic100x`, min `7` anchors; every HG002 MEI TP, min `11`; every COLO829 LR_TP MEI, min `43`). Requiring `>= (0.06 * med).round().clamp(5, 7)` inward interchromosomal/unmapped mate fragments cuts COLO829 `MEI` FPs **`26 -> 9` (`-65%`, `52.7% -> 75.7%` prec)** and lifts HG002 germline `MEI` precision **`96.9% -> 100.0%` (`31/31`, `0` FP)** with zero TP loss on HG002 or `somatic100x`.
+2. **Foreign-island / decoy-exon geometry guard, interchromosomal/unmapped anchor coherence, and local-reference clip guard in `disc_mate_ins_calls` (`sym_PE`)**:
+   - **Foreign-island guard**: Reads from a remote retrocopy exon, dispersed repeat copy, or missing decoy contig map only to a short `[pos_l, pos_r]` island (`pos_r - pos_l > 25 bp`), producing a tight left-clip pile at `pos_l` and right-clip pile at `pos_r` where reads are trapped inside `[pos_l, pos_r]` (often double-clipped) rather than anchoring in the left (`< pos_l - 10`) and right (`> pos_r + 10`) flanks. Rejecting sites where `< 20%` of both clip piles extend past the opposite boundary (and `dbl_f >= 0.30 || !in_repeat`) eliminates high-support (`SR = 50–179, PE = 30–140`) foreign-island artifacts with zero TP loss.
+   - **Anchor coherence & depth scaling**: Require `>= 50%` of each discordant anchor cluster to be interchromosomal or unmapped (rejecting same-chrom `|tlen| > 5 kb` DEL/DUP/INV artifacts while preserving real MEIs on Alu-rich chromosomes like `chr19`), and scale somatic `min_side = ((0.08 * med).round()).max(6)` (germline unchanged at `0.28 * med`).
+   - **Local-reference clip guard**: Reject `disc_mate_ins_calls` piles where `>= 60%` of 12-bp junction-adjacent clip probes match local reference within `±200 bp` (small tandem-repeat indels miscalled as `<INS>`).
+   - Together, these lift `sym_PE` precision from **`31.6% -> 66.7%` (`52 -> 10` FPs, `-81%`)** on COLO829, **`89.5% -> 100.0%` (`17/17`, `0` FP)** on HG002 germline, and **`80.0% -> 95.0%` (`5 -> 1` FP)** on HG002 `--somatic`.
+3. **Collapsed total-depth (`MAPQ>=20 + MAPQ<20`) & low-MAPQ satellite guard on `OhPair` and `Assem_split`**: `call::finish`'s `MaxDepth` checks only `MAPQ >= 20` depth, missing pericentromeric/satellite collapses where `MAPQ < 20` reads inflate total depth `4×–15×`. Filtering `OhPair` and `Assem_split` `<INS>` calls when `(mq20_d + low_d) > 3.5 * med || low_d / (mq20_d + low_d) > 0.60` removes ~`60` pericentromeric/satellite FPs on COLO829 with zero HG002 germline TP loss.
+4. **Somatic `OhPair` `AF >= 0.10` floor, non-TR foreign-island guard & `diff > 10` deletion-overhang check**: Requiring `AF >= 0.10` on unknown-length overhang-only `<INS>` in `--somatic` mode (all `somatic100x` 5%–20% VAF `sym_oh` TPs have `AF >= 0.11`; germline already requires `AF >= 0.25`), adding the non-TR foreign-island check, and tightening the `10 < diff <= 20` opposite-flank deletion check improves COLO829 `sym_oh` precision **`53.7% -> 61.1%` (`181 -> 130` FPs, `-28%`)**.
+5. **Non-TR somatic `FlatDepth` guard on `Assem_split` (`cand.dup_span >= 300 bp`, `AF >= 0.25`)**: Extends the existing germline copy-number depth check (`DR < 1.15` somatic / `1.20` germline) to non-TR somatic split-overhang duplications, lifting HG002 `--somatic` `Assem_split` precision **`90.7% -> 95.1%` (`39/39` TPs, zero TP loss)** and COLO829 `Assem_split` **`66.7% -> 71.8%`**.
+
+### Prototyped & Rejected / Refined Ideas (Documented to Prevent Regressions)
+- **Raw spanning-read small-CIGAR (`8–47 bp`) filter on `OhPair`**: Rejected — killed `16` real heterozygous VNTR insertions on COLO829 where one allele carries a small `+15 bp` TR expansion and the other carries a `+150 bp` SV expansion.
+- **Hard `mean_q >= 15–18` clip filter in `disc_mate_ins_calls`**: Rejected — Illumina NovaSeq poly-A/T tails systematically carry low base qualities, dropping `1–5` real HG002 germline MEI/insertion TPs.
+- **Hard per-anchor `mate_tid != tid` filter in `disc_mate_ins_calls`**: Refined to `>= 50%` interchromosomal/unmapped per side — on Alu-dense `chr19`/`chr20`, a minority (`10–15%`) of real Alu insertion mates align to other Alus on the same chromosome.
+- **Chromosome-median `oh_cov` scaling and `brk_n`-scaled `OhPair` `min_side`/`min_brk_frac`**: Rejected — GC-rich `30×` regions on `107×` `chr19` fail global `oh_cov`, and `brk_n` counts fragments over a `250–600 bp` window (`3×–5×` true depth), causing `27` lost COLO829 Consensus INS TPs; true breakpoint `AF = alt / (alt + ref_reads)` avoided this completely.
+
+### Cross-Dataset Validation (`svx v29` vs `svx v30` vs `Manta`)
+
+#### A. COLO829T Full chr19 + chr20 (`122.2 Mb`, 107× GRCh37, `--somatic` tumor-only; Recall on `977` Consensus `>=50 bp` [`446 DEL`, `531 INS`], Precision on Union `>=30 bp`)
+
+| Caller | Scope | Calls | Strict P | Strict R | Strict F1 | Loc-aware P | Loc-aware R | Loc-aware F1 | Manta-only (Loc) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `svx v29 --somatic` | `DEL+INS` | 1,252 | 44.6% | 48.9% | 46.7% | 65.3% | 67.9% | 66.5% | 26 |
+| **`svx v30 --somatic`** | **`DEL+INS`** | **1,125** | **49.6%** | **48.9%** | **49.3%** | **71.5%** | **67.7%** | **69.5%** | **28** |
+| `Manta 1.6.0 --tumorBam` | `DEL+INS` | 734 | 51.5% | 34.3% | 41.2% | 56.3% | 38.0% | 45.3% | — |
+| `svx v29 --somatic` | `INS` only | 761 | 29.4% | 33.1% | 31.2% | 63.3% | 68.0% | 65.6% | 4 |
+| **`svx v30 --somatic`** | **`INS` only** | **634** | **35.2%** | **33.1%** | **34.1%** | **74.0%** | **67.6%** | **70.6%** | **6** |
+| `Manta 1.6.0 --tumorBam` | `INS` only | 161 | 75.2% | 19.2% | 30.6% | 96.9% | 26.0% | 41.0% | — |
+
+- Across **ALL SV types (`DEL+INS+DUP+INV`)**: `svx v30` achieves **`47.1%` Strict P / `67.8%` Loc-aware P (`384` FPs)** vs `svx v29`'s `42.7% / 62.2%` (`499` FPs) and Manta `--tumorBam`'s `46.5% / 50.6%` (`421` FPs). On `INS`, `svx v30` finds **`227` insertions missed by Manta** vs only **`6` Manta-only insertions**.
+- **COLO829 `INS` subtype precision (`v29 -> v30`)**: `Assem_gap` `97.4% -> 97.4%` (`189/194`), `Assem_split` `66.7% -> 71.8%` (`28/39`), `MEI` `52.7% -> 75.7%` (`28/37`), `sym_PE` `31.6% -> 66.7%` (`20/30`), `sym_oh` `53.7% -> 61.1%` (`204/334`).
+- **COLO829 `v30` missed-event funnel (`531` Consensus INS)**: `359` Found (`67.6%`), `22` Filtered (`Small`: 8, `LowSupport/RefGenotype`: 8, `MaxDepth`: 2, other: 4), `6` WrongType, `144` Nothing.
+
+#### B. HG002 30× NovaSeq chr19 + chr20 (`123 Mb`, GRCh38 GIAB v5.0q confident BED: `1,846 >=50 bp` [`661 DEL`, `1,185 INS`], 1-to-1 matching)
+
+| Caller & Mode | Scope | Calls | Strict P | Strict R | Strict F1 | Loc-aware P | Loc-aware R | Loc-aware F1 | Manta-only (Loc) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `svx v29` germline | `DEL+INS` | 645 | 71.2% | 24.9% | 36.9% | 95.8% | 33.5% | 49.6% | 29 |
+| **`svx v30` germline** | **`DEL+INS`** | **642** | **71.5%** | **24.9%** | **36.9%** | **96.3%** | **33.5%** | **49.7%** | **29** |
+| `Manta 1.6.0` diploid | `DEL+INS` | 293 | 82.6% | 13.1% | 22.6% | 94.2% | 15.0% | 25.8% | — |
+| `svx v29` germline | `INS` only | 361 | 52.1% | 15.9% | 24.3% | 96.1% | 29.3% | 44.9% | 13 |
+| **`svx v30` germline** | **`INS` only** | **358** | **52.5%** | **15.9%** | **24.4%** | **96.9%** | **29.3%** | **45.0%** | **13** |
+| `svx v29 --somatic` | `INS` only | 410 | 47.3% | 16.4% | 24.3% | 92.2% | 31.9% | 47.4% | 11 |
+| **`svx v30 --somatic`** | **`INS` only** | **401** | **48.4%** | **16.4%** | **24.5%** | **93.8%** | **31.7%** | **47.4%** | **11** |
+| `Manta 1.6.0` diploid | `INS` only | 102 | 65.7% | 5.7% | 10.4% | 99.0% | 8.5% | 15.7% | — |
+
+- **Zero germline regression**: `svx v30` germline preserves `100.0%` of `v29` recall (`618/618` overall, `347/347` INS, `271/271` DEL) while raising INS precision to **`96.9%`** (`MEI` `100.0%`, `sym_PE` `100.0%`) and overall precision to **`96.3%`** — outperforming Manta diploid in both precision (`96.3%` vs `94.2%`) and recall (`33.5%` vs `15.0%`; `371` svx-only TPs vs `29` Manta-only).
+- **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90, 0 FP (100.0% P)`**.

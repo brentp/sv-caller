@@ -3241,12 +3241,24 @@ fn stitch_overhangs(
                 if !is_local && !is_wide_tr {
                     continue;
                 }
-                // Guard against a deletion (> 20 bp gap) whose overhangs actually match the
-                // opposite reference flank.
+                // Guard against a deletion gap whose overhangs actually match the
+                // opposite reference flank (without matching their own flank, to stay TR-safe).
                 if diff > 20 {
                     let r_probe = &r.seq[..25.min(r.seq.len())];
                     let l_probe = &l.seq[l.seq.len().saturating_sub(25)..];
                     if matches_ref_near(r_probe, l.brk) || matches_ref_near(l_probe, r.brk) {
+                        continue;
+                    }
+                } else if diff > 10 {
+                    let r_probe = &r.seq[..18.min(r.seq.len())];
+                    let l_probe = &l.seq[l.seq.len().saturating_sub(18)..];
+                    let r_at_l = r_probe.len() == 18
+                        && matches_ref_near(r_probe, l.brk)
+                        && !matches_ref_near(r_probe, r.brk);
+                    let l_at_r = l_probe.len() == 18
+                        && matches_ref_near(l_probe, r.brk)
+                        && !matches_ref_near(l_probe, l.brk);
+                    if r_at_l || l_at_r {
                         continue;
                     }
                 }
@@ -4328,6 +4340,10 @@ fn verify_cluster(
             let mut right_frags = FxHashSet::default();
             let mut left_hq = FxHashSet::default();
             let mut right_hq = FxHashSet::default();
+            let mut left_ext_n = 0usize;
+            let mut right_ext_n = 0usize;
+            let mut left_alt_n = 0usize;
+            let mut right_alt_n = 0usize;
             let mut ref_frags = FxHashSet::default();
             let mut ref_l_frags = FxHashSet::default();
             let mut ref_r_frags = FxHashSet::default();
@@ -4385,11 +4401,19 @@ fn verify_cluster(
                     if hq {
                         left_hq.insert(r.frag);
                     }
+                    left_alt_n += 1;
+                    if r.pos < ohp.l_brk - 10 {
+                        left_ext_n += 1;
+                    }
                     is_alt = true;
                 } else if right_ok {
                     right_frags.insert(r.frag);
                     if hq {
                         right_hq.insert(r.frag);
+                    }
+                    right_alt_n += 1;
+                    if r.ref_end > ohp.r_brk + 10 {
+                        right_ext_n += 1;
                     }
                     is_alt = true;
                 }
@@ -4427,6 +4451,11 @@ fn verify_cluster(
                     }
                 }
             }
+            let brk_n = if wide_pair {
+                (brk_l_frags.len() + brk_r_frags.len() + 1) / 2
+            } else {
+                brk_frags.len()
+            };
             let min_side =
                 ((0.5 * cfg.min_support_fraction * est_median_depth).floor() as usize).max(2);
             if left_frags.len() < min_side
@@ -4436,13 +4465,21 @@ fn verify_cluster(
             {
                 continue;
             }
+            // Foreign-island / decoy-exon geometry guard outside tandem repeats: when left-clip
+            // sits strictly upstream of right-clip (`r_brk - l_brk > 25`), real non-TR insertions
+            // anchor in the left and right flanks outside `[l_brk, r_brk]`.
+            if ohp.r_brk - ohp.l_brk > 25 && left_alt_n > 0 && right_alt_n > 0 {
+                let l_ext_f = left_ext_n as f64 / left_alt_n as f64;
+                let r_ext_f = right_ext_n as f64 / right_alt_n as f64;
+                if l_ext_f < 0.20
+                    && r_ext_f < 0.20
+                    && !call::in_repeat(fasta, contig_name, ohp.l_brk, ohp.r_brk)
+                {
+                    continue;
+                }
+            }
             let mut sup = left_frags;
             sup.extend(right_frags);
-            let brk_n = if wide_pair {
-                (brk_l_frags.len() + brk_r_frags.len() + 1) / 2
-            } else {
-                brk_frags.len()
-            };
             let min_brk_frac = (cfg.min_allele_fraction * 0.5).clamp(0.015, 0.125);
             if (sup.len() as f64) < min_brk_frac * (brk_n as f64) {
                 continue;
@@ -4608,6 +4645,17 @@ struct InsAnchor {
     frag: u64,
 }
 
+#[derive(Clone, Copy)]
+struct InsClipSite {
+    pos: i64,
+    ref_start: i64,
+    ref_end: i64,
+    is_right: bool,
+    has_other_clip: bool,
+    frag: u64,
+    probe: [u8; 12],
+}
+
 struct ChunkOut {
     calls: Vec<Call>,
     normal_models: Vec<(CallModelKey, NormalModel)>,
@@ -4615,6 +4663,7 @@ struct ChunkOut {
     low_mq_depth_bins: Vec<(usize, u32)>,
     clips: Vec<ScanClip>,
     clip_sites: Vec<(i64, bool, u64)>,
+    ins_clips: Vec<InsClipSite>,
     ins_anchors: Vec<InsAnchor>,
     spans: Vec<ScanSpan>,
     /// Potential discordant inward-left reads (left_end, mate_pos, tlen, frag) to verify mate MAPQ >= 20.
@@ -4664,6 +4713,7 @@ fn process_chunk(
     let mut low_mq_depth_bins: FxHashMap<usize, u32> = FxHashMap::default();
     let mut chunk_clips: Vec<ScanClip> = Vec::new();
     let mut chunk_clip_sites: Vec<(i64, bool, u64)> = Vec::new();
+    let mut chunk_ins_clips: Vec<InsClipSite> = Vec::new();
     let mut chunk_ins_anchors: Vec<InsAnchor> = Vec::new();
     let mut chunk_spans: Vec<ScanSpan> = Vec::new();
     let mut disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
@@ -4819,25 +4869,58 @@ fn process_chunk(
                 chunk_spans.push(ScanSpan { start: pos, end: ref_end, frag });
                 // Collect >=20 bp end soft clips (plus >=12 bp poly-A/T tail clips) for built-in MEI calling.
                 let non_h: Vec<(u8, u32)> = ops.iter().copied().filter(|&(op, _)| op != b'H').collect();
-                if let Some(&(b'S', len)) = non_h.first()
-                    && len >= 12
-                    && let Some(cseq) = seq.get(..len as usize)
+                let l_clip_len = match non_h.first() {
+                    Some(&(b'S', l)) => l,
+                    _ => 0,
+                };
+                let r_clip_len = if non_h.len() > 1 {
+                    match non_h.last() {
+                        Some(&(b'S', l)) => l,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if l_clip_len >= 12
+                    && let Some(cseq) = seq.get(..l_clip_len as usize)
                 {
                     chunk_clip_sites.push((pos, false, frag));
+                    if cseq.len() >= 12 {
+                        let mut probe = [0u8; 12];
+                        probe.copy_from_slice(&cseq[cseq.len() - 12..]);
+                        chunk_ins_clips.push(InsClipSite {
+                            pos,
+                            ref_start: pos,
+                            ref_end,
+                            is_right: false,
+                            has_other_clip: r_clip_len >= 10,
+                            frag,
+                            probe,
+                        });
+                    }
                     let is_tail = cseq.iter().rev().take(14).filter(|&&b| b == b'A').count() >= 10;
-                    if len >= 20 || is_tail {
+                    if l_clip_len >= 20 || is_tail {
                         chunk_clips.push(ScanClip { pos, right: false, seq: cseq.to_vec(), frag });
                     }
                 }
-                if let Some(&(b'S', len)) = non_h.last()
-                    && len >= 12
-                    && non_h.len() > 1
-                    && seq.len() >= len as usize
-                {
+                if r_clip_len >= 12 && seq.len() >= r_clip_len as usize {
                     chunk_clip_sites.push((ref_end, true, frag));
-                    let cseq = &seq[seq.len() - len as usize..];
+                    let cseq = &seq[seq.len() - r_clip_len as usize..];
+                    if cseq.len() >= 12 {
+                        let mut probe = [0u8; 12];
+                        probe.copy_from_slice(&cseq[..12]);
+                        chunk_ins_clips.push(InsClipSite {
+                            pos: ref_end,
+                            ref_start: pos,
+                            ref_end,
+                            is_right: true,
+                            has_other_clip: l_clip_len >= 10,
+                            frag,
+                            probe,
+                        });
+                    }
                     let is_tail = cseq.iter().take(14).filter(|&&b| b == b'T').count() >= 10;
-                    if len >= 20 || is_tail {
+                    if r_clip_len >= 20 || is_tail {
                         chunk_clips.push(ScanClip { pos: ref_end, right: true, seq: cseq.to_vec(), frag });
                     }
                 }
@@ -5148,6 +5231,7 @@ fn process_chunk(
         low_mq_depth_bins: low_mq_depth_bins.into_iter().collect(),
         clips: chunk_clips,
         clip_sites: chunk_clip_sites,
+        ins_clips: chunk_ins_clips,
         ins_anchors: chunk_ins_anchors,
         spans: chunk_spans,
         disc_left,
@@ -5590,6 +5674,7 @@ fn run_region(
     ev.depth.resize(max_bin, 0);
     let mut low_mq_depth: Vec<u32> = vec![0; max_bin];
     let mut all_clip_sites: Vec<(i64, bool, u64)> = Vec::new();
+    let mut all_ins_clips: Vec<InsClipSite> = Vec::new();
     let mut all_ins_anchors: Vec<InsAnchor> = Vec::new();
     let mut all_disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
     let mut disc_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
@@ -5621,6 +5706,7 @@ fn run_region(
         }
         ev.clips.extend(co.clips);
         all_clip_sites.extend(co.clip_sites);
+        all_ins_clips.extend(co.ins_clips);
         all_ins_anchors.extend(co.ins_anchors);
         ev.spans.extend(co.spans);
         all_disc_left.extend(co.disc_left);
@@ -5877,9 +5963,10 @@ fn run_region(
         {
             c.filters.push("RepeatShift");
         }
-        // A germline-like split-overhang tandem duplication >= 300 bp must show elevated
-        // copy-number depth inside [start, start + svlen) relative to flanking bins (DR >= 1.20).
-        if !cfg.somatic
+        // A germline-like (AF >= 0.25) split-overhang tandem duplication >= 300 bp must show
+        // elevated copy-number depth inside [start, start + svlen) relative to flanking bins.
+        // In somatic mode restrict to non-tandem-repeat loci (TR loci lose MAPQ>=20 inside).
+        if (!cfg.somatic || !c.tr)
             && c.filters.is_empty()
             && matches!(c.kind, Kind::Ins | Kind::Dup)
             && c.assembled
@@ -5902,9 +5989,36 @@ fn run_region(
             let fl_l = mean_bin(c.start - 800, c.start - 200);
             let fl_r = mean_bin(dup_end + 200, dup_end + 800);
             let flank = 0.5 * (fl_l + fl_r);
-            if flank > 0.0 && inside / flank < 1.20 {
+            let min_dr = if cfg.somatic { 1.15 } else { 1.20 };
+            if flank > 0.0 && inside / flank < min_dr {
                 c.filters.push("FlatDepth");
             }
+        }
+        // Collapsed high-depth / low-MAPQ satellite guard: `MaxDepth` in `call::finish` only
+        // checks MAPQ >= 20 depth, missing collapsed pericentromeric/satellite regions where
+        // MAPQ < 20 reads inflate total depth or dominate alignment support.
+        let is_oh_ins = c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 && c.pairs == 0;
+        let is_split_ins =
+            c.kind == Kind::Ins && c.assembled && c.gap_reads == 0 && c.split_reads > 0 && c.alt.is_some();
+        if c.filters.is_empty() && (is_oh_ins || is_split_ins) {
+            let med = ev.median_depth();
+            if med >= 4.0 {
+                let lo = ((c.start - 100).max(0) / BIN) as usize;
+                let hi = (((c.start + 100).max(0) / BIN) as usize + 1).min(ev.depth.len());
+                if hi > lo {
+                    let span_bp = ((hi - lo) as f64) * BIN as f64;
+                    let mq20_d: f64 = ev.depth[lo..hi].iter().map(|&v| f64::from(v)).sum::<f64>() / span_bp;
+                    let low_d: f64 = low_mq_depth[lo..hi].iter().map(|&v| f64::from(v)).sum::<f64>() / span_bp;
+                    let tot_d = mq20_d + low_d;
+                    if tot_d > 3.5 * med || (tot_d > 0.0 && low_d / tot_d > 0.60) {
+                        c.filters.push("MaxDepth");
+                    }
+                }
+            }
+        }
+        // Somatic AF floor for unknown-length overhang-only `<INS>`.
+        if cfg.somatic && c.filters.is_empty() && is_oh_ins && af < 0.10 {
+            c.filters.push("LowAlleleFraction");
         }
         if c.tr
             && c.alt
@@ -5960,22 +6074,54 @@ fn run_region(
     if cfg.emit_unknown_ins {
         let disc_ins = disc_mate_ins_calls(
             tid,
+            chrom,
+            fasta,
             &ev,
             &low_mq_depth,
             &all_ins_anchors,
-            &mut all_clip_sites,
+            &mut all_ins_clips,
             &dedup_calls,
             &cfg,
         );
         direct_calls.extend(disc_ins);
     }
     call::finish(&mut direct_calls, &ev, chrom, fasta, &call_params);
+    // Paired-end inward-anchor confirmation for >= 250 bp MEIs: a true mobile-element
+    // insertion produces inward-facing discordant (interchromosomal) or unmapped mate anchors
+    // flanking the insertion site. Clip-only hits without discordant mate support are artifacts.
+    let mut iu_anchors: Vec<InsAnchor> = all_ins_anchors
+        .iter()
+        .copied()
+        .filter(|a| a.mate_tid != tid as i32)
+        .collect();
+    iu_anchors.sort_unstable_by_key(|a| a.pos);
+    let med_depth_mei = ev.median_depth();
+    let min_mei_pe = (0.06 * med_depth_mei).round().clamp(5.0, 7.0) as usize;
     for d in &mut direct_calls {
         if d.kind == Kind::Ins && d.alt.is_none() && d.svlen == 0 {
             d.filters.retain(|&f| f != "Small");
         }
         if d.filters.is_empty() && d.family.is_some() && d.gq < 18.0 && d.qual < 30.0 {
             d.filters.push("LowQual");
+        }
+        if d.filters.is_empty() && d.family.is_some() && med_depth_mei >= 4.0 {
+            let lo = d.start - 500;
+            let hi = d.start + 500;
+            let i0 = iu_anchors.partition_point(|a| a.pos < lo);
+            let mut pe_frags: FxHashSet<u64> = FxHashSet::default();
+            for a in &iu_anchors[i0..] {
+                if a.pos > hi {
+                    break;
+                }
+                if (a.right_facing && a.pos <= d.start + 80)
+                    || (!a.right_facing && a.pos >= d.start - 80)
+                {
+                    pe_frags.insert(a.frag);
+                }
+            }
+            if pe_frags.len() < min_mei_pe {
+                d.filters.push("LowSupport");
+            }
         }
         // Sub-kilobase pair-only (IMPRECISE) deletions lack split/assembly confirmation and sit
         // near the insert-size tail; require strong homozygous-like depth confirmation (< 0.35).
@@ -6095,12 +6241,15 @@ fn run_region(
 /// NUMT, viral, and dispersed insertions whose clipped segments are too short, repetitive, or
 /// one-sided for full de novo contig assembly, while rejecting reference repeat holes and
 /// single-locus BWA mapping sinks (e.g. GRCh38 `chr2:32.9Mb`).
+#[allow(clippy::too_many_arguments)]
 fn disc_mate_ins_calls(
     tid: usize,
+    chrom: &str,
+    fasta: &Fasta,
     ev: &ContigEvidence,
     low_mq_depth: &[u32],
     anchors: &[InsAnchor],
-    clip_sites: &mut [(i64, bool, u64)],
+    ins_clips: &mut [InsClipSite],
     existing: &[Call],
     cfg: &EarlyConfig,
 ) -> Vec<Call> {
@@ -6112,7 +6261,7 @@ fn disc_mate_ins_calls(
         return Vec::new();
     }
     let min_side: usize = if cfg.somatic {
-        cfg.min_support.max(6)
+        ((0.08 * med).round() as usize).max(cfg.min_support.max(6))
     } else {
         (0.28 * med).round().max(4.0) as usize
     };
@@ -6126,7 +6275,7 @@ fn disc_mate_ins_calls(
     let mut rev: Vec<InsAnchor> = anchors.iter().copied().filter(|a| !a.right_facing).collect();
     fwd.sort_unstable_by_key(|a| a.pos);
     rev.sort_unstable_by_key(|a| a.pos);
-    clip_sites.sort_unstable_by_key(|c| c.0);
+    ins_clips.sort_unstable_by_key(|c| c.pos);
 
     let cluster = |pts: &[InsAnchor]| -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
@@ -6162,21 +6311,24 @@ fn disc_mate_ins_calls(
             .map(|(k, n)| (k, n as f64 / slice.len().max(1) as f64))
     };
 
-    let tight_pile = |pts: &[(i64, u64)]| -> Option<(usize, i64, Vec<u64>)> {
+    let tight_pile = |pts: &[InsClipSite]| -> Option<(usize, i64, Vec<u64>, Vec<InsClipSite>)> {
         if pts.is_empty() {
             return None;
         }
-        let mut best: Option<(usize, i64, Vec<u64>)> = None;
-        for &(p, _) in pts {
+        let mut best: Option<(usize, i64, Vec<u64>, Vec<InsClipSite>)> = None;
+        for c in pts {
+            let p = c.pos;
             let mut frags: FxHashSet<u64> = FxHashSet::default();
-            for &(q, f) in pts {
-                if (q - p).abs() <= 5 {
-                    frags.insert(f);
+            let mut members: Vec<InsClipSite> = Vec::new();
+            for &q in pts {
+                if (q.pos - p).abs() <= 5 {
+                    frags.insert(q.frag);
+                    members.push(q);
                 }
             }
             let n = frags.len();
             if best.as_ref().is_none_or(|b| n > b.0) {
-                best = Some((n, p, frags.into_iter().collect()));
+                best = Some((n, p, frags.into_iter().collect(), members));
             }
         }
         best
@@ -6212,6 +6364,14 @@ fn disc_mate_ins_calls(
             if f_frags.len() < min_side || r_frags.len() < min_side {
                 continue;
             }
+            // Require >= 50% interchromosomal or unmapped mates on each side so intrachromosomal
+            // `|tlen| > 5 kb` DEL/DUP/INV clusters cannot masquerade as insertions, while keeping
+            // real MEIs on Alu-rich chromosomes where a minority of mates hit same-contig copies.
+            let f_iu = fc.iter().filter(|a| a.mate_tid != tid as i32).count();
+            let r_iu = rc.iter().filter(|a| a.mate_tid != tid as i32).count();
+            if f_iu * 2 < fc.len() || r_iu * 2 < rc.len() {
+                continue;
+            }
             // Reject single-locus mapping sinks (e.g. GRCh38 chr2:32.9Mb poly-A/T sink):
             // either both sides send >= 35% of mates to the exact same 2 kb bin, or one side
             // dumps >= 70% of mates into a single 2 kb bin on a different contig than the other.
@@ -6230,29 +6390,60 @@ fn disc_mate_ins_calls(
 
             let c_lo = brk - 80;
             let c_hi = brk + 80;
-            let idx0 = clip_sites.partition_point(|c| c.0 < c_lo);
-            let mut r_pts: Vec<(i64, u64)> = Vec::new();
-            let mut l_pts: Vec<(i64, u64)> = Vec::new();
-            for &(cp, is_right, frag) in &clip_sites[idx0..] {
-                if cp > c_hi {
+            let idx0 = ins_clips.partition_point(|c| c.pos < c_lo);
+            let mut r_pts: Vec<InsClipSite> = Vec::new();
+            let mut l_pts: Vec<InsClipSite> = Vec::new();
+            for &c in &ins_clips[idx0..] {
+                if c.pos > c_hi {
                     break;
                 }
-                if is_right {
-                    r_pts.push((cp, frag));
+                if c.is_right {
+                    r_pts.push(c);
                 } else {
-                    l_pts.push((cp, frag));
+                    l_pts.push(c);
                 }
             }
-            let Some((nr_clip, pos_r, rf_clips)) = tight_pile(&r_pts) else {
+            let Some((nr_clip, pos_r, rf_clips, r_mem)) = tight_pile(&r_pts) else {
                 continue;
             };
-            let Some((nl_clip, pos_l, lf_clips)) = tight_pile(&l_pts) else {
+            let Some((nl_clip, pos_l, lf_clips, l_mem)) = tight_pile(&l_pts) else {
                 continue;
             };
             if nr_clip < min_clip_pile || nl_clip < min_clip_pile {
                 continue;
             }
+            // Foreign-island / decoy-exon geometry guard: when left-clip sits upstream of
+            // right-clip (`pos_r - pos_l > 25`), real insertions anchor in the left and right
+            // flanks outside `[pos_l, pos_r]`. Reads from a remote copy/exon map only inside
+            // `[pos_l, pos_r]` and clip at both ends without extending past the opposite end.
+            if pos_r - pos_l > 25 && !r_mem.is_empty() && !l_mem.is_empty() {
+                let l_ext_f =
+                    l_mem.iter().filter(|c| c.ref_end > pos_r + 10).count() as f64 / l_mem.len() as f64;
+                let r_ext_f =
+                    r_mem.iter().filter(|c| c.ref_start < pos_l - 10).count() as f64 / r_mem.len() as f64;
+                let dbl_f = (l_mem.iter().filter(|c| c.has_other_clip).count()
+                    + r_mem.iter().filter(|c| c.has_other_clip).count()) as f64
+                    / (l_mem.len() + r_mem.len()) as f64;
+                if l_ext_f < 0.20
+                    && r_ext_f < 0.20
+                    && (dbl_f >= 0.30 || !call::in_repeat(fasta, chrom, pos_l, pos_r))
+                {
+                    continue;
+                }
+            }
+            // Local-reference clip guard: reject piles whose clipped bases match adjacent local
+            // reference (small tandem-repeat indels miscalled as unknown-length `<INS>`).
             let at = (pos_r + pos_l) / 2;
+            let ref_win = fasta.fetch(chrom, (at - 200).max(0), at + 200);
+            let tot_c = r_mem.len() + l_mem.len();
+            let in_ref_n = r_mem
+                .iter()
+                .chain(l_mem.iter())
+                .filter(|c| ref_win.windows(12).any(|w| w == c.probe))
+                .count();
+            if tot_c > 0 && in_ref_n * 100 >= tot_c * 60 {
+                continue;
+            }
             // Verify normal mappable depth in the exact 100 bp bin at the breakpoint itself
             // (eliminates reference repeat holes and collapsed high-depth satellites).
             let bin_at = (at.max(0) / BIN) as usize;
