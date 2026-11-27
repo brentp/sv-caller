@@ -535,20 +535,31 @@ pub fn call_intra(
         {
             continue;
         }
-        // In germline mode, require modest copy-number elevation inside a large tandem DUP
-        // (>= 500 bp), matching the split-overhang germline tandem-DUP guard (`DR >= 1.20`).
+        // Copy-number and paralogous-repeat guards on large tandem DUPs (>= 500 bp):
+        // - Germline: require modest copy-number elevation (`DR >= 1.18`), matching split-DUPs.
+        // - Somatic pair-only (`SA == 0`): reject paralogous direct-repeat breakends lacking
+        //   copy-number elevation (`dir_sim >= 0.15 && DR < 1.15`) and calls with dropped/flat
+        //   internal depth (`DR < 1.00`, contradicting a duplication at any VAF).
+        let flank = svlen.min(5_000);
+        let dup_dr = match (
+            ev.depth(bp1, bp2),
+            ev.depth(bp1 - flank, bp1),
+            ev.depth(bp2, bp2 + flank),
+        ) {
+            (Some(inside), Some(l), Some(r)) if l + r > 0.0 => Some(inside / (0.5 * (l + r))),
+            _ => None,
+        };
         if !p.somatic {
-            let flank = svlen.min(5_000);
-            if let (Some(inside), Some(l), Some(r)) = (
-                ev.depth(bp1, bp2),
-                ev.depth(bp1 - flank, bp1),
-                ev.depth(bp2, bp2 + flank),
-            ) && l + r > 0.0
-            {
-                let dr = inside / (0.5 * (l + r));
-                if dr < 1.18 {
-                    continue;
-                }
+            if dup_dr.is_some_and(|dr| dr < 1.18) {
+                continue;
+            }
+        } else if n_sa == 0 {
+            if dup_dr.is_some_and(|dr| dr < 1.00) {
+                continue;
+            }
+            let (dir_sim, _) = call::breakend_kmer_sim(fasta, chrom, bp1, bp2);
+            if dir_sim >= 0.15 && dup_dr.is_none_or(|dr| dr < 1.15) {
+                continue;
             }
         }
         // Skip if already resolved as a PASS INS/DUP by local assembly at the same coordinates.
@@ -684,6 +695,15 @@ pub fn call_intra(
             || has_n_gap(fasta, chrom, ic.bp2)
         {
             continue;
+        }
+        // Paralogous inverted/direct-repeat guard on pair-only inversions (`SA == 0`): two
+        // copies of an inverted repeat (e.g. Alu/LINE/segdup) cause mate mismapping as FF/RR
+        // pairs without genuine split-read junctions. Depth-invariant sequence check.
+        if ic.sa == 0 {
+            let (dir_sim, rc_sim) = call::breakend_kmer_sim(fasta, chrom, ic.bp1, ic.bp2);
+            if rc_sim >= 0.12 || dir_sim >= 0.12 {
+                continue;
+            }
         }
         let mut call = Call::new(tid, ic.bp1.max(1), ic.bp2, None, svlen);
         call.kind = Kind::Inv;

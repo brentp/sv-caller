@@ -649,6 +649,59 @@ pub fn in_repeat(fasta: &Fasta, contig: &str, start: i64, end: i64) -> bool {
     b > a || d > c
 }
 
+/// Fraction of valid 11-mers in `a` appearing in `b` (`dir_sim`) or `revcomp(b)` (`rc_sim`).
+pub fn seq_kmer_sim(a: &[u8], b: &[u8]) -> (f64, f64) {
+    const K: usize = 11;
+    let encode = |w: &[u8]| -> Option<u32> {
+        let mut k = 0u32;
+        for &ch in w {
+            let v = match ch.to_ascii_uppercase() {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => return None,
+            };
+            k = (k << 2) | v;
+        }
+        Some(k)
+    };
+    if a.len() < K || b.len() < K {
+        return (0.0, 0.0);
+    }
+    let sa: FxHashSet<u32> = a.windows(K).filter_map(encode).collect();
+    if sa.is_empty() {
+        return (0.0, 0.0);
+    }
+    let sb: FxHashSet<u32> = b.windows(K).filter_map(encode).collect();
+    let dir_hits = sa.iter().filter(|k| sb.contains(k)).count();
+    let rev_b: Vec<u8> = b
+        .iter()
+        .rev()
+        .map(|&ch| match ch.to_ascii_uppercase() {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            b'T' => b'A',
+            other => other,
+        })
+        .collect();
+    let srb: FxHashSet<u32> = rev_b.windows(K).filter_map(encode).collect();
+    let rc_hits = sa.iter().filter(|k| srb.contains(k)).count();
+    let denom = sa.len() as f64;
+    (dir_hits as f64 / denom, rc_hits as f64 / denom)
+}
+
+/// Reference 11-mer similarity `(direct, reverse-complement)` between the `±250 bp` windows
+/// flanking two intrachromosomal breakends. High direct similarity signals paralogous tandem
+/// repeats (Alu/LINE/segdup) that cause false pair-only `DUP`/`DEL` calls; high reverse-complement
+/// similarity signals inverted repeats that cause false pair-only `INV` calls.
+pub fn breakend_kmer_sim(fasta: &Fasta, contig: &str, bp1: i64, bp2: i64) -> (f64, f64) {
+    let s1 = fasta.fetch(contig, (bp1 - 250).max(0), bp1 + 250);
+    let s2 = fasta.fetch(contig, (bp2 - 250).max(0), bp2 + 250);
+    seq_kmer_sim(&s1, &s2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,5 +741,25 @@ mod tests {
         seq.extend(b"TTGCAAGTCCGATCGGATAC");
         let (a, b) = repeat_extent(&seq, 40, 10);
         assert!(a <= 22 && b >= 82, "{a} {b}");
+    }
+
+    #[test]
+    fn seq_kmer_sim_detects_direct_and_inverted_repeats() {
+        let a = b"ACGTACTTGCAAGGCTTAGCGTACCGATGCTTAGGCTAGCATCGATCGTTAGCTAGCATC";
+        let (dir_same, rc_same) = seq_kmer_sim(a, a);
+        assert!(dir_same > 0.99 && rc_same < 0.05, "{dir_same} {rc_same}");
+        let rc_a: Vec<u8> = a
+            .iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                x => x,
+            })
+            .collect();
+        let (dir_inv, rc_inv) = seq_kmer_sim(a, &rc_a);
+        assert!(rc_inv > 0.99 && dir_inv < 0.05, "{dir_inv} {rc_inv}");
     }
 }

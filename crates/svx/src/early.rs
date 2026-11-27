@@ -6044,6 +6044,18 @@ fn run_region(
         {
             c.filters.push("RepeatShift");
         }
+        // High-AF somatic deletion copy-number conservation guard: a >= 250 bp deletion with
+        // AF >= 0.40 (clonal/germline-like, expected DR ~ 0.50-0.65) cannot have flat/elevated
+        // depth (DR >= 0.88). Leaves low-VAF somatic deletions (< 25-35% AF) completely untouched.
+        if cfg.somatic
+            && c.filters.is_empty()
+            && c.kind == Kind::Del
+            && -c.svlen >= 250
+            && af >= 0.40
+            && c.depth_ratio.is_some_and(|r| r >= 0.88)
+        {
+            c.filters.push("FlatDepth");
+        }
     }
 
     // Supplement with MEI calling (built-in or custom library), pair-only long deletions (>= 1 kb),
@@ -6130,6 +6142,29 @@ fn run_region(
             && d.alt.is_none()
             && -d.svlen < 1_000
             && !d.depth_ratio.is_some_and(|r| r < 0.35)
+        {
+            d.filters.push("FlatDepth");
+        }
+        // Depth-invariant paralogous-repeat and copy-number guards on >= 1 kb pair-only
+        // (IMPRECISE) deletions and high-AF somatic duplications.
+        let d_af = d.frags.len() as f64 / (d.frags.len() + d.ref_reads as usize).max(1) as f64;
+        if d.filters.is_empty() && !d.precise() && d.kind == Kind::Del && -d.svlen >= 1_000 {
+            let (dir_sim, _) = call::breakend_kmer_sim(fasta, chrom, d.start, d.end);
+            if dir_sim >= 0.12 && d.depth_ratio.is_none_or(|r| r >= 0.85) {
+                d.filters.push("RepeatShift");
+            } else if cfg.somatic
+                && d.depth_ratio
+                    .is_some_and(|r| (d_af >= 0.20 && r >= 0.88) || r >= 1.00)
+            {
+                d.filters.push("FlatDepth");
+            }
+        }
+        if cfg.somatic
+            && d.filters.is_empty()
+            && d.kind == Kind::Dup
+            && d.sa_reads == 0
+            && d_af >= 0.25
+            && d.depth_ratio.is_some_and(|r| r < 1.15)
         {
             d.filters.push("FlatDepth");
         }

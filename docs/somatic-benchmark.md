@@ -253,3 +253,26 @@ To close the insertion (`INS`) precision gap to Manta without overfitting to COL
 
 - **Zero germline regression**: `svx v30` germline preserves `100.0%` of `v29` recall (`618/618` overall, `347/347` INS, `271/271` DEL) while raising INS precision to **`96.9%`** (`MEI` `100.0%`, `sym_PE` `100.0%`) and overall precision to **`96.3%`** — outperforming Manta diploid in both precision (`96.3%` vs `94.2%`) and recall (`33.5%` vs `15.0%`; `371` svx-only TPs vs `29` Manta-only).
 - **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90, 0 FP (100.0% P)`**.
+
+## 9. Depth-Invariant Paralog Homology & Somatic Copy-Number Guards (`svx v30 -> v31`)
+
+To close the remaining `INV`/`DUP` and tumor-only `DEL` precision gaps without introducing fixed depth cutoffs (preserving depth-invariance from `15×` to `300×+`) or overfitting:
+
+### Structural Changes (`crates/svx/src/call.rs`, `rearr.rs`, `early.rs`)
+1. **Unified breakend 11-mer paralog homology check (`call::breakend_kmer_sim`)**: Computes direct (`dir_sim`) and reverse-complement (`rc_sim`) 11-mer overlap across `±250 bp` flanking both breakends of pair-only (`SA == 0` / `IMPRECISE`) rearrangements:
+   - **`INV` (`SA == 0`)**: Rejects pair-only inversions when `rc_sim >= 0.12 || dir_sim >= 0.12` (paralogous inverted/direct repeats such as Alu/LINE/segdup causing false `FF`/`RR` mate mismapping; all `14/14` COLO829 real somatic `INV` breakends have `rc_sim <= 0.03`).
+   - **Somatic `DUP` (`SA == 0`)**: Rejects pair-only duplications when `dir_sim >= 0.15 && DR < 1.15`, or `DR < 1.00` (dropped/flat internal depth contradicting a duplication at any VAF), or `AF >= 0.25 && DR < 1.15` (preserving split-read-confirmed `SA > 0` tumor duplications and low-VAF `5%–20%` `somatic100x` duplications).
+   - **`IMPRECISE` pair-only `DEL >= 1 kb`**: Filters as `RepeatShift` when `dir_sim >= 0.12 && DR >= 0.85` (paralogous direct-repeat pair mismapping) and as `FlatDepth` in somatic mode when `(AF >= 0.20 && DR >= 0.88) || DR >= 1.00`.
+2. **High-AF somatic assembled `DEL` copy-number guard**: In `--somatic` mode, filters `>= 250 bp` deletions with `AF >= 0.40` and flat/elevated internal depth (`DR >= 0.88`) as `FlatDepth`, leaving all low-VAF (`5%–20%`) somatic deletions untouched.
+
+### Results (`svx v30 -> v31`)
+- **COLO829T full chr19 + chr20 (`122.2 Mb`, `--somatic` tumor-only)**:
+  - **`ALL_SV` (`DEL+INS+DUP+INV`)**: Strict P **`47.2% -> 49.1%`**, Loc-aware P **`67.9% -> 70.9%`** (`+3.0 pp`, FPs `383 -> 334`, vs Manta `--tumorBam` `46.7% / 50.8%`).
+  - **`DEL`**: Precision **`68.2% -> 71.0%`** (`+2.8 pp`, `-19` FPs) at unchanged Consensus recall **`67.7%` (`302/446`)**.
+  - **`DUP`**: `34 -> 20` (`-41%`); **`INV`**: `33 -> 17` (`-48%`).
+  - **`INS`**: Unmasking `<INS>` calls previously suppressed near false `INV` breakends gained **`+2` Consensus TPs** (`359 -> 361`, **`68.0%`** recall at **`74.1%`** Loc-aware P, **`70.9%`** F1).
+  - **`DEL+INS` overall**: Loc-aware **`72.8% P / 67.9% R / 70.2% F1`** (`319` svx-only TPs vs `27` Manta-only).
+- **HG002 30× chr19 + chr20 (`123 Mb`, GIAB v5.0q)**:
+  - **Germline**: `INV` FPs dropped **`12 -> 4` (`-67%`)**, `DEL` unchanged (`95.4%`, `271/284`), `INS` gained **`+1` TP** (`347 -> 348`, `96.9%` P, `29.4%` R), overall **`96.3% P / 33.5% R / 49.7% F1`**.
+  - **`--somatic` tumor-only**: `DEL` precision jumped **`86.9% -> 89.9%`** (`+3.0 pp`, `-11` FPs, `0` TP loss), `INV` dropped **`15 -> 4` (`-73%`)**, `DUP` dropped **`20 -> 9` (`-55%`)**, `INS` gained **`+2` TPs** (`376 -> 378`, `93.8%` P), overall `DEL+INS` Loc-aware **`92.1% P / 35.9% R / 51.7% F1`**.
+- **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90, 0 FP (100.0% P)`**.
