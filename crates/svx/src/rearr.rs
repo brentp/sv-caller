@@ -1285,13 +1285,14 @@ pub fn filter_bnds_with_normal(
     bnds: &mut [(usize, Call)],
     contigs: &[(String, u64)],
     normal_bam: &Path,
+    shared_repo: Option<&crate::aln::RefRepo>,
     reference: &Path,
     reach: i64,
 ) -> std::io::Result<()> {
     if bnds.is_empty() {
         return Ok(());
     }
-    let mut reader = AlnReader::open(normal_bam, reference)?;
+    let mut reader = AlnReader::open_with_shared_repo(normal_bam, shared_repo.cloned(), reference)?;
     let header = reader.read_header()?;
     // BND calls are emitted in adjacent pairs `(c1, c2)` sharing `event_id`.
     let mut i = 0usize;

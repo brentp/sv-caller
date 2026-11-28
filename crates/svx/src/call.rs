@@ -159,23 +159,30 @@ pub fn similar(a: i64, b: i64, min: f64) -> bool {
 pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
     let reach = (p.insert_median + 4.0 * p.insert_sigma) as i64;
     let mut sorted: Vec<&Pair> = ev.pairs.iter().collect();
-    sorted.sort_by_key(|q| q.left_end);
-    let mut clusters: Vec<Vec<&Pair>> = Vec::new();
+    sorted.sort_unstable_by_key(|q| (q.left_end, q.right_start, q.tlen, q.frag));
+    // Track `(pairs, tlen_sum)` per cluster so each new pair is checked against the cluster's
+    // running mean `tlen` rather than the extreme leftmost outlier `c[0]`, which is conditioned on
+    // the upper insert-size tail and otherwise fragments real deletions at tight insert sigma.
+    let mut clusters: Vec<(Vec<&Pair>, i128)> = Vec::new();
     for q in sorted {
-        let found = clusters.iter_mut().rev().take(8).find(|c| {
+        let found = clusters.iter_mut().rev().take(8).find(|(c, tsum)| {
             let f = c[0];
+            let mean_tlen = (*tsum as f64) / (c.len() as f64);
             q.left_end - f.left_end <= reach
                 && (q.right_start - f.right_start).abs() <= reach
-                && ((q.tlen - f.tlen) as f64).abs() <= 3.0 * p.insert_sigma
+                && ((q.tlen as f64) - mean_tlen).abs() <= 4.5 * p.insert_sigma
         });
         match found {
-            Some(c) => c.push(q),
-            None => clusters.push(vec![q]),
+            Some((c, tsum)) => {
+                c.push(q);
+                *tsum += i128::from(q.tlen);
+            }
+            None => clusters.push((vec![q], i128::from(q.tlen))),
         }
     }
     clusters
         .into_iter()
-        .filter_map(|c| {
+        .filter_map(|(c, _)| {
             let frags: FxHashSet<u64> = c.iter().map(|q| q.frag).collect();
             if frags.len() < p.min_pair_only {
                 return None;
@@ -561,5 +568,45 @@ mod tests {
         let rc_a = seq::revcomp(a);
         let (dir_inv, rc_inv) = seq_kmer_sim(a, &rc_a);
         assert!(rc_inv > 0.99 && dir_inv < 0.05, "{dir_inv} {rc_inv}");
+    }
+
+    #[test]
+    fn pe_del_clustering_does_not_fragment_on_upper_tail_leftmost_pair() {
+        let p = CallParams {
+            insert_median: 530.0,
+            insert_sigma: 115.0,
+            read_len: 151,
+            min_support: 3,
+            min_len: 50,
+            anchor: 15,
+            depth_min_len: 500,
+            depth_test_min_len: 200,
+            min_pair_only: 3,
+            min_qual: 20.0,
+            min_allele_fraction: 0.2,
+            min_support_fraction: 0.1,
+            min_bridge_fraction: 0.05,
+            max_depth_factor: 3.0,
+            somatic: true,
+        };
+        let mut ev = ContigEvidence::default();
+        // Leftmost pair sits at +3.5 sigma (+400 bp above median) while the remaining pairs span
+        // the same 67.5 kb deletion across [-1 sigma, +2 sigma].
+        let pairs = [
+            (78_189_743, 78_257_949, 68_485, 1u64),
+            (78_189_778, 78_257_685, 68_208, 2),
+            (78_189_803, 78_257_685, 68_181, 3),
+            (78_189_855, 78_257_685, 68_113, 4),
+            (78_189_892, 78_257_685, 68_055, 5),
+            (78_189_952, 78_257_685, 67_994, 6),
+            (78_189_960, 78_257_685, 67_980, 7),
+            (78_190_012, 78_257_685, 67_923, 8),
+        ];
+        for (left_end, right_start, tlen, frag) in pairs {
+            ev.pairs.push(Pair { left_end, right_start, tlen, frag });
+        }
+        let calls = candidates(&ev, &p);
+        assert_eq!(calls.len(), 1, "expected 1 merged PE deletion cluster, got {}", calls.len());
+        assert_eq!(calls[0].pairs, 8);
     }
 }

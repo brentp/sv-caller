@@ -1035,7 +1035,7 @@ fn verify_local_cluster(
             call.assembled = true;
             call.joined = cand.from_join;
             call.frags = alt_frags;
-            call.ref_reads = if cand.svlen < 0 && re.saturating_sub(*rs) >= 120 {
+            call.ref_reads = if cand.svlen < 0 && *re > *rs {
                 (ref_left_frags.len() + ref_right_frags.len()).div_ceil(2) as u32
             } else {
                 ref_frags.len() as u32
@@ -1388,7 +1388,7 @@ fn verify_junction(
     call.assembled = true;
     call.split_reads = jc.alt_frags.len() as u32;
     call.frags = jc.alt_frags;
-    call.ref_reads = if (brk_r - brk_l).abs() >= 120 {
+    call.ref_reads = if (brk_r - brk_l).abs() > 0 {
         (jc.ref_left_frags.len() + jc.ref_right_frags.len()).div_ceil(2) as u32
     } else {
         jc.ref_frags.len() as u32

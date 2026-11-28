@@ -277,7 +277,8 @@ fn process_chunk(
     let discordant_lim = (ctx.cfg.insert_median + 4.0 * ctx.cfg.insert_sigma) as i64;
     let signal_disc_lim = (ctx.cfg.insert_median + 4.5 * ctx.cfg.insert_sigma) as i64;
     let is_cram = reader.is_cram();
-    let cram_ref_lo = (fetch_lo - 500).max(0);
+    let cram_chunk_wide = fetch_hi - fetch_lo > 2_000_000;
+    let mut cram_ref_lo = (fetch_lo - 500).max(0);
     let mut cram_ref: Option<Vec<u8>> = None;
 
     reader.query_each(header, &region, |rec| {
@@ -372,13 +373,32 @@ fn process_chunk(
                 let nm = match aln::edit_distance(rec)? {
                     Some(n) => Some(n),
                     None if is_cram => {
-                        let cref = cram_ref.get_or_insert_with(|| {
-                            ctx.fasta.fetch(
-                                ctx.contig_name,
-                                cram_ref_lo,
-                                (fetch_hi + 500).min(ctx.contig_len),
-                            )
-                        });
+                        let need_fetch = match &cram_ref {
+                            None => true,
+                            Some(buf) => {
+                                dec.pos < cram_ref_lo
+                                    || ref_end > cram_ref_lo + buf.len() as i64
+                            }
+                        };
+                        if need_fetch {
+                            if cram_chunk_wide {
+                                cram_ref_lo = (dec.pos - 1_000).max(0);
+                                let cram_ref_hi =
+                                    (ref_end.max(dec.pos + 256_000) + 1_000).min(ctx.contig_len);
+                                cram_ref = Some(ctx.fasta.fetch(
+                                    ctx.contig_name,
+                                    cram_ref_lo,
+                                    cram_ref_hi,
+                                ));
+                            } else {
+                                cram_ref = Some(ctx.fasta.fetch(
+                                    ctx.contig_name,
+                                    cram_ref_lo,
+                                    (fetch_hi + 500).min(ctx.contig_len),
+                                ));
+                            }
+                        }
+                        let cref = cram_ref.as_deref().unwrap();
                         Some(aln::compute_nm(dec.pos, &ops, &dec.seq, cref, cram_ref_lo))
                     }
                     None => None,
@@ -595,13 +615,28 @@ fn process_chunk(
     let mut tile_raw: Vec<&RawRead> = Vec::with_capacity(2048);
 
     while t_start < chunk_end {
+        if reads.is_empty() {
+            break;
+        }
         let t_end = (t_start + TILE_SIZE).min(ctx.contig_len);
-        ctx.stats.tiles_total.fetch_add(1, Ordering::Relaxed);
         let lo = (t_start - TILE_PAD).max(0);
         let hi = (t_end + TILE_PAD).min(ctx.contig_len);
         while read_cursor < reads.len() && reads[read_cursor].pos < lo - 400 {
             read_cursor += 1;
         }
+        if read_cursor >= reads.len() {
+            break;
+        }
+        if reads[read_cursor].pos >= hi {
+            // Fast-forward over empty inter-region gaps inside wide sparse CRAM chunks.
+            let target = reads[read_cursor].pos - TILE_SIZE - TILE_PAD;
+            if target > t_start {
+                let steps = ((target - t_start) / TILE_STEP).max(1);
+                t_start += steps * TILE_STEP;
+                continue;
+            }
+        }
+        ctx.stats.tiles_total.fetch_add(1, Ordering::Relaxed);
         tile_raw.clear();
         let mut i = read_cursor;
         while i < reads.len() && reads[i].pos < hi {
@@ -835,25 +870,36 @@ fn sample_bam_stats(
     reader: &mut AlnReader,
     header: &noodles_sam::Header,
     path: &Path,
+    tid: usize,
     chrom: &str,
     reg_start: i64,
     reg_end: i64,
 ) -> std::io::Result<SampledBamStats> {
     let span = (reg_end - reg_start).max(1);
     let win_len = 4_000i64.min(span);
-    let n_wins = if span <= win_len { 1 } else { 24.min((span / win_len) as usize) };
-    let mut depths: Vec<f64> = Vec::with_capacity(n_wins);
+    let windows: Vec<(i64, i64)> = if let Some(sparse_wins) =
+        reader.cram_sparse_sample_windows(tid, reg_start, reg_end, win_len, 24, CHUNK_SIZE)
+    {
+        sparse_wins
+    } else {
+        let n_wins = if span <= win_len { 1 } else { 24.min((span / win_len) as usize) };
+        (0..n_wins)
+            .map(|wi| {
+                let ws = if n_wins == 1 {
+                    reg_start
+                } else {
+                    reg_start + ((span - win_len) * wi as i64) / (n_wins as i64 - 1)
+                };
+                (ws, (ws + win_len).min(reg_end))
+            })
+            .collect()
+    };
+    let mut depths: Vec<f64> = Vec::with_capacity(windows.len());
     let mut tlens: Vec<i64> = Vec::new();
     let mut rlens: Vec<i64> = Vec::new();
     let mut mapped_checked = 0usize;
     let mut nm_present = 0usize;
-    for wi in 0..n_wins {
-        let ws = if n_wins == 1 {
-            reg_start
-        } else {
-            reg_start + ((span - win_len) * wi as i64) / (n_wins as i64 - 1)
-        };
-        let we = (ws + win_len).min(reg_end);
+    for (ws, we) in windows {
         let region: noodles_core::Region = format!("{chrom}:{}-{}", ws + 1, we)
             .parse()
             .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -923,8 +969,14 @@ fn sample_bam_stats(
 pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     let started = Instant::now();
     let fasta = Fasta::open(&cfg.reference)?;
-    let shared_repo = AlnReader::open_shared_repo(&cfg.bam, &cfg.reference)?;
-    let mut reader = AlnReader::open_with_repo(&cfg.bam, shared_repo.clone())?;
+    let shared_repo = if let Some(r) = AlnReader::open_shared_repo(&cfg.bam, &cfg.reference)? {
+        Some(r)
+    } else if let Some(nb) = &cfg.normal_bam {
+        AlnReader::open_shared_repo(nb, &cfg.reference)?
+    } else {
+        None
+    };
+    let mut reader = AlnReader::open_with_shared_repo(&cfg.bam, shared_repo.clone(), &cfg.reference)?;
     let header = reader.read_header()?;
     let contigs: Vec<(String, u64)> = header
         .reference_sequences()
@@ -1019,7 +1071,17 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         let mut bnd_calls = rearr::call_bnd(&bnd_data_all, &contigs, &fasta, &bnd_params);
         if let Some(normal_bam) = &cfg.normal_bam {
             let reach = (ins_med + 4.0 * ins_sig).max(400.0) as i64;
-            rearr::filter_bnds_with_normal(&mut bnd_calls, &contigs, normal_bam, &cfg.reference, reach)?;
+            rearr::filter_bnds_with_normal(
+                &mut bnd_calls,
+                &contigs,
+                normal_bam,
+                shared_repo.as_ref(),
+                &cfg.reference,
+                reach,
+            )?;
+            if let Some(repo) = &shared_repo {
+                repo.clear();
+            }
         }
         bnd_pass_events = bnd_calls.iter().filter(|(_, c)| c.filters.is_empty()).count() / 2;
         let mut bnd_bps_by_tid: FxHashMap<usize, Vec<i64>> = FxHashMap::default();
@@ -1282,7 +1344,7 @@ fn run_region(
     let started = Instant::now();
     let mut cfg = base_cfg.clone();
     let (est_median_depth, est_insert, est_rlen) =
-        sample_bam_stats(reader, header, &cfg.bam, chrom, reg_start, reg_end)?;
+        sample_bam_stats(reader, header, &cfg.bam, tid, chrom, reg_start, reg_end)?;
     if let Some(ins) = est_insert {
         *fallback_insert = Some(ins);
     }
@@ -1295,13 +1357,20 @@ fn run_region(
     cfg.insert_sigma = ins_sig;
     cfg.read_length = rlen;
 
-    let mut chunks: Vec<(i64, i64)> = Vec::new();
-    let mut s = reg_start;
-    while s < reg_end {
-        let e = (s + CHUNK_SIZE).min(reg_end);
-        chunks.push((s, e));
-        s = e;
-    }
+    let chunks: Vec<(i64, i64)> = if let Some(cram_chunks) =
+        reader.cram_chunks(tid, reg_start, reg_end, CHUNK_SIZE, TILE_SIZE + TILE_PAD + 200)
+    {
+        cram_chunks
+    } else {
+        let mut list = Vec::new();
+        let mut s = reg_start;
+        while s < reg_end {
+            let e = (s + CHUNK_SIZE).min(reg_end);
+            list.push((s, e));
+            s = e;
+        }
+        list
+    };
     let n_threads = cfg.threads.max(1).min(chunks.len().max(1));
     let stats = TileStats::default();
     let next_chunk = AtomicU64::new(0);
@@ -1369,7 +1438,11 @@ fn run_region(
     std::thread::scope(|scope| {
         for _ in 0..n_threads {
             scope.spawn(|| {
-                let mut t_reader = match AlnReader::open_with_repo(&cfg.bam, shared_repo.cloned()) {
+                let mut t_reader = match AlnReader::open_with_shared_repo(
+                    &cfg.bam,
+                    shared_repo.cloned(),
+                    &cfg.reference,
+                ) {
                     Ok(r) => r,
                     Err(e) => {
                         let mut acc = accum.lock().unwrap();
@@ -1522,7 +1595,8 @@ fn run_region(
 
     // Attach fitting spanning discordant pairs (`ev.pairs`) to assembled deletions >= 500 bp.
     if !ev.pairs.is_empty() {
-        ev.pairs.sort_unstable_by_key(|p| p.left_end);
+        ev.pairs
+            .sort_unstable_by_key(|p| (p.left_end, p.right_start, p.tlen, p.frag));
         let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
         for c in &mut dedup_calls {
             if c.kind != Kind::Del || -c.svlen < 500 {
@@ -1738,6 +1812,7 @@ fn run_region(
             &mut dedup_calls,
             &normal_model_map,
             normal_bam,
+            shared_repo,
             chrom,
             contig_len,
             fasta,

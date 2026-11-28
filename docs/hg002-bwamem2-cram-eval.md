@@ -99,6 +99,7 @@
 | **`+ #3` (hom/depth `LowSupport` + hom `one_sided_tr` DEL rescue)** | 944 | 84 | 25.01% | 91.35% | 0.3926 | 1,380 | 64 | 36.56% | 94.68% | 0.5275 | 1,512 MB |
 | **`+ #4a/#5` (`mei::place_overhang_pair` `core_end` + bilateral homopolymer `OhPair` guard)** | **945** | 84 | **25.03%** | **91.36%** | **0.3930** | **1,378** | 61 | **36.50%** | **94.91%** | **0.5273** | **1,512 MB** |
 | **`+ #1` (lossless DBG, flat 2-bit seed/read indices, zero-clone tile prep, coordinate-consistent `fast_ref`)** | **946** | 84 | **25.06%** | **91.37%** | **0.3933** | **1,379** | 61 | **36.53%** | **94.92%** | **0.5276** | **1,536 MB** |
+| **`+ CRAM perf + unbiased DEL REFR + mean-based PE clustering`** | **951** | 85 | **25.19%** | **91.32%** | **0.3949** | **1,384** | 62 | **36.66%** | **94.86%** | **0.5288** | **1,360 MB** |
 
 - **Kept**:
   - **FASTA fix (`9c211d8`)**: BGZF `.fasta.gz` + `.gzi` support in `fasta.rs`, loud `InvalidInput` error for plain gzip / missing `.gzi`.
@@ -118,7 +119,11 @@
       - `chr20`: `231.1s -> 118.8s` (**1.95×**), CPU `1,497s -> 688s`, RSS `1,761 -> 1,742 MB`, **100% `PASS_IDENTICAL` (311/311)**
       - `chr21`: `123.2s -> 62.6s` (**1.97×**), CPU `869s -> 413s`, RSS `2,107 -> 1,958 MB`, **100% `PASS_IDENTICAL` (209/209)**
       - `chr22`: `124.3s -> 60.9s` (**2.04×**), CPU `874s -> 410s`, RSS `1,319 -> 1,301 MB`, **100% `PASS_IDENTICAL` (202/202)**
+  - **CRAM performance + unbiased deletion `REFR` + mean-based PE deletion clustering**:
+    - **CRAM performance (`aln.rs`, `early.rs`, `normal.rs`, `rearr.rs`)**: Replaced `Query::records()` (`RecordBuf` conversion on all records) with direct `cram::Record` iteration and reused `bam::Record` buffers; added O(1) `.crai` `has_records`, `.crai`-guided chunk skipping and giant-slice coalescing (`span > 2 * CHUNK_SIZE`, preventing 179× redundant reference MD5 across sparse panel gaps), rolling 256 kb `cram_ref` windows, sparse `.crai` library sampling, and shared `RefRepo` across tumor + normal CRAMs (including BND normal filtering). Cuts **COLO829 somatic panel CRAM** CPU **4.78×** (`1,203.9s -> 251.7s`), wall **2.73×** (`488.7s -> 179.3s`), and peak RSS **-740 MB** (`3.17 GB -> 2.43 GB`); cuts **HG002 WGS CRAM (`chr18–22`)** CPU another **-8.5%** (`2,717.3s -> 2,487.6s`, **5.43× less CPU than Manta 1.6.0**) and peak RSS by **-81 to -176 MB** across all 5 chromosomes (`chr18`: `1,536 -> 1,360 MB`, `-31.5%` vs baseline).
+    - **Unbiased deletion `REFR` (`verify.rs`, `normal.rs`)**: Removed the arbitrary `>= 120 bp` discontinuity so ALL deletions (`cand.svlen < 0`) use `(ref_left + ref_right).div_ceil(2)` (the exact unbiased estimator at every length, fixing 1.4×–1.9× `REFR` inflation on `50–119 bp` deletions). Rescued **5 `LowAlleleFraction` TPs** (including **4 Manta-only `DEL nonTR`** calls: `chr18:5457106`, `chr18:64822715`, `chr19:36972540`, `chr19:39634064`).
+    - **Mean-based deterministic PE deletion clustering (`call.rs`, `early.rs`)**: Compare each pair's `tlen` against the cluster's running mean (`<= 4.5 * sigma`) instead of the extreme leftmost upper-tail seed `c[0]` (`<= 3.0 * sigma`), and sort `ev.pairs` deterministically by `(left_end, right_start, tlen, frag)`. Prevents fragmenting large deletions at tight library sigma (keeping COLO829 somatic at **`60/62 = 96.8%, 0 FP, 98.4% F1`** under true `ins = 533 ± 116 bp`, and rescuing `chr19:2128585` `DEL 398` on HG002).
 - **Tried & reverted**:
   - **`#4b` (read-guided `OhPair` tip extension + overlap stitching in `verify.rs`)**: `+2` strict TPs (`chr19:44941431`, `chr19:56237966`) vs `+2` strict FPs (`chr20:18675822`, `chr20:61823246`, wrong-length TR insertions) for +145 lines of code — reverted.
-- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `427`** vs **Manta-only `95`** (4.49× ratio); Location-aware **`svx`-only `682`** vs **Manta-only `91`** (7.49× ratio).
+- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `428`** vs **Manta-only `91`** (4.70× ratio); Location-aware **`svx`-only `683`** vs **Manta-only `87`** (7.85× ratio).
 

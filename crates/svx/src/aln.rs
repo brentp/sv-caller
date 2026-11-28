@@ -1,17 +1,19 @@
 //! Unified indexed BAM / CRAM reader built on noodles.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use noodles_bam as bam;
 use noodles_bgzf as bgzf;
+use noodles_core::region::Interval;
 use noodles_core::Region;
 use noodles_cram as cram;
 use noodles_fasta as nfasta;
 use noodles_sam as sam;
 use noodles_sam::alignment::record::cigar::op::Kind as CigarKind;
 use noodles_sam::alignment::record::data::field::{Tag, Value};
+use noodles_sam::alignment::Record as SamRecord;
 
 pub type RefRepo = nfasta::Repository;
 
@@ -30,6 +32,54 @@ fn is_cram(path: &Path) -> io::Result<bool> {
     Ok(path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cram")))
+}
+
+fn crai_record_intersects(
+    rec: &cram::crai::Record,
+    ref_id: usize,
+    interval: Interval,
+) -> bool {
+    if rec.reference_sequence_id() != Some(ref_id) {
+        return false;
+    }
+    if interval.start().is_none() && interval.end().is_none() {
+        return true;
+    }
+    let Some(start) = rec.alignment_start() else {
+        return false;
+    };
+    let span = rec.alignment_span();
+    if span == 0 {
+        return false;
+    }
+    let Some(end) = start.checked_add(span - 1) else {
+        return false;
+    };
+    interval.intersects((start..=end).into())
+}
+
+fn cram_record_intersects(
+    rec: &cram::Record<'_>,
+    header: &sam::Header,
+    ref_id: usize,
+    interval: Interval,
+) -> io::Result<bool> {
+    let Some(id) = rec.reference_sequence_id(header).transpose()? else {
+        return Ok(false);
+    };
+    if id != ref_id {
+        return Ok(false);
+    }
+    if interval.start().is_none() && interval.end().is_none() {
+        return Ok(true);
+    }
+    let Some(start) = rec.alignment_start().transpose()? else {
+        return Ok(false);
+    };
+    let Some(end) = rec.alignment_end().transpose()? else {
+        return Ok(false);
+    };
+    Ok(interval.intersects((start..=end).into()))
 }
 
 impl AlnReader {
@@ -57,9 +107,22 @@ impl AlnReader {
         }
     }
 
-    pub fn open(path: &Path, reference: &Path) -> io::Result<Self> {
-        let repo = Self::open_shared_repo(path, reference)?;
-        Self::open_with_repo(path, repo)
+    /// Open `path` as BAM or CRAM, reusing `shared_repo` when `path` is CRAM (or creating one
+    /// from `reference` if `shared_repo` is `None`). Safe for mixed BAM/CRAM tumor-normal pairs.
+    pub fn open_with_shared_repo(
+        path: &Path,
+        shared_repo: Option<RefRepo>,
+        reference: &Path,
+    ) -> io::Result<Self> {
+        if is_cram(path)? {
+            let repo = match shared_repo {
+                Some(r) => Some(r),
+                None => Self::open_shared_repo(path, reference)?,
+            };
+            Self::open_with_repo(path, repo)
+        } else {
+            Self::open_with_repo(path, None)
+        }
     }
 
     pub fn is_cram(&self) -> bool {
@@ -76,8 +139,186 @@ impl AlnReader {
     pub fn has_records(&mut self, header: &sam::Header, region: &Region) -> io::Result<bool> {
         match self {
             Self::Bam(r) => Ok(r.query(header, region)?.records().next().is_some()),
-            Self::Cram(r) => Ok(r.query(header, region)?.records().next().is_some()),
+            Self::Cram(r) => {
+                let Some(ref_id) = header.reference_sequences().get_index_of(region.name()) else {
+                    return Ok(false);
+                };
+                Ok(r.index()
+                    .iter()
+                    .any(|rec| crai_record_intersects(rec, ref_id, region.interval())))
+            }
         }
+    }
+
+    /// Build CRAM-index-aware `(start, end)` chunks aligned to the `chunk_size` grid:
+    /// - Skips empty chunks that intersect no `.crai` slice (e.g. acrocentric p-arms / gaps).
+    /// - Coalesces consecutive chunks that intersect only the same giant sparse `.crai` slice
+    ///   (`alignment_span > 2 * chunk_size`, common in panel/targeted CRAMs) so that slice and
+    ///   its reference MD5 are decoded once instead of hundreds of times.
+    /// - Returns identical `(start, end)` chunks on dense WGS CRAMs.
+    pub fn cram_chunks(
+        &self,
+        tid: usize,
+        reg_start: i64,
+        reg_end: i64,
+        chunk_size: i64,
+        pad: i64,
+    ) -> Option<Vec<(i64, i64)>> {
+        let Self::Cram(r) = self else {
+            return None;
+        };
+        let giant_thresh = 2 * chunk_size;
+        // Collect (0-based lo, hi, offset, is_giant) for slices on `tid` overlapping `[reg_start, reg_end)`.
+        let mut slices: Vec<(i64, i64, u64, bool)> = Vec::new();
+        for rec in r.index() {
+            if rec.reference_sequence_id() != Some(tid) {
+                continue;
+            }
+            let Some(st) = rec.alignment_start() else {
+                continue;
+            };
+            let span = rec.alignment_span() as i64;
+            if span <= 0 {
+                continue;
+            }
+            let lo = usize::from(st) as i64 - 1;
+            let hi = lo + span;
+            if hi <= reg_start || lo >= reg_end {
+                continue;
+            }
+            slices.push((lo, hi, rec.offset(), span > giant_thresh));
+        }
+        if slices.is_empty() {
+            return Some(Vec::new());
+        }
+        slices.sort_unstable_by_key(|&(lo, hi, off, _)| (lo, hi, off));
+
+        // Walk the standard `chunk_size` grid, keeping only chunks that overlap at least one slice,
+        // and recording the sole giant-slice offset when a chunk overlaps ONLY a single giant slice.
+        let mut chunks: Vec<(i64, i64)> = Vec::new();
+        let mut prev_giant: Option<u64> = None;
+        let mut s = reg_start;
+        let mut first_idx = 0usize;
+        while s < reg_end {
+            let e = (s + chunk_size).min(reg_end);
+            let qlo = (s - pad).max(0);
+            let qhi = e + pad;
+            while first_idx < slices.len() && slices[first_idx].1 <= qlo {
+                first_idx += 1;
+            }
+            let mut hit_any = false;
+            let mut only_giant: Option<u64> = None;
+            let mut mixed = false;
+            for &(lo, hi, off, is_giant) in &slices[first_idx..] {
+                if lo >= qhi {
+                    break;
+                }
+                if hi <= qlo {
+                    continue;
+                }
+                hit_any = true;
+                if is_giant {
+                    match only_giant {
+                        None => only_giant = Some(off),
+                        Some(prev_off) if prev_off == off => {}
+                        Some(_) => mixed = true,
+                    }
+                } else {
+                    mixed = true;
+                }
+            }
+            if hit_any {
+                let sole_giant = if !mixed { only_giant } else { None };
+                if let (Some(g), Some(pg), Some(last)) = (sole_giant, prev_giant, chunks.last_mut())
+                    && g == pg
+                    && last.1 == s
+                {
+                    last.1 = e;
+                } else {
+                    chunks.push((s, e));
+                    prev_giant = sole_giant;
+                }
+            } else {
+                prev_giant = None;
+            }
+            s = e;
+        }
+        Some(chunks)
+    }
+
+    /// For sparse/panel CRAMs (any `.crai` slice wider than `2 * chunk_size`, or normal-slice
+    /// coverage below 30% of the region), return up to `max_wins` 4 kb windows anchored on normal
+    /// `.crai` slices so `sample_bam_stats` avoids empty gaps and giant-slice MD5 recomputation.
+    /// Returns `None` for BAM or dense WGS CRAMs.
+    pub fn cram_sparse_sample_windows(
+        &self,
+        tid: usize,
+        reg_start: i64,
+        reg_end: i64,
+        win_len: i64,
+        max_wins: usize,
+        chunk_size: i64,
+    ) -> Option<Vec<(i64, i64)>> {
+        let Self::Cram(r) = self else {
+            return None;
+        };
+        let giant_thresh = 2 * chunk_size;
+        let mut normal_slices: Vec<(i64, i64)> = Vec::new();
+        let mut giant_slices: Vec<(i64, i64)> = Vec::new();
+        let mut normal_cov = 0i64;
+        for rec in r.index() {
+            if rec.reference_sequence_id() != Some(tid) {
+                continue;
+            }
+            let Some(st) = rec.alignment_start() else {
+                continue;
+            };
+            let span = rec.alignment_span() as i64;
+            if span <= 0 {
+                continue;
+            }
+            let lo = (usize::from(st) as i64 - 1).max(reg_start);
+            let hi = (usize::from(st) as i64 - 1 + span).min(reg_end);
+            if hi <= lo {
+                continue;
+            }
+            if span > giant_thresh {
+                giant_slices.push((lo, hi));
+            } else {
+                normal_cov += hi - lo;
+                normal_slices.push((lo, hi));
+            }
+        }
+        let total_span = (reg_end - reg_start).max(1);
+        let is_sparse = !giant_slices.is_empty() || normal_cov * 10 < total_span * 3;
+        if !is_sparse {
+            return None;
+        }
+        let mut pool = if !normal_slices.is_empty() {
+            normal_slices
+        } else {
+            giant_slices
+        };
+        if pool.is_empty() {
+            return Some(Vec::new());
+        }
+        pool.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+        let n = max_wins.min(pool.len());
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let idx = if n == 1 {
+                0
+            } else {
+                (i * (pool.len() - 1)) / (n - 1)
+            };
+            let (lo, hi) = pool[idx];
+            let ws = lo;
+            let we = (ws + win_len).min(hi).min(reg_end);
+            if we > ws {
+                out.push((ws, we));
+            }
+        }
+        Some(out)
     }
 
     pub fn query_each<F>(
@@ -91,15 +332,59 @@ impl AlnReader {
     {
         match self {
             Self::Bam(r) => {
-                for rec in r.query(header, region)?.records() {
-                    let rec = rec?;
+                let mut query = r.query(header, region)?;
+                let mut rec = bam::Record::default();
+                while query.read_record(&mut rec)? != 0 {
                     f(&rec)?;
                 }
             }
             Self::Cram(r) => {
-                for rec in r.query(header, region)?.records() {
-                    let rec = rec?;
-                    f(&rec)?;
+                let ref_id = header
+                    .reference_sequences()
+                    .get_index_of(region.name())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("reference sequence not found in CRAM header: {}", region.name()),
+                        )
+                    })?;
+                let interval = region.interval();
+                let mut offsets: Vec<u64> = Vec::new();
+                for rec in r.index() {
+                    if crai_record_intersects(rec, ref_id, interval) {
+                        let off = rec.offset();
+                        if offsets.last() != Some(&off) {
+                            offsets.push(off);
+                        }
+                    }
+                }
+                if offsets.is_empty() {
+                    return Ok(());
+                }
+                let repo = r.reference_sequence_repository().clone();
+                let mut container = cram::io::reader::Container::default();
+                for off in offsets {
+                    r.get_mut().seek(SeekFrom::Start(off))?;
+                    if r.read_container(&mut container)? == 0 {
+                        break;
+                    }
+                    let compression_header = container.compression_header()?;
+                    for slice_res in container.slices() {
+                        let slice = slice_res?;
+                        let (core_data_src, external_data_srcs) = slice.decode_blocks()?;
+                        let records = slice.records(
+                            repo.clone(),
+                            header,
+                            &compression_header,
+                            &core_data_src,
+                            &external_data_srcs,
+                        )?;
+                        for rec in &records {
+                            if cram_record_intersects(rec, header, ref_id, interval)? {
+                                f(rec)?;
+                            }
+                        }
+                    }
                 }
             }
         }

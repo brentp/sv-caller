@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::aln::{self, AlnReader};
+use crate::aln::{self, AlnReader, RefRepo};
 use crate::assemble::{self, AsmRead, RawRead};
 use crate::call::{self, Call, Kind};
 use crate::early::{self, EarlyConfig};
@@ -50,13 +50,14 @@ pub fn filter_calls_with_normal(
     calls: &mut [Call],
     normal_models: &FxHashMap<CallModelKey, NormalModel>,
     normal_bam: &Path,
+    shared_repo: Option<&RefRepo>,
     chrom: &str,
     contig_len: i64,
     fasta: &Fasta,
     cfg: &EarlyConfig,
     costs: &[f64; 256],
 ) -> std::io::Result<()> {
-    let mut reader = AlnReader::open(normal_bam, &cfg.reference)?;
+    let mut reader = AlnReader::open_with_shared_repo(normal_bam, shared_repo.cloned(), &cfg.reference)?;
     let header = reader.read_header()?;
     let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
     let mut nm_checked = 0usize;
@@ -330,7 +331,7 @@ pub fn filter_calls_with_normal(
                             }
                         }
                     }
-                    if c.kind == Kind::Del && re.saturating_sub(*rs) >= 120 {
+                    if c.kind == Kind::Del && *re > *rs {
                         norm_ref_override = Some((ref_l.len() + ref_r.len()).div_ceil(2) as u32);
                     }
                 }
@@ -378,7 +379,7 @@ pub fn filter_calls_with_normal(
                             }
                         }
                     }
-                    if (*brk_r - *brk_l).abs() >= 120 {
+                    if (*brk_r - *brk_l).abs() > 0 {
                         norm_ref_override =
                             Some((jc.ref_left_frags.len() + jc.ref_right_frags.len()).div_ceil(2) as u32);
                     }
