@@ -624,7 +624,7 @@ pub fn place_overhang_pair(
     // Choose winning family/entry/strand requiring >= 40 bp aligned on at least one overhang and
     // bilateral agreement (either both align to the same family+strand, or one aligns and the
     // opposite overhang carries the matching 3' poly-A/T tail).
-    let (entry, rev, low_opt, high_opt, tail3) = match (hr, hl) {
+    let (entry, rev, low_opt, high_opt, tail3, two_sided_anchored) = match (hr, hl) {
         (Some(a), Some(b)) => {
             let fam_a = family_of(&lib.entries[a.entry].0);
             let fam_b = family_of(&lib.entries[b.entry].0);
@@ -638,13 +638,27 @@ pub fn place_overhang_pair(
             }
             let win_entry = if a.aligned >= b.aligned { a.entry } else { b.entry };
             let r_is_low = !a.rev;
-            let (low, high) = if r_is_low {
-                (a.la - a.qa as i64, b.la + l_seq.len() as i64 - b.qa as i64)
+            let (low, high, r_junc_gap, l_junc_gap) = if r_is_low {
+                (
+                    a.la - a.qa as i64,
+                    b.la + l_seq.len() as i64 - b.qa as i64,
+                    a.qa,
+                    l_seq.len().saturating_sub(b.qa + b.aligned),
+                )
             } else {
-                (b.la - b.qa as i64, a.la + r_seq.len() as i64 - a.qa as i64)
+                (
+                    b.la - b.qa as i64,
+                    a.la + r_seq.len() as i64 - a.qa as i64,
+                    r_seq.len().saturating_sub(a.qa + a.aligned),
+                    b.qa,
+                )
             };
             let t3 = if a.rev { tr == Some(true) } else { tl == Some(false) };
-            (win_entry, a.rev, Some(low), Some(high), t3)
+            let anchored = a.aligned >= 35
+                && b.aligned >= 35
+                && r_junc_gap <= 15
+                && l_junc_gap <= 15;
+            (win_entry, a.rev, Some(low), Some(high), t3, anchored)
         }
         (Some(a), None) => {
             let fam_a = family_of(&lib.entries[a.entry].0);
@@ -653,7 +667,7 @@ pub fn place_overhang_pair(
                 // carries the 3' poly-A tail (`tl == Some(false)`).
                 return None;
             }
-            (a.entry, false, Some(a.la - a.qa as i64), None, true)
+            (a.entry, false, Some(a.la - a.qa as i64), None, true, false)
         }
         (None, Some(b)) => {
             let fam_b = family_of(&lib.entries[b.entry].0);
@@ -662,13 +676,35 @@ pub fn place_overhang_pair(
                 // overhang carries the 3' poly-T tail (`tr == Some(true)`).
                 return None;
             }
-            (b.entry, true, Some(b.la - b.qa as i64), None, true)
+            (b.entry, true, Some(b.la - b.qa as i64), None, true, false)
         }
         (None, None) => return None,
     };
 
-    let (_, _, seq) = extract_consensus(lib, entry, rev, low_opt, high_opt, tail3, true)?;
-    Some((lib.entries[entry].0.clone(), seq))
+    if let Some((_, _, seq)) =
+        extract_consensus(lib, entry, rev, low_opt, high_opt, tail3, true)
+    {
+        return Some((lib.entries[entry].0.clone(), seq));
+    }
+    // Collinear 3'-truncated / internal MEI fragment (e.g. 50-250 bp internal Alu piece) where
+    // both assembled overhangs independently anchor right at the insertion breakpoints on the
+    // same MEI consensus and strand.
+    if two_sided_anchored
+        && let (Some(lo), Some(hi)) = (low_opt, high_opt)
+    {
+        let lib_seq = &lib.entries[entry].1;
+        let lib_len = lib_seq.len() as i64;
+        let a = lo.clamp(0, lib_len);
+        let b = hi.clamp(0, lib_len);
+        if b - a >= 50 {
+            let mut seq = lib_seq[a as usize..b as usize].to_vec();
+            if rev {
+                seq = revcomp(&seq);
+            }
+            return Some((lib.entries[entry].0.clone(), seq));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -762,5 +798,12 @@ mod tests {
             place_overhang_pair(b"TTTTTTTTTTTTTTTT", &ins_rc[ins_rc.len() - 80..], &lib)
                 .expect("antisense tail-only");
         assert_eq!(seq_rc_tail, ins_rc);
+
+        // Internal / 3'-truncated MEI fragment (130 bp, no 3' poly-A tail): both overhangs anchor.
+        let internal = &cons[30..160];
+        let (_, seq_int) =
+            place_overhang_pair(&internal[..60], &internal[internal.len() - 60..], &lib)
+                .expect("internal collinear MEI");
+        assert_eq!(seq_int, internal);
     }
 }

@@ -1299,8 +1299,13 @@ fn verify_oh_pair(
     }
     let (call_alt, call_len, call_fam) =
         if let Some(lib) = ctx.mei_lib
-            && let Some((fam, seq)) = mei::place_overhang_pair(&ohp.r_seq, &ohp.l_seq, lib)
+            && let Some((fam, mut seq)) = mei::place_overhang_pair(&ohp.r_seq, &ohp.l_seq, lib)
         {
+            if ohp.r_brk > ohp.l_brk && ohp.r_brk - ohp.l_brk <= 30 {
+                let mut tsd = ctx.fasta.fetch(ctx.contig_name, ohp.l_brk, ohp.r_brk);
+                tsd.extend_from_slice(&seq);
+                seq = tsd;
+            }
             let len = seq.len() as i64;
             ((!ctx.cfg.mei_symbolic).then_some(seq), len, Some(fam))
         } else {
