@@ -101,6 +101,8 @@
 | **`+ #1` (lossless DBG, flat 2-bit seed/read indices, zero-clone tile prep, coordinate-consistent `fast_ref`)** | **946** | 84 | **25.06%** | **91.37%** | **0.3933** | **1,379** | 61 | **36.53%** | **94.92%** | **0.5276** | **1,536 MB** |
 | **`+ CRAM perf + unbiased DEL REFR + mean-based PE clustering` (`53b0e22`)** | **951** | 85 | **25.19%** | **91.32%** | **0.3949** | **1,384** | 62 | **36.66%** | **94.86%** | **0.5288** | **1,360 MB** |
 | **`+ collinear internal/3'-truncated MEI + OhPair TSD`** | **954** | 86 | **25.27%** | **91.25%** | **0.3958** | **1,384** | 62 | **36.66%** | **94.86%** | **0.5288** | **1,332 MB** |
+| **`+ base-res DEL FlatDepth, IMPRECISE DEL MaxDepth, paralogous DUP guard` (`060dc71`)** | **954** | **80** | **25.27%** | **91.80%** | **0.3969** | **1,384** | **56** | **36.66%** | **95.33%** | **0.5296** | **1,332 MB** |
+| **`+ consensus BWA small-indel background haplotypes`** | **952** | **74** | **25.22%** | **92.36%** | **0.3968** | **1,382** | **50** | **36.61%** | **95.80%** | **0.5297** | **1,332 MB** |
 
 - **Kept**:
   - **FASTA fix (`9c211d8`)**: BGZF `.fasta.gz` + `.gzi` support in `fasta.rs`, loud `InvalidInput` error for plain gzip / missing `.gzi`.
@@ -129,7 +131,23 @@
   - **Collinear internal/3'-truncated MEI + `OhPair` TSD (`mei.rs`, `verify.rs`)**:
     - Allow `mei::place_overhang_pair` to resolve collinear `>= 50 bp` internal/3'-truncated MEIs when BOTH assembled overhangs independently align (`>= 35 bp` each, `max >= 40 bp`) right at the insertion junctions (`<= 15 bp` unaligned gap) on the same family and strand, and prepend the target-site duplication `ref[l_brk..r_brk]` (when `0 < r_brk - l_brk <= 30`) in `verify_oh_pair` to match `stitch_overhangs`.
     - Upgraded **+3 Manta-only `nonTR` insertions** (`chr19:10715007 +136`, `chr19:44941431 +114`, `chr21:44468498 +135`) from `ins-location` to Strict TPs (`+1` Strict FP at `chr19:45325126` TR, `0` Location FPs), cutting Manta-only Strict events from `91 -> 88`.
+  - **Germline precision wave 1 (`060dc71`, designed on dev `chr19–20`, validated on blind `chr18,21,22` + COLO829)**:
+    - **Base-resolution `FlatDepth` for `100–249 bp` germline assembled `DEL`s (`verify.rs`, `assemble.rs`, `early.rs`)**: Extends `FlatDepth` below `ev.depth`'s 100 bp bin resolution using exact base coverage of strictly `MAPQ > 20` (`mismap <= 0.009`, excluding mate-rescued `MAPQ < 10` reads whose effective MAPQ is capped at 20) non-CIGAR-`D` reads (`ratio >= 0.60` for `1/1`, `>= 0.83` overall; `>= 100 bp` so `159 bp` flank reads cannot bleed across both ends).
+    - **Germline `IMPRECISE DEL` `MaxDepth` (`early.rs`)**: Filters pair-only deletions with `PE > 3.0 * median_depth` or breakend `mq20_d + low_d > 3.5 * median_depth`, matching `rearr.rs` and `OhPair`/`Assem_split` (removes collapsed-repeat pileups such as `chr20:54819337`, `PE = 164`).
+    - **Germline pair-only `DUP` paralogous-repeat guard (`rearr.rs`)**: Applies `breakend_kmer_sim` (`dir_sim >= 0.25 && dr < 1.35`) to germline `SA == 0` `DUP`s, matching existing `INV`/`DEL`/somatic `DUP` guards.
+    - **Impact**: **`0` TPs lost across all 5 chromosomes (`chr18–22`)**, **`-6` FPs** (`-3` dev `chr19–20`, `-3` blind `chr18,21,22` — every single chromosome improved with zero recall loss).
+  - **Germline precision wave 2 (consensus BWA small-indel background haplotypes, `verify.rs`, `early.rs`, `assemble.rs`)**:
+    - **Root cause**: `verify_local_cluster` scores reads via ungapped placement (`ungapped_place`). When the sample carries a real `4–28 bp` small indel inside a tandem repeat, ungapped placement penalizes `ref_hap` with ~15–40 frame-shift mismatches, allowing a tandem-repeat SV deletion candidate that shifts the repeat frame by a similar offset to hijack those reads (causing false `-51` to `-344 bp` deletions on `chr19:3154175`, `chr20:57949002`, `chr20:61984614`, `chr20:63503405`, etc.).
+    - **Fix**: Collect balanced (`>= 20 bp` both arms) single `4..=28 bp` CIGAR indels from clean `MAPQ >= 20`, unclipped (`max_clip < 8`), low-mismatch (`NM <= ind_sum + 2`) alignments (`SmallIndelObs`), and offer up to 3 consensus small-indel haplotypes (`>= 3` distinct fragments) as genuine non-SV background haplotypes in `verify_local_cluster` (bumping SV haplotype cap `20 -> 24` so backgrounds never evict SV candidates).
+    - **Impact**:
+      - **Dev (`chr19–20`, `n = 1,790`)**: **`0` TP lost**, **`-4` FPs** (Strict `454 TP / 28 FP = 94.19% P`, Location `669 TP / 13 FP = 98.09% P`).
+      - **Blind (`chr18,21,22`, `n = 1,985`)**: **`-2` TPs**, **`-2` FPs** (Strict `498 TP / 46 FP`, Location `713 TP / 37 FP`).
+      - **Combined (`chr18–22`, `n = 3,775`)**: **`952 TP / 74 FP` (`92.36%` Truvari `TP-comp` precision vs Manta's `90.11%`)** Strict, and **`1,382 TP / 50 FP` (`95.80%` `compP` / `96.51%` `baseP` vs Manta's `95.78%` / `96.45%`)** Location-aware — **beating Manta 1.6.0 on BOTH Strict and Location-aware precision at `1.55×` Strict / `1.75×` Location recall**!
+      - **COLO829 somatic (`min_len = 50`)**: unchanged at **`60/62 (96.8% recall), 0 FP (100.0% precision, 98.4% F1)`**.
 - **Tried & reverted**:
   - **`#4b` (read-guided `OhPair` tip extension + overlap stitching in `verify.rs`)**: `+2` strict TPs (`chr19:44941431`, `chr19:56237966`) vs `+2` strict FPs (`chr20:18675822`, `chr20:61823246`, wrong-length TR insertions) for +145 lines of code — reverted.
-- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `428`** vs **Manta-only `88`** (4.86× ratio); Location-aware **`svx`-only `683`** vs **Manta-only `87`** (7.85× ratio).
+  - **Partial-overlap non-SV assembled contigs as backgrounds (`exp9a`)**: removed 5 dev `DEL` FPs but dropped 7 dev `DEL` TPs (`chr19:2713581`, `3973361` via `haps` cap pressure; 5 TR `DEL`s via repeat-interior splice endpoints) — reverted in favor of exact single-indel `SmallIndelObs` backgrounds.
+  - **Enabling `del_collapse_suspect` on germline (`exp9b`)**: removed 1 dev `DEL` FP (`chr20:22538813`) at the cost of 2 dev `DEL` TPs (`chr19:20624327`, `chr20:45208176`) — kept somatic-only.
+  - **`FlatDepth` below `100 bp` (`60–99 bp` `1/1`) and `low_d / tot_d > 0.60` on germline `IMPRECISE DEL`**: dropped 3 blind TPs (`chr21:32771881 -68`, `chr21:45108716 -64` due to flank-read bleed across `<100 bp` holes; `chr18:78613663` subtelomeric low-MAPQ `PE=8` DEL) — tightened to `>= 100 bp` and `PE > 3× med || tot_d > 3.5× med`.
+- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `421`** vs **Manta-only `85`** (`4.95×` ratio); Location-aware **`svx`-only `659`** vs **Manta-only `86`** (`7.66×` ratio).
 

@@ -15,7 +15,7 @@ use std::time::Instant;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::aln::{self, AlnReader};
-use crate::assemble::{self, RawRead, TileStats, DEFAULT_QUAL};
+use crate::assemble::{self, RawRead, SmallIndelObs, TileStats, DEFAULT_QUAL};
 use crate::call::{self, Call, CallParams, Kind};
 use crate::contig::{self, AlignedContig, CandidateEvent, Overhang};
 use crate::fasta::Fasta;
@@ -255,6 +255,7 @@ fn process_chunk(
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
 
     let mut reads: Vec<RawRead> = Vec::new();
+    let mut chunk_small_indels: Vec<SmallIndelObs> = Vec::new();
     let mut depth_bins: FxHashMap<usize, u32> = FxHashMap::default();
     let mut low_mq_depth_bins: FxHashMap<usize, u32> = FxHashMap::default();
     let mut chunk_clips: Vec<ScanClip> = Vec::new();
@@ -300,6 +301,9 @@ fn process_chunk(
             let mut q = 0usize;
             let mut max_clip = 0u32;
             let mut max_indel = 0u32;
+            let mut ind_sum = 0u32;
+            let mut small_cand: Option<(i64, u16, usize, usize)> = None;
+            let mut small_cand_many = false;
             let ops = aln::cigar_ops(rec)?;
             let last = ops.len().saturating_sub(1);
             for (i, &(op, len)) in ops.iter().enumerate() {
@@ -327,6 +331,17 @@ fn process_chunk(
                     b'D' | b'N' => {
                         if op == b'D' {
                             max_indel = max_indel.max(len);
+                            ind_sum = ind_sum.saturating_add(len);
+                            if (4..=28).contains(&len)
+                                && q >= 20
+                                && dec.seq.len().saturating_sub(q) >= 20
+                            {
+                                if small_cand.is_none() {
+                                    small_cand = Some((r, len as u16, 0, 0));
+                                } else {
+                                    small_cand_many = true;
+                                }
+                            }
                             if len >= 15 {
                                 has_cigar_del = true;
                             }
@@ -339,11 +354,24 @@ fn process_chunk(
                     }
                     b'I' => {
                         max_indel = max_indel.max(len);
+                        ind_sum = ind_sum.saturating_add(len);
+                        let q_end = q + len as usize;
+                        if (4..=28).contains(&len)
+                            && q >= 20
+                            && dec.seq.len().saturating_sub(q_end) >= 20
+                            && q_end <= dec.seq.len()
+                        {
+                            if small_cand.is_none() {
+                                small_cand = Some((r, 0, q, q_end));
+                            } else {
+                                small_cand_many = true;
+                            }
+                        }
                         if len >= 5 {
                             has_signal = true;
                             has_indel = true;
                         }
-                        q += len as usize;
+                        q = q_end;
                     }
                     b'S' => {
                         max_clip = max_clip.max(len);
@@ -373,7 +401,8 @@ fn process_chunk(
             if max_clip >= 12 || max_indel >= 30 {
                 has_sv_clip = true;
             }
-            if dec.mapq >= 20 && max_clip < 8 && max_indel < 12 {
+            let need_small = small_cand.is_some() && !small_cand_many;
+            if dec.mapq >= 20 && max_clip < 8 && (max_indel < 12 || need_small) {
                 let nm = match aln::edit_distance(rec)? {
                     Some(n) => Some(n),
                     None if is_cram => {
@@ -408,7 +437,20 @@ fn process_chunk(
                     None => None,
                 };
                 if let Some(n) = nm {
-                    bwa_clean_nm = n.clamp(0, 254) as u8;
+                    if max_indel < 12 {
+                        bwa_clean_nm = n.clamp(0, 254) as u8;
+                    }
+                    if need_small
+                        && n <= i64::from(ind_sum) + 2
+                        && let Some((ipos, del_len, q_lo, q_hi)) = small_cand
+                    {
+                        chunk_small_indels.push(SmallIndelObs {
+                            pos: ipos,
+                            del_len,
+                            ins_seq: dec.seq[q_lo..q_hi].to_vec(),
+                            frag: dec.frag,
+                        });
+                    }
                 }
             }
             if owned && dec.mapq >= 20 {
@@ -612,6 +654,8 @@ fn process_chunk(
         Ok(())
     })?;
 
+    chunk_small_indels.sort_unstable_by_key(|x| x.pos);
+
     let costs = seq::mismatch_costs();
     let mut chunk_calls: Vec<Call> = Vec::new();
     let mut chunk_normal_models: Vec<(CallModelKey, NormalModel)> = Vec::new();
@@ -813,12 +857,15 @@ fn process_chunk(
                 }
             }
             let raw_verify = assemble::build_verify_reads(&tile_raw, ctx.cfg.mismap);
+            let si_lo = chunk_small_indels.partition_point(|x| x.pos < lo);
+            let si_hi = chunk_small_indels.partition_point(|x| x.pos <= hi);
             let vctx = VerifyCtx {
                 tid: ctx.tid,
                 contig_name: ctx.contig_name,
                 fasta: ctx.fasta,
                 reads: &raw_verify,
                 aligned_contigs: &aligned_contigs,
+                small_indels: &chunk_small_indels[si_lo..si_hi],
                 cfg: ctx.cfg,
                 est_median_depth: ctx.est_median_depth,
                 costs: &costs,

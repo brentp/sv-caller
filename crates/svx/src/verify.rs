@@ -2,7 +2,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::assemble::AsmRead;
+use crate::assemble::{AsmRead, SmallIndelObs};
 use crate::call::{self, Call, Kind};
 use crate::contig::{AlignedContig, CandidateEvent, OhPair};
 use crate::early::EarlyConfig;
@@ -494,6 +494,7 @@ pub struct VerifyCtx<'a> {
     pub fasta: &'a Fasta,
     pub reads: &'a [AsmRead],
     pub aligned_contigs: &'a [AlignedContig],
+    pub small_indels: &'a [SmallIndelObs],
     pub cfg: &'a EarlyConfig,
     pub est_median_depth: f64,
     pub costs: &'a [f64; 256],
@@ -576,6 +577,19 @@ fn verify_local_cluster(
         }
     }
 
+    // Also offer consensus BWA-aligned small-indel (4..=28 bp) background haplotypes supported by
+    // >= 3 distinct clean fragments so ungapped placement scores real small indels accurately
+    // instead of letting a frame-shifted tandem-repeat SV candidate hijack them.
+    add_small_indel_backgrounds(
+        ctx.small_indels,
+        &ref_hap,
+        win_lo,
+        min_s,
+        max_e,
+        &mut haps,
+        &mut hap_evs,
+    );
+
     // Next add SV-carrying assembled contigs (exact anchor-snapped, zero frame-shift).
     let mut covered_cands: Vec<bool> = vec![false; local_cands.len()];
     for ac in ctx.aligned_contigs {
@@ -598,7 +612,7 @@ fn verify_local_cluster(
                     && local_cands.iter().any(|c| same_ev(c, e))
             })
             .collect();
-        if relevant.is_empty() || haps.len() >= 20 || haps.contains(&h) {
+        if relevant.is_empty() || haps.len() >= 24 || haps.contains(&h) {
             continue;
         }
         let mut ev_list = Vec::new();
@@ -620,7 +634,7 @@ fn verify_local_cluster(
             // For EVERY event on `h`, also offer the exact SV-reverted haplotype so flanking SNPs
             // or companion events cannot inflate support for a false repeat call.
             for (ei, (_, rs, re, hs, he)) in ev_list.iter().enumerate() {
-                if *he <= h.len() && *re <= ref_hap.len() && haps.len() < 28 {
+                if *he <= h.len() && *re <= ref_hap.len() && haps.len() < 32 {
                     let mut h_nosv = Vec::with_capacity(h.len() - (he - hs) + (re - rs));
                     h_nosv.extend_from_slice(&h[..*hs]);
                     h_nosv.extend_from_slice(&ref_hap[*rs..*re]);
@@ -1461,4 +1475,116 @@ fn verify_junction(
         ));
     }
     Some(call)
+}
+
+fn add_small_indel_backgrounds(
+    small_indels: &[SmallIndelObs],
+    ref_hap: &[u8],
+    win_lo: i64,
+    min_s: i64,
+    max_e: i64,
+    haps: &mut Vec<Vec<u8>>,
+    hap_evs: &mut Vec<Vec<HapEvent>>,
+) {
+    if small_indels.is_empty() {
+        return;
+    }
+    let mut by_indel: FxHashMap<(i64, u16, &[u8]), FxHashSet<u64>> = FxHashMap::default();
+    for obs in small_indels {
+        if obs.pos >= min_s - 40 && obs.pos <= max_e + 40 {
+            by_indel
+                .entry((obs.pos, obs.del_len, obs.ins_seq.as_slice()))
+                .or_default()
+                .insert(obs.frag);
+        }
+    }
+    let mut ranked: Vec<(usize, i64, u16, &[u8])> = by_indel
+        .into_iter()
+        .filter_map(|((pos, del_len, ins_seq), frags)| {
+            (frags.len() >= 3).then_some((frags.len(), pos, del_len, ins_seq))
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(b.3))
+    });
+    for &(_, pos, del_len, ins_seq) in ranked.iter().take(3) {
+        if pos <= win_lo + 20 {
+            continue;
+        }
+        let rel = (pos - win_lo) as usize;
+        let del = del_len as usize;
+        if rel + del + 20 > ref_hap.len() {
+            continue;
+        }
+        let mut h = Vec::with_capacity(ref_hap.len() - del + ins_seq.len());
+        h.extend_from_slice(&ref_hap[..rel]);
+        h.extend_from_slice(ins_seq);
+        h.extend_from_slice(&ref_hap[rel + del..]);
+        if !haps.contains(&h) && haps.len() < 11 {
+            haps.push(h);
+            hap_evs.push(Vec::new());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_indel_backgrounds_require_three_distinct_frags_and_splice_exactly() {
+        let mut ref_hap = Vec::with_capacity(300);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..300 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ref_hap.push(b"ACGT"[(x >> 62) as usize]);
+        }
+        let win_lo = 1000i64;
+        let obs = vec![
+            // 3 distinct frags for a 12 bp deletion at pos 1150 -> accepted.
+            SmallIndelObs { pos: 1150, del_len: 12, ins_seq: Vec::new(), frag: 1 },
+            SmallIndelObs { pos: 1150, del_len: 12, ins_seq: Vec::new(), frag: 2 },
+            SmallIndelObs { pos: 1150, del_len: 12, ins_seq: Vec::new(), frag: 3 },
+            // 3 reads but only 2 distinct frags for a 6 bp insertion -> rejected.
+            SmallIndelObs { pos: 1160, del_len: 0, ins_seq: b"GATTAC".to_vec(), frag: 10 },
+            SmallIndelObs { pos: 1160, del_len: 0, ins_seq: b"GATTAC".to_vec(), frag: 10 },
+            SmallIndelObs { pos: 1160, del_len: 0, ins_seq: b"GATTAC".to_vec(), frag: 11 },
+            // 3 distinct frags for an 8 bp insertion at pos 1140 -> accepted.
+            SmallIndelObs { pos: 1140, del_len: 0, ins_seq: b"CGTACGTA".to_vec(), frag: 20 },
+            SmallIndelObs { pos: 1140, del_len: 0, ins_seq: b"CGTACGTA".to_vec(), frag: 21 },
+            SmallIndelObs { pos: 1140, del_len: 0, ins_seq: b"CGTACGTA".to_vec(), frag: 22 },
+        ];
+        let mut haps = vec![ref_hap.clone()];
+        let mut hap_evs = vec![Vec::new()];
+        add_small_indel_backgrounds(&obs, &ref_hap, win_lo, 1130, 1200, &mut haps, &mut hap_evs);
+        assert_eq!(haps.len(), 3, "expected ref + 2 consensus small-indel backgrounds");
+        assert!(hap_evs.iter().all(|e| e.is_empty()));
+
+        let mut expected_ins = Vec::new();
+        expected_ins.extend_from_slice(&ref_hap[..140]);
+        expected_ins.extend_from_slice(b"CGTACGTA");
+        expected_ins.extend_from_slice(&ref_hap[140..]);
+        let mut expected_del = Vec::new();
+        expected_del.extend_from_slice(&ref_hap[..150]);
+        expected_del.extend_from_slice(&ref_hap[162..]);
+        assert!(haps.contains(&expected_ins));
+        assert!(haps.contains(&expected_del));
+
+        // Verify ungapped_place places a read spanning the 12 bp deletion with 0 mismatches on the
+        // small-indel background vs many mismatches on ref_hap.
+        let read = expected_del[80..230].to_vec();
+        let qual = vec![30u8; read.len()];
+        let costs = crate::seq::mismatch_costs();
+        let (m_ref, _, _) = ungapped_place(&read, &qual, &ref_hap, &place_seed_index(&ref_hap), &costs);
+        let (m_bg, _, _) =
+            ungapped_place(&read, &qual, &expected_del, &place_seed_index(&expected_del), &costs);
+        assert_eq!(m_bg, 0);
+        assert!(
+            m_ref >= MAX_MISMATCHES,
+            "expected ungapped placement on ref_hap to saturate MAX_MISMATCHES ({MAX_MISMATCHES}), got {m_ref}"
+        );
+    }
 }

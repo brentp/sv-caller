@@ -69,6 +69,18 @@ pub struct AsmRead {
     pub tlen: i32,
 }
 
+/// A balanced small CIGAR indel (4..=28 bp) observed on a clean high-MAPQ unclipped alignment.
+/// Offered as a non-SV consensus background haplotype in `verify_local_cluster` so ungapped read
+/// placement cannot penalize real small indels against `ref_hap` and let frame-shifted tandem-repeat
+/// SV candidates hijack those reads.
+#[derive(Clone, Debug)]
+pub struct SmallIndelObs {
+    pub pos: i64,
+    pub del_len: u16,
+    pub ins_seq: Vec<u8>,
+    pub frag: u64,
+}
+
 #[derive(Default)]
 pub struct TileStats {
     pub tiles_total: AtomicU64,
