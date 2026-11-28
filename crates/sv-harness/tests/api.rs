@@ -311,7 +311,7 @@ fn comparison_reports_length_resolution_and_checks_experiment_inputs() {
 }
 
 #[test]
-#[cfg(all(feature = "bwa", feature = "production"))]
+#[cfg(feature = "bwa")]
 fn comparison_cli_enforces_recall_and_writes_the_work_queue() {
     let dir = tempfile::tempdir().unwrap();
     let baseline = comparison_baseline(dir.path());
@@ -380,7 +380,7 @@ fn legacy_reports_default_to_original_matching_rules() {
 }
 
 #[test]
-#[cfg(all(feature = "bwa", feature = "production"))]
+#[cfg(feature = "bwa")]
 fn small_variant_cli_rejects_a_zero_minimum_before_loading_inputs() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_sv-harness"))
         .args([
