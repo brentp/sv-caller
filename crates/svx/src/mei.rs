@@ -350,6 +350,7 @@ fn extract_consensus(
     low_opt: Option<i64>,
     high_opt: Option<i64>,
     tail3: bool,
+    allow_core_end: bool,
 ) -> Option<(i64, i64, Vec<u8>)> {
     let lib_seq = &lib.entries[entry].1;
     let lib_len = lib_seq.len() as i64;
@@ -364,6 +365,12 @@ fn extract_consensus(
         fam != "L1" && high_opt.is_some()
     } else if high_opt.is_none() {
         tail3
+    } else if allow_core_end {
+        let core_end = lib_seq
+            .iter()
+            .rposition(|&x| x != b'A')
+            .map_or(0, |i| i as i64 + 1);
+        tail3 || b >= lib_len - TAIL_RUN as i64 || b >= core_end - 5
     } else {
         tail3 || b >= lib_len - TAIL_RUN as i64
     };
@@ -547,7 +554,8 @@ pub fn calls(
             }
         }
         let tail3 = fam.iter().any(|m| m.tail && m.right == rev);
-        let Some((a, b, seq)) = extract_consensus(lib, entry, rev, median(lows), median(highs), tail3)
+        let Some((a, b, seq)) =
+            extract_consensus(lib, entry, rev, median(lows), median(highs), tail3, false)
         else {
             continue;
         };
@@ -659,7 +667,7 @@ pub fn place_overhang_pair(
         (None, None) => return None,
     };
 
-    let (_, _, seq) = extract_consensus(lib, entry, rev, low_opt, high_opt, tail3)?;
+    let (_, _, seq) = extract_consensus(lib, entry, rev, low_opt, high_opt, tail3, true)?;
     Some((lib.entries[entry].0.clone(), seq))
 }
 
