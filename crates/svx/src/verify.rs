@@ -991,7 +991,10 @@ fn verify_local_cluster(
                                 no_clip_flat = true;
                             }
                         }
-                        let one_sided_tr = (!ctx.cfg.somatic || alt_frags.len() >= 10)
+                        let hom_bridged =
+                            !ctx.cfg.somatic && gt_hap == (1, 1) && ref_frags.is_empty() && bridge >= 5;
+                        let one_sided_tr = !hom_bridged
+                            && (!ctx.cfg.somatic || alt_frags.len() >= 10)
                             && (pos_right == 0
                                 || (pos_left == 0
                                     && med_tl > 0

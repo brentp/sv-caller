@@ -1119,6 +1119,21 @@ fn filter_assembled_calls(
     }
 
     for c in dedup_calls.iter_mut() {
+        // On long-read-length / BWA-MEM2 alignments, reads spanning a tandem-repeat deletion can
+        // align cleanly to an adjacent repeat copy (NM <= 3), triggering `LowSupport` despite
+        // homozygous bridging (`1/1`, `REFR == 0`) or clear copy-number loss (`DEPTHR <= 0.35`).
+        if !cfg.somatic
+            && c.assembled
+            && c.kind == Kind::Del
+            && !c.filters.is_empty()
+            && c.filters.iter().all(|&f| f == "LowSupport")
+            && c.frags.len() >= cfg.min_support.max(4)
+            && c.bridge.is_some_and(|b| b >= 3)
+            && ((c.gt == (1, 1) && c.ref_reads == 0)
+                || c.depth_ratio.is_some_and(|r| r <= 0.35))
+        {
+            c.filters.clear();
+        }
         if !c.filters.is_empty() {
             continue;
         }
