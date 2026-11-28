@@ -87,4 +87,25 @@
    - On the prior 30× NovaSeq PCR-free BWA-MEM BAM (`ins = 380 ± 164 bp`, 2×151 bp), `svx` v26 achieved `1,049` strict / `1,596` location-aware TPs across `chr18–22` (vs Manta `630 / 784`). On this `HG002_Illumina_30x_BWA-MEM2.cram` (`ins = 421 ± 98 bp`, 2×159 bp, 11.3% duplicates), Manta stayed nearly flat (`614 / 788`) while `svx` dropped to `928 / 1,364`.
    - Two mechanisms account for the difference:
      1. **Lower read-pair overlap rate (`9.3–9.7%` merged pairs)**: The tighter, longer insert size (`421 ± 98 bp` vs `380 ± 164 bp`) yields far fewer merged super-reads (200–280 bp) for `k = 135` assembly across 100–300 bp tandem repeats.
-     2. **`sv_bwa_frags.len() < 2` (`bwa_clean_nm >= 4`) filtering assembled TR SVs as `LowSupport`**: `filtered:LowSupport` accounts for **243** missed truth SVs across `chr18–22` (`71` on `chr20` alone, double the `35` on the earlier NovaSeq BAM). Inspecting examples such as `chr20:18776542` (homozygous 226 bp TR deletion, `SUPPORT=11`, `BRIDGE=23`, `REFR=0`, `DEPTHR=0.08`, TLEN `585–760 bp`) shows BWA-MEM2 aligns 159 bp reads across adjacent repeat units cleanly as `159M` with `MAPQ=21–39` and `NM <= 3`, so `bwa_clean_nm < 4` excludes them from `sv_bwa_frags` despite overwhelming assembly bridging, depth drop, and stretched insert sizes. Relaxing `sv_bwa_frags` when deletions/insertions are strongly confirmed by depth ratio or pair-TLEN shift (or high homozygous `BRIDGE` with `REFR=0`) is a promising structural improvement to investigate.
+     2. **`sv_bwa_frags.len() < 2` (`bwa_clean_nm >= 4`) filtering assembled TR SVs as `LowSupport`**: `filtered:LowSupport` accounts for **243** missed truth SVs across `chr18–22` (`71` on `chr20` alone, double the `35` on the earlier NovaSeq BAM). Inspecting examples such as `chr20:18776542` (homozygous 226 bp TR deletion, `SUPPORT=11`, `BRIDGE=23`, `REFR=0`, `DEPTHR=0.08`, TLEN `585–760 bp`) shows BWA-MEM2 aligns 159 bp reads across adjacent repeat units cleanly as `159M` with `MAPQ=21–39` and `NM <= 3`, so `bwa_clean_nm < 4` excludes them from `sv_bwa_frags` despite overwhelming assembly bridging, depth drop, and stretched insert sizes.
+
+## Follow-up Experiments (`#2`, `#3`, `#4`, `#5`)
+
+| Stage (`chr18–22`, `n = 3,775`) | Strict Found | Strict FP | Strict Recall | Strict Prec | Strict F1 | Loc Found | Loc FP | Loc Recall | Loc Prec | Loc F1 | Peak RSS (`chr18`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Manta 1.6.0** | 614 | 63 | 16.26% | 90.11% | 0.2756 | 788 | 29 | 20.87% | 95.78% | 0.3428 | 295 MB |
+| **`svx` baseline (`8b25872`)** | 928 | 80 | 24.58% | 91.60% | 0.3876 | 1,364 | 60 | 36.13% | 94.93% | 0.5234 | 1,985 MB |
+| **`+ #2` (shared CRAM repo + streaming `ChunkOut`)** | 928 | 80 | 24.58% | 91.60% | 0.3876 | 1,364 | 60 | 36.13% | 94.93% | 0.5234 | **1,512 MB** (-24%) |
+| **`+ #3` (hom/depth `LowSupport` + hom `one_sided_tr` DEL rescue)** | 944 | 84 | 25.01% | 91.35% | 0.3926 | 1,380 | 64 | 36.56% | 94.68% | 0.5275 | 1,512 MB |
+| **`+ #4a/#5` (`mei::place_overhang_pair` `core_end` + bilateral homopolymer `OhPair` guard)** | **945** | 84 | **25.03%** | **91.36%** | **0.3930** | **1,378** | 61 | **36.50%** | **94.91%** | **0.5273** | **1,512 MB** |
+
+- **Kept**:
+  - **FASTA fix (`9c211d8`)**: BGZF `.fasta.gz` + `.gzi` support in `fasta.rs`, loud `InvalidInput` error for plain gzip / missing `.gzi`.
+  - **`#2` (`9ebc436`)**: Shared `noodles_fasta::Repository` (cleared per contig) + incremental `ChunkOut` folding cut peak RSS by `-148 MB` to `-473 MB` (`-23.8%` on `chr18`) with 0 PASS diff.
+  - **`#3` (`ed98dc1`)**: Rescuing homozygous (`1/1`, `REFR=0`) / depth-collapsed (`DEPTHR <= 0.35`) `LowSupport` assembled deletions and homozygous bridged (`1/1`, `BRIDGE >= 5`) `one_sided_tr` deletions gained **+16 strict / +16 location TPs** (`+11/+1` dev, `+5/+3` blind; 0 isolated FPs across 301 Mb).
+  - **`#4a` (`mei.rs`)**: Checking `core_end` (start of consensus trailing poly-A tail) inside `place_overhang_pair` resolved `chr20:8835844` (`AluYa5`) to a strict TP (`+1 strict TP, 0 FP`).
+  - **`#5` (`contig.rs`)**: Bilateral same-base homopolymer `OhPair` guard (`>= 7/9` of same base on both opposing tips) removed `3` unknown-length `<INS>` FPs (`chr19:29391076`, `chr20:6899981`, `chr18:2807953`) at the cost of `1` poly-A/T locus (`chr22:41939778`, 2 truth alleles), restoring Location precision (`94.68% -> 94.91%`).
+- **Tried & reverted**:
+  - **`#4b` (read-guided `OhPair` tip extension + overlap stitching in `verify.rs`)**: `+2` strict TPs (`chr19:44941431`, `chr19:56237966`) vs `+2` strict FPs (`chr20:18675822`, `chr20:61823246`, wrong-length TR insertions) for +145 lines of code — reverted.
+- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `427`** vs **Manta-only `96`**; Location-aware **`svx`-only `682`** vs **Manta-only `92`**.
+

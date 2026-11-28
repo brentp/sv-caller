@@ -1022,11 +1022,32 @@ pub fn stitch_overhangs(
         l_brk >= tr_lo - 45 && r_brk <= tr_hi + 45
     };
 
+    let homopolymer_base = |win: &[u8]| -> Option<u8> {
+        if win.len() < 16 {
+            return None;
+        }
+        for b in *b"ACGT" {
+            if win.iter().filter(|&&x| x == b).count() * 9 >= win.len() * 7 {
+                return Some(b);
+            }
+        }
+        None
+    };
+
     for r in &all_rights {
+        let r_hp = homopolymer_base(&r.seq[..r.seq.len().min(18)]);
         let mut best_li: Option<usize> = None;
         let mut best_key: (bool, usize) = (false, 0);
         for (li, l) in all_lefts.iter().enumerate() {
             if used_ul[li] || l.contig_id == r.contig_id || r.seq.len().max(l.seq.len()) < 40 {
+                continue;
+            }
+            // Reject bilateral same-base homopolymer overhangs (e.g. small <50 bp poly-A/T
+            // expansions with post-homopolymer sequencing dephasing on both sides). Real MEIs
+            // carry a poly-A/T tail on only one side, never both.
+            if r_hp.is_some()
+                && r_hp == homopolymer_base(&l.seq[l.seq.len().saturating_sub(18)..])
+            {
                 continue;
             }
             let diff = l.brk - r.brk;
