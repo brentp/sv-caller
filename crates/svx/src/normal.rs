@@ -212,6 +212,7 @@ pub fn filter_calls_with_normal(
                 unmapped: dec.unmapped,
                 bwa_clean_nm,
                 has_sv_clip,
+                has_cigar_del: false,
                 tlen: dec.tlen,
             });
             Ok(())

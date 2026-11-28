@@ -292,6 +292,7 @@ fn process_chunk(
         let mut has_indel = false;
         let mut bwa_clean_nm: u8 = 255;
         let mut has_sv_clip = dec.unmapped;
+        let mut has_cigar_del = false;
         let owned = dec.pos >= chunk_start && dec.pos < chunk_end;
 
         if !dec.unmapped {
@@ -326,6 +327,9 @@ fn process_chunk(
                     b'D' | b'N' => {
                         if op == b'D' {
                             max_indel = max_indel.max(len);
+                            if len >= 15 {
+                                has_cigar_del = true;
+                            }
                             if len >= 5 {
                                 has_signal = true;
                                 has_indel = true;
@@ -602,6 +606,7 @@ fn process_chunk(
             unmapped: dec.unmapped,
             bwa_clean_nm,
             has_sv_clip,
+            has_cigar_del,
             tlen: dec.tlen,
         });
         Ok(())
@@ -1726,6 +1731,22 @@ fn run_region(
                 d.filters.push("LowSupport");
             }
         }
+        if !cfg.somatic
+            && d.filters.is_empty()
+            && !d.precise()
+            && d.kind == Kind::Del
+            && median_depth >= 4.0
+        {
+            let bad_be = f64::from(d.pairs) > 3.0 * median_depth
+                || [d.start, d.end].iter().any(|&bp| {
+                    let mq20_d = seq::mean_depth(&ev.depth, bp - 100, bp + 100);
+                    let low_d = seq::mean_depth(&low_mq_depth, bp - 100, bp + 100);
+                    mq20_d + low_d > 3.5 * median_depth
+                });
+            if bad_be {
+                d.filters.push("MaxDepth");
+            }
+        }
         if d.filters.is_empty()
             && d.kind == Kind::Del
             && d.alt.is_none()
@@ -2104,6 +2125,7 @@ mod tests {
             unmapped: false,
             bwa_clean_nm: 255,
             has_sv_clip: true,
+            has_cigar_del: false,
             tlen: 0,
         }
     }
@@ -2158,6 +2180,7 @@ mod tests {
                         mismap: 1e-6,
                         bwa_clean_nm: 255,
                         has_sv_clip: true,
+                        has_cigar_del: false,
                         tlen: 0,
                     }
                 })
@@ -2232,6 +2255,7 @@ mod tests {
                         mismap: 1e-6,
                         bwa_clean_nm: 255,
                         has_sv_clip: true,
+                        has_cigar_del: false,
                         tlen: 0,
                     }
                 })

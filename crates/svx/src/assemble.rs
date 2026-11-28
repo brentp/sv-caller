@@ -34,6 +34,7 @@ pub struct RawRead {
     /// If mapped cleanly (MAPQ>=20, no clip>=8, no indel>=12), the BWA edit count (NM), else 255.
     pub bwa_clean_nm: u8,
     pub has_sv_clip: bool,
+    pub has_cigar_del: bool,
     pub tlen: i32,
 }
 
@@ -48,6 +49,7 @@ impl RawRead {
             mismap: read_mismap(eff_mapq, mismap_floor),
             bwa_clean_nm: self.bwa_clean_nm,
             has_sv_clip: self.has_sv_clip,
+            has_cigar_del: self.has_cigar_del,
             tlen: self.tlen,
         }
     }
@@ -63,6 +65,7 @@ pub struct AsmRead {
     pub mismap: f64,
     pub bwa_clean_nm: u8,
     pub has_sv_clip: bool,
+    pub has_cigar_del: bool,
     pub tlen: i32,
 }
 
@@ -381,6 +384,7 @@ pub fn prepare_tile_reads(
                             mismap: read_mismap(pair_mapq, mismap_floor),
                             bwa_clean_nm: 255,
                             has_sv_clip: fwd.has_sv_clip || rev.has_sv_clip,
+                            has_cigar_del: fwd.has_cigar_del || rev.has_cigar_del,
                             tlen: fwd.tlen,
                         });
                         continue;

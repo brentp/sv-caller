@@ -1008,6 +1008,48 @@ fn verify_local_cluster(
                     {
                         call.filters.push("RepeatShift");
                     }
+                    // Base-resolution M/=/X FlatDepth for 100-249 bp germline assembled DELs
+                    // (below ev.depth's 100 bp bin resolution, and wide enough that 150 bp reads
+                    // anchored on the flanks do not bleed across the entire interval). Excludes
+                    // reads with CIGAR D >= 15 and mate-rescued MAPQ<10 reads (eff MAPQ capped at 20).
+                    if !ctx.cfg.somatic
+                        && call.filters.is_empty()
+                        && cand.svlen <= -100
+                        && cand.svlen > -250
+                    {
+                        let af_est = alt_frags.len() as f64
+                            / (alt_frags.len() + ref_frags.len()).max(1) as f64;
+                        if af_est >= 0.25 {
+                            let (ds, de) = (cand.start, cand.end);
+                            let (fl_lo, fl_hi) = (ds - 400, ds - 100);
+                            let (fr_lo, fr_hi) = (de + 100, de + 400);
+                            let (mut in_b, mut fl_b, mut fr_b) = (0i64, 0i64, 0i64);
+                            for r in ctx.reads {
+                                // Strictly require MAPQ > 20 (`mismap <= 0.009`), excluding
+                                // mate-rescued MAPQ<10 reads whose effective MAPQ is capped at 20.
+                                if r.mismap > 0.009 || r.ref_end <= r.pos || r.has_cigar_del {
+                                    continue;
+                                }
+                                if r.ref_end > ds && r.pos < de {
+                                    in_b += r.ref_end.min(de) - r.pos.max(ds);
+                                }
+                                if r.ref_end > fl_lo && r.pos < fl_hi {
+                                    fl_b += r.ref_end.min(fl_hi) - r.pos.max(fl_lo);
+                                }
+                                if r.ref_end > fr_lo && r.pos < fr_hi {
+                                    fr_b += r.ref_end.min(fr_hi) - r.pos.max(fr_lo);
+                                }
+                            }
+                            let in_d = in_b as f64 / (de - ds).max(1) as f64;
+                            let fl_d = (fl_b + fr_b) as f64 / 600.0;
+                            if fl_d >= (0.20 * ctx.est_median_depth).max(3.0) {
+                                let ratio = in_d / fl_d;
+                                if (gt_hap == (1, 1) && ratio >= 0.60) || ratio >= 0.83 {
+                                    call.filters.push("FlatDepth");
+                                }
+                            }
+                        }
+                    }
                     if ctx.cfg.somatic && call.filters.is_empty() && cand.svlen <= -150 {
                         let ref_junc_collapse = ref_junc_frags.len() >= 3
                             && ref_junc_frags.len() * 2 >= alt_frags.len();

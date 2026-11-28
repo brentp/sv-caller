@@ -537,6 +537,12 @@ pub fn call_intra(
             if dup_dr.is_some_and(|dr| dr < 1.18) {
                 continue;
             }
+            if n_sa == 0 {
+                let (dir_sim, _) = call::breakend_kmer_sim(fasta, chrom, bp1, bp2);
+                if dir_sim >= 0.25 && dup_dr.is_none_or(|dr| dr < 1.35) {
+                    continue;
+                }
+            }
         } else if n_sa == 0 {
             if dup_dr.is_some_and(|dr| dr < 1.00) {
                 continue;
