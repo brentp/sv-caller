@@ -13,6 +13,8 @@ use noodles_sam as sam;
 use noodles_sam::alignment::record::cigar::op::Kind as CigarKind;
 use noodles_sam::alignment::record::data::field::{Tag, Value};
 
+pub type RefRepo = nfasta::Repository;
+
 pub enum AlnReader {
     Bam(bam::io::IndexedReader<bgzf::io::Reader<File>>),
     Cram(cram::io::IndexedReader<File>),
@@ -31,12 +33,20 @@ fn is_cram(path: &Path) -> io::Result<bool> {
 }
 
 impl AlnReader {
-    pub fn open(path: &Path, reference: &Path) -> io::Result<Self> {
-        if is_cram(path)? {
-            let fa_reader = nfasta::io::indexed_reader::Builder::default()
-                .build_from_path(reference)?;
-            let adapter = nfasta::repository::adapters::IndexedReader::new(fa_reader);
-            let repo = nfasta::Repository::new(adapter);
+    /// Build a single thread-safe, caching FASTA repository for CRAM inputs so worker threads
+    /// share decoded contig sequences instead of caching one copy per thread.
+    pub fn open_shared_repo(path: &Path, reference: &Path) -> io::Result<Option<RefRepo>> {
+        if !is_cram(path)? {
+            return Ok(None);
+        }
+        let fa_reader = nfasta::io::indexed_reader::Builder::default()
+            .build_from_path(reference)?;
+        let adapter = nfasta::repository::adapters::IndexedReader::new(fa_reader);
+        Ok(Some(nfasta::Repository::new(adapter)))
+    }
+
+    pub fn open_with_repo(path: &Path, repo: Option<RefRepo>) -> io::Result<Self> {
+        if let Some(repo) = repo {
             let reader = cram::io::indexed_reader::Builder::default()
                 .set_reference_sequence_repository(repo)
                 .build_from_path(path)?;
@@ -45,6 +55,11 @@ impl AlnReader {
             let reader = bam::io::indexed_reader::Builder::default().build_from_path(path)?;
             Ok(Self::Bam(reader))
         }
+    }
+
+    pub fn open(path: &Path, reference: &Path) -> io::Result<Self> {
+        let repo = Self::open_shared_repo(path, reference)?;
+        Self::open_with_repo(path, repo)
     }
 
     pub fn is_cram(&self) -> bool {

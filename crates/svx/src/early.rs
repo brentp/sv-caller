@@ -916,7 +916,8 @@ fn sample_bam_stats(
 pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
     let started = Instant::now();
     let fasta = Fasta::open(&cfg.reference)?;
-    let mut reader = AlnReader::open(&cfg.bam, &cfg.reference)?;
+    let shared_repo = AlnReader::open_shared_repo(&cfg.bam, &cfg.reference)?;
+    let mut reader = AlnReader::open_with_repo(&cfg.bam, shared_repo.clone())?;
     let header = reader.read_header()?;
     let contigs: Vec<(String, u64)> = header
         .reference_sequences()
@@ -980,6 +981,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         let (calls, bnd_data) = run_region(
             &cfg,
             &fasta,
+            shared_repo.as_ref(),
             &mut reader,
             &header,
             mei_lib.as_ref(),
@@ -993,7 +995,12 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             &mut fallback_rlen,
         )?;
         calls_by_tid.entry(*tid).or_default().extend(calls);
-        bnd_data_all.push(bnd_data);
+        if targets.len() >= 2 {
+            bnd_data_all.push(bnd_data);
+        }
+        if let Some(repo) = &shared_repo {
+            repo.clear();
+        }
     }
 
     let (ins_med, ins_sig, rlen) = cfg.resolved_library(fallback_insert, fallback_rlen);
@@ -1237,6 +1244,7 @@ fn filter_assembled_calls(
 fn run_region(
     base_cfg: &EarlyConfig,
     fasta: &Fasta,
+    shared_repo: Option<&aln::RefRepo>,
     reader: &mut AlnReader,
     header: &noodles_sam::Header,
     mei_lib: Option<&mei::Library>,
@@ -1275,8 +1283,55 @@ fn run_region(
     let n_threads = cfg.threads.max(1).min(chunks.len().max(1));
     let stats = TileStats::default();
     let next_chunk = AtomicU64::new(0);
-    let results: std::sync::Mutex<Vec<std::io::Result<ChunkOut>>> =
-        std::sync::Mutex::new(Vec::new());
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let max_bin = (contig_len / BIN) as usize + 1;
+
+    struct ContigAccum {
+        all_calls: Vec<Call>,
+        normal_model_map: FxHashMap<CallModelKey, NormalModel>,
+        ev: ContigEvidence,
+        low_mq_depth: Vec<u32>,
+        all_clip_sites: Vec<(i64, bool, u64)>,
+        all_ins_clips: Vec<InsClipSite>,
+        all_ins_anchors: Vec<InsAnchor>,
+        all_disc_left: Vec<(i64, i64, i64, u64)>,
+        disc_right_set: FxHashSet<(u64, i64)>,
+        all_rf_left: Vec<(i64, i64, u64)>,
+        rf_right_map: FxHashMap<(u64, i64), i64>,
+        all_inv_ff_left: Vec<(i64, i64, u64)>,
+        inv_ff_right_map: FxHashMap<(u64, i64), i64>,
+        all_inv_rr_left: Vec<(i64, i64, u64)>,
+        inv_rr_right_set: FxHashSet<(u64, i64)>,
+        all_inter_reads: Vec<InterRead>,
+        all_local_sa: Vec<SaSplit>,
+        all_inter_sa: Vec<SaSplit>,
+        err: Option<std::io::Error>,
+    }
+
+    let mut init_ev = ContigEvidence { tid, ..Default::default() };
+    init_ev.depth.resize(max_bin, 0);
+    let accum = std::sync::Mutex::new(ContigAccum {
+        all_calls: Vec::new(),
+        normal_model_map: FxHashMap::default(),
+        ev: init_ev,
+        low_mq_depth: vec![0; max_bin],
+        all_clip_sites: Vec::new(),
+        all_ins_clips: Vec::new(),
+        all_ins_anchors: Vec::new(),
+        all_disc_left: Vec::new(),
+        disc_right_set: FxHashSet::default(),
+        all_rf_left: Vec::new(),
+        rf_right_map: FxHashMap::default(),
+        all_inv_ff_left: Vec::new(),
+        inv_ff_right_map: FxHashMap::default(),
+        all_inv_rr_left: Vec::new(),
+        inv_rr_right_set: FxHashSet::default(),
+        all_inter_reads: Vec::new(),
+        all_local_sa: Vec::new(),
+        all_inter_sa: Vec::new(),
+        err: None,
+    });
+
     let chunk_ctx = ChunkCtx {
         fasta,
         contig_name: chrom,
@@ -1292,91 +1347,114 @@ fn run_region(
     std::thread::scope(|scope| {
         for _ in 0..n_threads {
             scope.spawn(|| {
-                let mut t_reader = match AlnReader::open(&cfg.bam, &cfg.reference) {
+                let mut t_reader = match AlnReader::open_with_repo(&cfg.bam, shared_repo.cloned()) {
                     Ok(r) => r,
                     Err(e) => {
-                        results.lock().unwrap().push(Err(e));
+                        let mut acc = accum.lock().unwrap();
+                        if acc.err.is_none() {
+                            acc.err = Some(e);
+                        }
+                        aborted.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
                 let t_header = match t_reader.read_header() {
                     Ok(h) => h,
                     Err(e) => {
-                        results.lock().unwrap().push(Err(e));
+                        let mut acc = accum.lock().unwrap();
+                        if acc.err.is_none() {
+                            acc.err = Some(e);
+                        }
+                        aborted.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
                 loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let idx = next_chunk.fetch_add(1, Ordering::Relaxed) as usize;
                     if idx >= chunks.len() {
                         break;
                     }
                     let (cs, ce) = chunks[idx];
-                    let res = process_chunk(&mut t_reader, &t_header, &chunk_ctx, cs, ce);
-                    results.lock().unwrap().push(res);
+                    match process_chunk(&mut t_reader, &t_header, &chunk_ctx, cs, ce) {
+                        Ok(co) => {
+                            let mut acc = accum.lock().unwrap();
+                            acc.all_calls.extend(co.calls);
+                            for (key, model) in co.normal_models {
+                                acc.normal_model_map.entry(key).or_insert(model);
+                            }
+                            for (b, v) in co.depth_bins {
+                                if b < acc.ev.depth.len() {
+                                    acc.ev.depth[b] = acc.ev.depth[b].saturating_add(v);
+                                }
+                            }
+                            for (b, v) in co.low_mq_depth_bins {
+                                if b < acc.low_mq_depth.len() {
+                                    acc.low_mq_depth[b] = acc.low_mq_depth[b].saturating_add(v);
+                                }
+                            }
+                            acc.ev.clips.extend(co.clips);
+                            acc.all_clip_sites.extend(co.clip_sites);
+                            acc.all_ins_clips.extend(co.ins_clips);
+                            acc.all_ins_anchors.extend(co.ins_anchors);
+                            acc.ev.spans.extend(co.spans);
+                            acc.all_disc_left.extend(co.disc_left);
+                            acc.disc_right_set.extend(co.disc_right_ok);
+                            acc.all_rf_left.extend(co.rf_left);
+                            for (f, p, re) in co.rf_right_ok {
+                                acc.rf_right_map.insert((f, p), re);
+                            }
+                            acc.all_inv_ff_left.extend(co.inv_ff_left);
+                            for (f, p, re) in co.inv_ff_right_ok {
+                                acc.inv_ff_right_map.insert((f, p), re);
+                            }
+                            acc.all_inv_rr_left.extend(co.inv_rr_left);
+                            acc.inv_rr_right_set.extend(co.inv_rr_right_ok);
+                            acc.all_inter_reads.extend(co.inter_reads);
+                            acc.all_local_sa.extend(co.local_sa);
+                            acc.all_inter_sa.extend(co.inter_sa);
+                        }
+                        Err(e) => {
+                            let mut acc = accum.lock().unwrap();
+                            if acc.err.is_none() {
+                                acc.err = Some(e);
+                            }
+                            aborted.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                 }
             });
         }
     });
 
-    let mut all_calls: Vec<Call> = Vec::new();
-    let mut normal_model_map: FxHashMap<CallModelKey, NormalModel> = FxHashMap::default();
-    let mut ev = ContigEvidence { tid, ..Default::default() };
-    let max_bin = (contig_len / BIN) as usize + 1;
-    ev.depth.resize(max_bin, 0);
-    let mut low_mq_depth: Vec<u32> = vec![0; max_bin];
-    let mut all_clip_sites: Vec<(i64, bool, u64)> = Vec::new();
-    let mut all_ins_clips: Vec<InsClipSite> = Vec::new();
-    let mut all_ins_anchors: Vec<InsAnchor> = Vec::new();
-    let mut all_disc_left: Vec<(i64, i64, i64, u64)> = Vec::new();
-    let mut disc_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
-    let mut all_rf_left: Vec<(i64, i64, u64)> = Vec::new();
-    let mut rf_right_map: FxHashMap<(u64, i64), i64> = FxHashMap::default();
-    let mut all_inv_ff_left: Vec<(i64, i64, u64)> = Vec::new();
-    let mut inv_ff_right_map: FxHashMap<(u64, i64), i64> = FxHashMap::default();
-    let mut all_inv_rr_left: Vec<(i64, i64, u64)> = Vec::new();
-    let mut inv_rr_right_set: FxHashSet<(u64, i64)> = FxHashSet::default();
-    let mut all_inter_reads: Vec<InterRead> = Vec::new();
-    let mut all_local_sa: Vec<SaSplit> = Vec::new();
-    let mut all_inter_sa: Vec<SaSplit> = Vec::new();
-
-    for res in results.into_inner().unwrap() {
-        let co = res?;
-        all_calls.extend(co.calls);
-        for (key, model) in co.normal_models {
-            normal_model_map.entry(key).or_insert(model);
-        }
-        for (b, v) in co.depth_bins {
-            if b < ev.depth.len() {
-                ev.depth[b] = ev.depth[b].saturating_add(v);
-            }
-        }
-        for (b, v) in co.low_mq_depth_bins {
-            if b < low_mq_depth.len() {
-                low_mq_depth[b] = low_mq_depth[b].saturating_add(v);
-            }
-        }
-        ev.clips.extend(co.clips);
-        all_clip_sites.extend(co.clip_sites);
-        all_ins_clips.extend(co.ins_clips);
-        all_ins_anchors.extend(co.ins_anchors);
-        ev.spans.extend(co.spans);
-        all_disc_left.extend(co.disc_left);
-        disc_right_set.extend(co.disc_right_ok);
-        all_rf_left.extend(co.rf_left);
-        for (f, p, re) in co.rf_right_ok {
-            rf_right_map.insert((f, p), re);
-        }
-        all_inv_ff_left.extend(co.inv_ff_left);
-        for (f, p, re) in co.inv_ff_right_ok {
-            inv_ff_right_map.insert((f, p), re);
-        }
-        all_inv_rr_left.extend(co.inv_rr_left);
-        inv_rr_right_set.extend(co.inv_rr_right_ok);
-        all_inter_reads.extend(co.inter_reads);
-        all_local_sa.extend(co.local_sa);
-        all_inter_sa.extend(co.inter_sa);
+    let acc = accum.into_inner().unwrap();
+    if let Some(e) = acc.err {
+        return Err(e);
     }
+    let ContigAccum {
+        mut all_calls,
+        normal_model_map,
+        mut ev,
+        low_mq_depth,
+        mut all_clip_sites,
+        mut all_ins_clips,
+        all_ins_anchors,
+        all_disc_left,
+        disc_right_set,
+        all_rf_left,
+        rf_right_map,
+        all_inv_ff_left,
+        inv_ff_right_map,
+        all_inv_rr_left,
+        inv_rr_right_set,
+        all_inter_reads,
+        all_local_sa,
+        all_inter_sa,
+        err: _,
+    } = acc;
     ev.spans.sort_unstable_by_key(|s| (s.start, s.end));
     ev.clips.sort_unstable_by_key(|c| c.pos);
     for (left_end, right_start, tlen, frag) in all_disc_left {
