@@ -4,15 +4,19 @@ use crate::scan::BIN;
 
 pub const QUAL_CAP: u8 = 40;
 
+const BASE_TO_2BIT_LUT: [u8; 256] = {
+    let mut t = [4u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t
+};
+
 #[inline]
 pub fn base_to_2bit(b: u8) -> Option<u64> {
-    match b {
-        b'A' => Some(0),
-        b'C' => Some(1),
-        b'G' => Some(2),
-        b'T' => Some(3),
-        _ => None,
-    }
+    let v = BASE_TO_2BIT_LUT[b as usize];
+    if v < 4 { Some(u64::from(v)) } else { None }
 }
 
 /// Encode a short DNA k-mer (`k <= 16`) into 2-bit packed `u32`, case-insensitively.

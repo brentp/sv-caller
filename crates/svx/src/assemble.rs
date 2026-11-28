@@ -1,12 +1,13 @@
 //! Tile read pairing/merging, k-mer error correction, generic 2-bit multi-k de Bruijn graph
 //! assembly, and read-threaded contig extraction.
 
+use std::borrow::Borrow;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::contig::{is_exact_substring, is_ref_with_snps};
+use crate::contig::{RefSeedIndex, is_exact_substring, place_unitig_on_ref};
 use crate::scan;
 use crate::seq::{self, QUAL_CAP};
 
@@ -231,16 +232,57 @@ fn eff_pair_mapq(r: &RawRead, pair_mapq: u8) -> u8 {
     }
 }
 
-/// Pair reads locally to recover mate MAPQ without merging overlaps (used for normal-BAM scoring).
-pub fn build_verify_reads(raw: &[RawRead], mismap_floor: f64) -> Vec<AsmRead> {
-    let mut by_frag: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+enum FragSlots {
+    One(usize),
+    Two(usize, usize),
+    Many(Vec<usize>),
+}
+
+impl FragSlots {
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(a) => *self = Self::Two(*a, idx),
+            Self::Two(a, b) => *self = Self::Many(vec![*a, *b, idx]),
+            Self::Many(v) => v.push(idx),
+        }
+    }
+
+    #[inline]
+    fn as_slice<'a>(&'a self, tmp: &'a mut [usize; 2]) -> &'a [usize] {
+        match self {
+            Self::One(a) => {
+                tmp[0] = *a;
+                &tmp[..1]
+            }
+            Self::Two(a, b) => {
+                tmp[0] = *a;
+                tmp[1] = *b;
+                &tmp[..2]
+            }
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Pair reads locally to recover mate MAPQ without merging overlaps (used for candidate and
+/// normal-BAM verification).
+pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R], mismap_floor: f64) -> Vec<AsmRead> {
+    let mut by_frag: FxHashMap<u64, FragSlots> =
+        FxHashMap::with_capacity_and_hasher(raw.len(), Default::default());
     for (idx, r) in raw.iter().enumerate() {
-        by_frag.entry(r.frag).or_default().push(idx);
+        let r = r.borrow();
+        by_frag
+            .entry(r.frag)
+            .and_modify(|s| s.push(idx))
+            .or_insert(FragSlots::One(idx));
     }
     let mut raw_verify: Vec<AsmRead> = Vec::with_capacity(raw.len());
-    for (_, idxs) in by_frag {
+    let mut tmp = [0usize; 2];
+    for (_, slots) in by_frag {
+        let idxs = slots.as_slice(&mut tmp);
         if idxs.len() == 2 {
-            let (r1, r2) = (&raw[idxs[0]], &raw[idxs[1]]);
+            let (r1, r2) = (raw[idxs[0]].borrow(), raw[idxs[1]].borrow());
             if r1.name == r2.name && (r1.flags & 0xC0) != (r2.flags & 0xC0) {
                 let pair_mapq = paired_mapq(r1, r2);
                 if pair_mapq >= 10 {
@@ -251,8 +293,8 @@ pub fn build_verify_reads(raw: &[RawRead], mismap_floor: f64) -> Vec<AsmRead> {
                 continue;
             }
         }
-        for idx in idxs {
-            let r = &raw[idx];
+        for &idx in idxs {
+            let r = raw[idx].borrow();
             if !r.unmapped && r.mapq >= 10 {
                 raw_verify.push(r.to_asm(r.mapq, mismap_floor));
             }
@@ -263,20 +305,18 @@ pub fn build_verify_reads(raw: &[RawRead], mismap_floor: f64) -> Vec<AsmRead> {
 }
 
 /// Pair reads within a tile, recover mate MAPQ locally without MQ tags, and merge
-/// unambiguous overlapping pairs into super-reads. Also returns the unmerged anchored read
-/// list (`raw_verify`) so verification counts genuine sequenced reads without synthetic
-/// pair-merge artifacts.
+/// unambiguous overlapping pairs into super-reads. Verification reads are built lazily via
+/// `build_verify_reads` only on tiles that emit candidates.
 pub fn prepare_tile_reads(
-    raw: &[RawRead],
+    raw: &[&RawRead],
     local_ref: &[u8],
     mismap_floor: f64,
+    all_tiles: bool,
     stats: &TileStats,
-) -> (Vec<AsmRead>, Vec<AsmRead>, bool) {
-    let mut by_frag: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+) -> (Vec<AsmRead>, bool) {
     let mut signal_frags: FxHashSet<u64> = FxHashSet::default();
     let mut low_mapq_frags: FxHashSet<u64> = FxHashSet::default();
-    for (idx, r) in raw.iter().enumerate() {
-        by_frag.entry(r.frag).or_default().push(idx);
+    for r in raw {
         if r.has_signal || r.unmapped {
             signal_frags.insert(r.frag);
         }
@@ -285,18 +325,27 @@ pub fn prepare_tile_reads(
         }
     }
     let has_activity = signal_frags.len() >= 2 || low_mapq_frags.len() >= 4;
+    if !all_tiles && !has_activity {
+        return (Vec::new(), false);
+    }
+    let mut by_frag: FxHashMap<u64, FragSlots> =
+        FxHashMap::with_capacity_and_hasher(raw.len(), Default::default());
+    for (idx, r) in raw.iter().enumerate() {
+        by_frag
+            .entry(r.frag)
+            .and_modify(|s| s.push(idx))
+            .or_insert(FragSlots::One(idx));
+    }
     let mut out: Vec<AsmRead> = Vec::with_capacity(raw.len());
-    let mut raw_verify: Vec<AsmRead> = Vec::with_capacity(raw.len());
-    for (_, idxs) in by_frag {
+    let mut tmp = [0usize; 2];
+    for (_, slots) in by_frag {
+        let idxs = slots.as_slice(&mut tmp);
         if idxs.len() == 2 {
-            let (r1, r2) = (&raw[idxs[0]], &raw[idxs[1]]);
+            let (r1, r2) = (raw[idxs[0]], raw[idxs[1]]);
             if r1.name == r2.name && (r1.flags & 0xC0) != (r2.flags & 0xC0) {
                 let pair_mapq = paired_mapq(r1, r2);
                 if pair_mapq < 10 {
                     continue;
-                }
-                for r in [r1, r2] {
-                    raw_verify.push(r.to_asm(eff_pair_mapq(r, pair_mapq), mismap_floor));
                 }
                 let inward_pair = match (r1.unmapped, r2.unmapped) {
                     (false, false) => {
@@ -343,19 +392,16 @@ pub fn prepare_tile_reads(
                 continue;
             }
         }
-        for idx in idxs {
-            let r = &raw[idx];
+        for &idx in idxs {
+            let r = raw[idx];
             if r.unmapped || r.mapq < 10 {
                 continue;
             }
-            let ar = r.to_asm(r.mapq, mismap_floor);
-            raw_verify.push(ar.clone());
-            out.push(ar);
+            out.push(r.to_asm(r.mapq, mismap_floor));
         }
     }
     out.sort_unstable_by_key(|r| r.frag);
-    raw_verify.sort_unstable_by_key(|r| r.frag);
-    (out, raw_verify, has_activity)
+    (out, has_activity)
 }
 
 fn encode_kmer25(s: &[u8]) -> Option<u64> {
@@ -366,11 +412,11 @@ fn encode_kmer25(s: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-fn error_correct_reads(reads: &[AsmRead], min_solid: u32) -> (Vec<Vec<u8>>, u64) {
-    let mut counts: FxHashMap<u64, (u32, u64)> =
-        FxHashMap::with_capacity_and_hasher(reads.len() * 12, Default::default());
+fn error_correct_reads(reads: &[AsmRead], frag_ids: &[u32], min_solid: u32) -> (Vec<Vec<u8>>, u64) {
+    let mut counts: FxHashMap<u64, (u32, u32)> =
+        FxHashMap::with_capacity_and_hasher(reads.len() * 24, Default::default());
     let mask = (1u64 << (2 * EC_K)) - 1;
-    for r in reads {
+    for (r, &fid) in reads.iter().zip(frag_ids) {
         if r.seq.len() < EC_K {
             continue;
         }
@@ -381,10 +427,10 @@ fn error_correct_reads(reads: &[AsmRead], min_solid: u32) -> (Vec<Vec<u8>>, u64)
                 val = ((val << 2) | bits) & mask;
                 good += 1;
                 if good >= EC_K {
-                    let e = counts.entry(val).or_insert((0, u64::MAX));
-                    if e.1 != r.frag {
+                    let e = counts.entry(val).or_insert((0, u32::MAX));
+                    if e.1 != fid {
                         e.0 = e.0.saturating_add(1);
-                        e.1 = r.frag;
+                        e.1 = fid;
                     }
                 }
             } else {
@@ -403,44 +449,67 @@ fn error_correct_reads(reads: &[AsmRead], min_solid: u32) -> (Vec<Vec<u8>>, u64)
                         refresh_hi: usize|
      -> bool {
         let orig = seq[err_pos];
+        let orig_bits = seq::base_to_2bit(orig);
+        // Temporarily place 'A' when `orig` is ambiguous ('N') so `encode_kmer25` succeeds.
+        if orig_bits.is_none() {
+            seq[err_pos] = b'A';
+        }
+        let k1_orig = encode_kmer25(&seq[k1_start..k1_start + EC_K]);
+        let k2_info = k2_start.and_then(|k2s| {
+            let k2_orig = encode_kmer25(&seq[k2s..k2s + EC_K])?;
+            let shift2 = 2 * (EC_K - 1 - (err_pos - k2s));
+            Some((k2_orig & !(3u64 << shift2), shift2))
+        });
+        seq[err_pos] = orig;
+        let Some(k1_orig) = k1_orig else {
+            return false;
+        };
+        let shift1 = 2 * (EC_K - 1 - (err_pos - k1_start));
+        let clear1 = k1_orig & !(3u64 << shift1);
         let mut best_b = None;
         let mut best_c = 0u32;
         let mut n_good = 0u32;
-        for &cand in b"ACGT" {
-            if cand == orig {
+        for (bits, &cand) in b"ACGT".iter().enumerate() {
+            if orig_bits == Some(bits as u64) {
                 continue;
             }
-            seq[err_pos] = cand;
-            if let Some(k1) = encode_kmer25(&seq[k1_start..k1_start + EC_K]) {
-                let c1 = counts.get(&k1).map_or(0, |&(c, _)| c);
-                if c1 >= min_solid {
-                    let ok2 = match k2_start {
-                        Some(k2s) => encode_kmer25(&seq[k2s..k2s + EC_K]).is_some_and(solid),
-                        None => c1 > min_solid,
-                    };
-                    if ok2 {
-                        n_good += 1;
-                        if c1 > best_c {
-                            best_c = c1;
-                            best_b = Some(cand);
-                        }
+            let k1 = clear1 | ((bits as u64) << shift1);
+            let c1 = counts.get(&k1).map_or(0, |&(c, _)| c);
+            if c1 >= min_solid {
+                let ok2 = match k2_start {
+                    Some(_) => k2_info.is_some_and(|(clear2, shift2)| {
+                        solid(clear2 | ((bits as u64) << shift2))
+                    }),
+                    None => c1 > min_solid,
+                };
+                if ok2 {
+                    n_good += 1;
+                    if c1 > best_c {
+                        best_c = c1;
+                        best_b = Some(cand);
                     }
                 }
             }
         }
         if n_good == 1 && let Some(b) = best_b {
             seq[err_pos] = b;
-            for (j, slot) in is_solid
-                .iter_mut()
-                .enumerate()
-                .take(refresh_hi + 1)
-                .skip(refresh_lo)
-            {
-                *slot = encode_kmer25(&seq[j..j + EC_K]).is_some_and(solid);
+            let mut val = 0u64;
+            let mut good = 0usize;
+            for p in refresh_lo..(refresh_hi + EC_K).min(seq.len()) {
+                if let Some(bits) = seq::base_to_2bit(seq[p]) {
+                    val = ((val << 2) | bits) & mask;
+                    good += 1;
+                } else {
+                    good = 0;
+                    val = 0;
+                }
+                if p + 1 >= refresh_lo + EC_K {
+                    let j = p + 1 - EC_K;
+                    is_solid[j] = good >= EC_K && solid(val);
+                }
             }
             true
         } else {
-            seq[err_pos] = orig;
             false
         }
     };
@@ -565,6 +634,7 @@ trait KmerKey: Copy + Eq + Ord + Hash {
     type Cfg: Copy;
     fn cfg(k: usize) -> Self::Cfg;
     fn zero() -> Self;
+    fn first_base(self, cfg: Self::Cfg) -> u64;
     fn push_right(self, base: u64, cfg: Self::Cfg) -> Self;
     fn push_left(self, base: u64, cfg: Self::Cfg) -> Self;
     fn decode(self, k: usize) -> Vec<u8>;
@@ -580,6 +650,10 @@ impl KmerKey for u64 {
     #[inline]
     fn zero() -> Self {
         0
+    }
+    #[inline]
+    fn first_base(self, (_, top_shift): Self::Cfg) -> u64 {
+        (self >> top_shift) & 3
     }
     #[inline]
     fn push_right(self, base: u64, (mask, _): Self::Cfg) -> Self {
@@ -610,6 +684,10 @@ impl KmerKey for u128 {
         0
     }
     #[inline]
+    fn first_base(self, (_, top_shift): Self::Cfg) -> u64 {
+        ((self >> top_shift) & 3) as u64
+    }
+    #[inline]
     fn push_right(self, base: u64, (mask, _): Self::Cfg) -> Self {
         ((self << 2) | u128::from(base)) & mask
     }
@@ -638,6 +716,10 @@ impl<const N: usize> KmerKey for KmerBits<N> {
     #[inline]
     fn zero() -> Self {
         Self([0u64; N])
+    }
+    #[inline]
+    fn first_base(self, (_, top_shift): Self::Cfg) -> u64 {
+        (self.0[N - 1] >> top_shift) & 3
     }
     #[inline]
     fn push_right(mut self, base: u64, (top_mask, _): Self::Cfg) -> Self {
@@ -675,14 +757,15 @@ impl<const N: usize> KmerKey for KmerBits<N> {
 /// `KmerBits<N>`).
 fn build_unitig_graph_kmer<K: KmerKey>(
     seqs: &[Vec<u8>],
-    frags: &[u64],
+    frags: &[u32],
     prev_unitigs: &[Vec<u8>],
     k: usize,
     min_count: u32,
 ) -> Vec<Unitig> {
     let cfg = K::cfg(k);
-    let mut kmers: FxHashMap<K, (u32, u64)> =
-        FxHashMap::with_capacity_and_hasher(seqs.len() * 10, Default::default());
+    let cap_mul = if k <= 32 { 20 } else { 12 };
+    let mut kmers: FxHashMap<K, (u32, u32)> =
+        FxHashMap::with_capacity_and_hasher(seqs.len() * cap_mul, Default::default());
     for (seq, &frag) in seqs.iter().zip(frags) {
         if seq.len() < k {
             continue;
@@ -694,7 +777,7 @@ fn build_unitig_graph_kmer<K: KmerKey>(
                 val = val.push_right(bits, cfg);
                 good += 1;
                 if good >= k {
-                    let e = kmers.entry(val).or_insert((0, u64::MAX));
+                    let e = kmers.entry(val).or_insert((0, u32::MAX));
                     if e.1 != frag {
                         e.0 = e.0.saturating_add(1);
                         e.1 = frag;
@@ -717,7 +800,7 @@ fn build_unitig_graph_kmer<K: KmerKey>(
                 val = val.push_right(bits, cfg);
                 good += 1;
                 if good >= k {
-                    let e = kmers.entry(val).or_insert((0, u64::MAX - 1));
+                    let e = kmers.entry(val).or_insert((0, u32::MAX - 1));
                     if e.0 < min_count {
                         e.0 = min_count;
                     }
@@ -728,100 +811,106 @@ fn build_unitig_graph_kmer<K: KmerKey>(
             }
         }
     }
-    let solid: FxHashMap<K, u32> = kmers
-        .into_iter()
-        .filter_map(|(w, (c, _))| (c >= min_count).then_some((w, c)))
-        .collect();
-    if solid.is_empty() {
+    // Retain solid k-mers in-place and repurpose the `u32` slot to pack:
+    //   bits 0..4: in_mask  (which left-extending base exists)
+    //   bits 4..8: out_mask (which right-extending base exists)
+    //   bit 8:     visited
+    // This eliminates three separate HashMaps (`solid`, `degs`, `visited`) and cuts hash probes
+    // from ~18 per solid k-mer down to ~5.
+    kmers.retain(|_, v| {
+        if v.0 >= min_count {
+            v.1 = 0;
+            true
+        } else {
+            false
+        }
+    });
+    if kmers.is_empty() {
         return Vec::new();
     }
-    let mut degs: FxHashMap<K, (u8, u8)> =
-        FxHashMap::with_capacity_and_hasher(solid.len(), Default::default());
-    for &w in solid.keys() {
-        let mut id = 0u8;
-        let mut od = 0u8;
+    let keys: Vec<K> = kmers.keys().copied().collect();
+    for &w in &keys {
+        let fb_bit = 1u32 << w.first_base(cfg);
+        let mut out_mask = 0u32;
         for b in 0u64..4 {
-            if solid.contains_key(&w.push_left(b, cfg)) {
-                id += 1;
-            }
-            if solid.contains_key(&w.push_right(b, cfg)) {
-                od += 1;
+            if let Some(nxt) = kmers.get_mut(&w.push_right(b, cfg)) {
+                out_mask |= 1u32 << b;
+                nxt.1 |= fb_bit;
             }
         }
-        degs.insert(w, (id, od));
+        if out_mask != 0 {
+            kmers.get_mut(&w).unwrap().1 |= out_mask << 4;
+        }
     }
 
-    let mut visited: FxHashSet<K> =
-        FxHashSet::with_capacity_and_hasher(solid.len(), Default::default());
-    let mut unitigs: Vec<Unitig> = Vec::new();
+    const VISITED_BIT: u32 = 1 << 8;
+    let mut starts: Vec<K> = Vec::new();
+    for &w in &keys {
+        let flags = kmers[&w].1;
+        let in_mask = (flags & 0xF) as u8;
+        if in_mask.count_ones() != 1 {
+            starts.push(w);
+        } else {
+            let pb = u64::from(in_mask.trailing_zeros());
+            let pred_out = ((kmers[&w.push_left(pb, cfg)].1 >> 4) & 0xF) as u8;
+            if pred_out.count_ones() != 1 {
+                starts.push(w);
+            }
+        }
+    }
+    starts.sort_unstable();
 
-    let walk_from = |start: K, visited: &mut FxHashSet<K>| -> Unitig {
-        let mut seq = start.decode(k);
-        let mut cov_sum = u64::from(*solid.get(&start).unwrap_or(&min_count));
+    let mut unitigs: Vec<Unitig> = Vec::new();
+    let walk_from = |kmers: &mut FxHashMap<K, (u32, u32)>, start: K| -> Option<Unitig> {
+        let entry = kmers.get_mut(&start)?;
+        if entry.1 & VISITED_BIT != 0 {
+            return None;
+        }
+        entry.1 |= VISITED_BIT;
+        let mut cov_sum = u64::from(entry.0);
+        let mut out_mask = ((entry.1 >> 4) & 0xF) as u8;
         let mut cov_n = 1u64;
-        visited.insert(start);
+        let mut seq = start.decode(k);
         let mut cur = start;
-        loop {
-            let &(_, od) = degs.get(&cur).unwrap_or(&(0, 0));
-            if od != 1 {
+        while out_mask.count_ones() == 1 {
+            let b = u64::from(out_mask.trailing_zeros());
+            let nxt = cur.push_right(b, cfg);
+            let Some(ne) = kmers.get_mut(&nxt) else {
+                break;
+            };
+            let in_mask = (ne.1 & 0xF) as u8;
+            if in_mask.count_ones() != 1 || ne.1 & VISITED_BIT != 0 {
                 break;
             }
-            let mut next_val = None;
-            let mut next_b = 0u8;
-            for b in 0u64..4 {
-                let cand = cur.push_right(b, cfg);
-                if solid.contains_key(&cand) {
-                    next_val = Some(cand);
-                    next_b = b"ACGT"[b as usize];
-                    break;
-                }
-            }
-            let Some(nxt) = next_val else { break };
-            let &(id, _) = degs.get(&nxt).unwrap_or(&(0, 0));
-            if id != 1 || visited.contains(&nxt) {
-                break;
-            }
-            visited.insert(nxt);
-            seq.push(next_b);
-            cov_sum += u64::from(*solid.get(&nxt).unwrap_or(&min_count));
+            ne.1 |= VISITED_BIT;
+            cov_sum += u64::from(ne.0);
             cov_n += 1;
+            out_mask = ((ne.1 >> 4) & 0xF) as u8;
+            seq.push(b"ACGT"[b as usize]);
             cur = nxt;
         }
-        Unitig {
+        Some(Unitig {
             seq,
             mean_cov: cov_sum as f32 / cov_n as f32,
             in_edges: Vec::new(),
             out_edges: Vec::new(),
             dead: false,
-        }
+        })
     };
 
-    let mut starts: Vec<K> = Vec::new();
-    for (&w, &(id, _)) in &degs {
-        if id != 1 {
-            starts.push(w);
-        } else {
-            for b in 0u64..4 {
-                if let Some(&(_, pod)) = degs.get(&w.push_left(b, cfg)) {
-                    if pod != 1 {
-                        starts.push(w);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    starts.sort_unstable();
     for s in starts {
-        if !visited.contains(&s) {
-            unitigs.push(walk_from(s, &mut visited));
+        if let Some(u) = walk_from(&mut kmers, s) {
+            unitigs.push(u);
         }
     }
-    let mut remaining: Vec<K> = solid.keys().copied().filter(|w| !visited.contains(w)).collect();
+    let mut remaining: Vec<K> = keys
+        .into_iter()
+        .filter(|w| kmers[w].1 & VISITED_BIT == 0)
+        .collect();
     remaining.sort_unstable();
     for s in remaining {
-        if !visited.contains(&s) {
-            unitigs.push(walk_from(s, &mut visited));
+        if let Some(u) = walk_from(&mut kmers, s) {
+            unitigs.push(u);
         }
     }
     unitigs
@@ -829,12 +918,14 @@ fn build_unitig_graph_kmer<K: KmerKey>(
 
 fn build_unitig_graph(
     seqs: &[Vec<u8>],
-    frags: &[u64],
+    frags: &[u32],
     prev_unitigs: &[Vec<u8>],
     k: usize,
     min_count: u32,
     somatic: bool,
-) -> Vec<Unitig> {
+    local_ref: &[u8],
+    ref_index: &RefSeedIndex,
+) -> (Vec<Unitig>, bool) {
     let mut unitigs = if k <= 32 {
         build_unitig_graph_kmer::<u64>(seqs, frags, prev_unitigs, k, min_count)
     } else if k <= 64 {
@@ -844,8 +935,8 @@ fn build_unitig_graph(
     } else {
         build_unitig_graph_kmer::<KmerBits<5>>(seqs, frags, prev_unitigs, k, min_count)
     };
-    link_and_trim(&mut unitigs, k, somatic);
-    unitigs
+    let trimmed_sv_tip = link_and_trim(&mut unitigs, k, somatic, local_ref, ref_index);
+    (unitigs, trimmed_sv_tip)
 }
 
 fn link_unitigs(unitigs: &mut [Unitig], k: usize) {
@@ -878,8 +969,15 @@ fn link_unitigs(unitigs: &mut [Unitig], k: usize) {
     }
 }
 
-fn link_and_trim(unitigs: &mut Vec<Unitig>, k: usize, somatic: bool) {
+fn link_and_trim(
+    unitigs: &mut Vec<Unitig>,
+    k: usize,
+    somatic: bool,
+    local_ref: &[u8],
+    ref_index: &RefSeedIndex,
+) -> bool {
     let ovl = k - 1;
+    let mut trimmed_sv_tip = false;
     for _round in 0..3 {
         link_unitigs(unitigs, k);
         let mut trimmed = false;
@@ -919,6 +1017,11 @@ fn link_and_trim(unitigs: &mut Vec<Unitig>, k: usize, somatic: bool) {
                         .fold(0.0f32, f32::max)
                 };
                 if sister_cov >= 2.0 * unitigs[i].mean_cov || unitigs[i].mean_cov <= 2.1 {
+                    if added >= 8
+                        && place_unitig_on_ref(&unitigs[i].seq, local_ref, ref_index).is_none()
+                    {
+                        trimmed_sv_tip = true;
+                    }
                     unitigs[i].dead = true;
                     trimmed = true;
                 }
@@ -961,32 +1064,54 @@ fn link_and_trim(unitigs: &mut Vec<Unitig>, k: usize, somatic: bool) {
     }
     unitigs.retain(|u| !u.dead);
     link_unitigs(unitigs, k);
+    trimmed_sv_tip
 }
 
 /// Read-threaded support index for validating transitions across repeat/branching unitigs.
+/// Uses flat 42-bit 21-mer keys and a single arena vector (zero per-kmer heap allocations).
 struct ReadIndex<'a> {
     seqs: &'a [Vec<u8>],
-    hits: FxHashMap<&'a [u8], Vec<(usize, usize)>>,
+    /// 42-bit 21-mer -> (head_node, tail_node, count) preserving exact insertion order.
+    map: FxHashMap<u64, (u32, u32, u16)>,
+    nodes: Vec<(u32, u32, u32)>,
+}
+
+#[inline]
+fn encode_kmer21(s: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for &b in s {
+        v = (v << 2) | seq::base_to_2bit(b)?;
+    }
+    Some(v)
 }
 
 impl<'a> ReadIndex<'a> {
     fn new(seqs: &'a [Vec<u8>]) -> Self {
-        let mut hits: FxHashMap<&'a [u8], Vec<(usize, usize)>> = FxHashMap::default();
+        let mut map: FxHashMap<u64, (u32, u32, u16)> =
+            FxHashMap::with_capacity_and_hasher(seqs.len() * 16, Default::default());
+        let mut nodes: Vec<(u32, u32, u32)> = Vec::with_capacity(seqs.len() * 32);
         for (ri, s) in seqs.iter().enumerate() {
             if s.len() < 21 {
                 continue;
             }
             for i in (0..=s.len() - 21).step_by(4) {
-                let w = &s[i..i + 21];
-                if !w.contains(&b'N') {
-                    let e = hits.entry(w).or_default();
-                    if e.len() < 256 {
-                        e.push((ri, i));
+                if let Some(kmer) = encode_kmer21(&s[i..i + 21]) {
+                    let e = map.entry(kmer).or_insert((u32::MAX, u32::MAX, 0));
+                    if e.2 < 256 {
+                        let node_idx = nodes.len() as u32;
+                        nodes.push((ri as u32, i as u32, u32::MAX));
+                        if e.1 == u32::MAX {
+                            e.0 = node_idx;
+                        } else {
+                            nodes[e.1 as usize].2 = node_idx;
+                        }
+                        e.1 = node_idx;
+                        e.2 += 1;
                     }
                 }
             }
         }
-        Self { seqs, hits }
+        Self { seqs, map, nodes }
     }
 
     /// Count how many reads in `seqs` contain `needle` as an exact substring.
@@ -1001,8 +1126,14 @@ impl<'a> ReadIndex<'a> {
             if off + 21 > needle.len() {
                 break;
             }
-            if let Some(occ) = self.hits.get(&needle[off..off + 21]) {
-                for &(ri, pos) in occ {
+            if let Some(kmer) = encode_kmer21(&needle[off..off + 21])
+                && let Some(&(mut cur, _, _)) = self.map.get(&kmer)
+            {
+                while cur != u32::MAX {
+                    let (ri_u, pos_u, next) = self.nodes[cur as usize];
+                    cur = next;
+                    let ri = ri_u as usize;
+                    let pos = pos_u as usize;
                     if pos < off {
                         continue;
                     }
@@ -1022,13 +1153,16 @@ impl<'a> ReadIndex<'a> {
 }
 
 /// Detect which unitigs are repeat/cycle hubs (`in_deg >= 2 && out_deg >= 2` or in ANY directed
-/// cycle via Tarjan's SCC). Walking blindly across a cycle fabricates chimeric repeat-collapse
-/// deletions; we only cross a hub when actual reads physically bridge entry -> hub -> exit.
-fn repeat_hubs(unitigs: &[Unitig]) -> Vec<bool> {
+/// cycle via Tarjan's SCC), and whether the graph contains any directed cycle.
+fn repeat_hubs_and_cycles(unitigs: &[Unitig]) -> (Vec<bool>, bool) {
     let n = unitigs.len();
     let mut is_hub = vec![false; n];
+    let mut has_cycle = false;
     for (i, u) in unitigs.iter().enumerate() {
-        if (u.in_edges.len() >= 2 && u.out_edges.len() >= 2) || u.out_edges.contains(&i) {
+        if u.out_edges.contains(&i) {
+            is_hub[i] = true;
+            has_cycle = true;
+        } else if u.in_edges.len() >= 2 && u.out_edges.len() >= 2 {
             is_hub[i] = true;
         }
     }
@@ -1040,6 +1174,7 @@ fn repeat_hubs(unitigs: &[Unitig]) -> Vec<bool> {
         stack: Vec<usize>,
         cur_index: usize,
         is_hub: Vec<bool>,
+        has_cycle: bool,
     }
     impl Tarjan<'_> {
         fn strongconnect(&mut self, v: usize) {
@@ -1067,6 +1202,7 @@ fn repeat_hubs(unitigs: &[Unitig]) -> Vec<bool> {
                     }
                 }
                 if scc.len() > 1 {
+                    self.has_cycle = true;
                     for w in scc {
                         self.is_hub[w] = true;
                     }
@@ -1083,13 +1219,18 @@ fn repeat_hubs(unitigs: &[Unitig]) -> Vec<bool> {
         stack: Vec::new(),
         cur_index: 0,
         is_hub,
+        has_cycle,
     };
     for v in 0..n {
         if t.index[v] == usize::MAX {
             t.strongconnect(v);
         }
     }
-    t.is_hub
+    (t.is_hub, t.has_cycle)
+}
+
+fn repeat_hubs(unitigs: &[Unitig]) -> Vec<bool> {
+    repeat_hubs_and_cycles(unitigs).0
 }
 
 fn best_edge_by_cov(unitigs: &[Unitig], edges: &[usize]) -> Option<usize> {
@@ -1296,7 +1437,7 @@ fn extract_hub_cycle_contigs(
     k: usize,
     min_cov: f32,
     local_ref: &[u8],
-    ref_index: &FxHashMap<&[u8], Vec<u32>>,
+    ref_index: &RefSeedIndex,
 ) -> Vec<(Vec<u8>, f32)> {
     let ovl = k - 1;
     let mut out: Vec<(Vec<u8>, f32)> = Vec::new();
@@ -1349,17 +1490,51 @@ pub fn assemble_tile(
     min_solid: u32,
     somatic: bool,
     local_ref: &[u8],
-    ref_index: &FxHashMap<&[u8], Vec<u32>>,
+    ref_index: &RefSeedIndex,
     stats: &TileStats,
 ) -> (ContigList, ContigList, ContigList) {
     if reads.len() < 4 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let (ec_seqs, fixes) = error_correct_reads(reads, min_solid);
+    // Map `r.frag` (64-bit hashes) to dense `u32` fragment IDs so k-mer tables pack `(count, frag)`
+    // into 8 bytes instead of 16 bytes. Handles both sorted and unsorted read slices.
+    let mut frag_ids: Vec<u32> = Vec::with_capacity(reads.len());
+    let mut prev_frag = u64::MAX;
+    let mut cur_id = 0u32;
+    let mut is_sorted = true;
+    for (idx, r) in reads.iter().enumerate() {
+        if idx == 0 {
+            prev_frag = r.frag;
+            frag_ids.push(0);
+        } else if r.frag == prev_frag {
+            frag_ids.push(cur_id);
+        } else if r.frag > prev_frag {
+            prev_frag = r.frag;
+            cur_id += 1;
+            frag_ids.push(cur_id);
+        } else {
+            is_sorted = false;
+            break;
+        }
+    }
+    if !is_sorted {
+        frag_ids.clear();
+        let mut map: FxHashMap<u64, u32> =
+            FxHashMap::with_capacity_and_hasher(reads.len(), Default::default());
+        let mut next_id = 0u32;
+        for r in reads {
+            let id = *map.entry(r.frag).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            frag_ids.push(id);
+        }
+    }
+    let (ec_seqs, fixes) = error_correct_reads(reads, &frag_ids, min_solid);
     if fixes > 0 {
         stats.bases_corrected.fetch_add(fixes, Ordering::Relaxed);
     }
-    let frags: Vec<u64> = reads.iter().map(|r| r.frag).collect();
     let max_read_len = ec_seqs.iter().map(|s| s.len()).max().unwrap_or(0);
     let hub_cov = if somatic { 1.8f32 } else { 2.2f32 };
     let cyc_cov = if somatic { 1.8f32 } else { 2.5f32 };
@@ -1375,32 +1550,71 @@ pub fn assemble_tile(
         if k > max_read_len && prev_seqs.iter().all(|u| u.len() < k) {
             break;
         }
-        let unitigs = build_unitig_graph(&ec_seqs, &frags, &prev_seqs, k, min_solid, somatic);
+        let (unitigs, trimmed_sv_tip) =
+            build_unitig_graph(&ec_seqs, &frag_ids, &prev_seqs, k, min_solid, somatic, local_ref, ref_index);
         if unitigs.is_empty() {
             break;
         }
         let mut hubs_opt: Option<Vec<bool>> = None;
-        // Fast early exit at k=31 or k=61: if the graph has NO cycles/hubs and every unitig is
-        // either reference (+SNPs, 0 indels) OR a simple 1-in-1-out SNP/small-indel bubble branch
-        // (<= 20 bp net diff vs a reference sister), no SV >= 30 bp can exist — skip larger k!
-        if k == MULTI_KS[0] || k == MULTI_KS[1] {
-            let hubs = hubs_opt.insert(repeat_hubs(&unitigs));
-            let mut is_simple_ref_or_snp = !hubs.iter().any(|&h| h);
+        // Fast early exit at k=31 or k=61: sound coordinate-consistent reference DAG check.
+        // Requires:
+        //  1. No non-reference >= 8 bp tip was trimmed in `link_and_trim`.
+        //  2. The unitig graph is a DAG (`!has_cycle`).
+        //  3. Every unitig either aligns uniquely end-to-end onto `local_ref` (<= 15 bp indel
+        //     shift, <= 2 mismatches in first/last 20 bp) OR is a simple 1-in-1-out bubble
+        //     `p -> u -> s` between two uniquely placed unitigs whose genomic span matches
+        //     `u.seq.len()` within <= 15 bp.
+        //  4. Every directed edge `u -> v` between placed unitigs connects adjacent reference
+        //     coordinates `|v.r_start - (u.r_end - ovl)| <= 15` (catches repeat-mediated DEL/DUP
+        //     jumps even when both unitigs are exact reference substrings).
+        if (k == MULTI_KS[0] || k == MULTI_KS[1]) && !trimmed_sv_tip {
+            let (hubs_vec, has_cycle) = repeat_hubs_and_cycles(&unitigs);
+            let _hubs = hubs_opt.insert(hubs_vec);
+            let mut is_simple_ref_or_snp = !has_cycle;
             if is_simple_ref_or_snp {
+                let ovl = k - 1;
+                let mut placements: Vec<Option<(usize, usize)>> = Vec::with_capacity(unitigs.len());
+                for u in &unitigs {
+                    placements.push(place_unitig_on_ref(&u.seq, local_ref, ref_index));
+                }
                 for (i, u) in unitigs.iter().enumerate() {
-                    if is_ref_with_snps(&u.seq, local_ref, ref_index) {
+                    if let Some((_, u_re)) = placements[i] {
+                        for &j in &u.out_edges {
+                            if let Some((v_rs, _)) = placements[j] {
+                                let expected = u_re as isize - ovl as isize;
+                                if (v_rs as isize - expected).abs() > 15 {
+                                    is_simple_ref_or_snp = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !is_simple_ref_or_snp {
+                            break;
+                        }
                         continue;
                     }
-                    let small_branch = u.in_edges.len() == 1
+                    // Unplaced unitig: allowed ONLY as a short 1-in-1-out SNP/small-indel bubble
+                    // whose genomic span between uniquely placed `p` and `s` matches `u.seq.len()`
+                    // within <= 15 bp and has a placed reference sister branch.
+                    let ok_bubble = u.in_edges.len() == 1
                         && u.out_edges.len() == 1
                         && u.seq.len() <= 2 * k + 24
-                        && unitigs[u.in_edges[0]].out_edges.iter().any(|&s| {
-                            s != i
-                                && unitigs[s].out_edges == u.out_edges
-                                && unitigs[s].seq.len().abs_diff(u.seq.len()) <= 20
-                                && is_ref_with_snps(&unitigs[s].seq, local_ref, ref_index)
-                        });
-                    if !small_branch {
+                        && placements[u.in_edges[0]].is_some()
+                        && placements[u.out_edges[0]].is_some()
+                        && {
+                            let (_, p_re) = placements[u.in_edges[0]].unwrap();
+                            let (s_rs, _) = placements[u.out_edges[0]].unwrap();
+                            let ref_span = (s_rs as isize + ovl as isize) - (p_re as isize - ovl as isize);
+                            ref_span >= 0
+                                && (ref_span - u.seq.len() as isize).abs() <= 15
+                                && unitigs[u.in_edges[0]].out_edges.iter().any(|&sib| {
+                                    sib != i
+                                        && unitigs[sib].out_edges == u.out_edges
+                                        && placements[sib].is_some()
+                                        && unitigs[sib].seq.len().abs_diff(u.seq.len()) <= 15
+                                })
+                        };
+                    if !ok_bubble {
                         is_simple_ref_or_snp = false;
                         break;
                     }

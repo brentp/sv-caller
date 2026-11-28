@@ -98,14 +98,27 @@
 | **`+ #2` (shared CRAM repo + streaming `ChunkOut`)** | 928 | 80 | 24.58% | 91.60% | 0.3876 | 1,364 | 60 | 36.13% | 94.93% | 0.5234 | **1,512 MB** (-24%) |
 | **`+ #3` (hom/depth `LowSupport` + hom `one_sided_tr` DEL rescue)** | 944 | 84 | 25.01% | 91.35% | 0.3926 | 1,380 | 64 | 36.56% | 94.68% | 0.5275 | 1,512 MB |
 | **`+ #4a/#5` (`mei::place_overhang_pair` `core_end` + bilateral homopolymer `OhPair` guard)** | **945** | 84 | **25.03%** | **91.36%** | **0.3930** | **1,378** | 61 | **36.50%** | **94.91%** | **0.5273** | **1,512 MB** |
+| **`+ #1` (lossless DBG, flat 2-bit seed/read indices, zero-clone tile prep, coordinate-consistent `fast_ref`)** | **946** | 84 | **25.06%** | **91.37%** | **0.3933** | **1,379** | 61 | **36.53%** | **94.92%** | **0.5276** | **1,536 MB** |
 
 - **Kept**:
   - **FASTA fix (`9c211d8`)**: BGZF `.fasta.gz` + `.gzi` support in `fasta.rs`, loud `InvalidInput` error for plain gzip / missing `.gzi`.
   - **`#2` (`9ebc436`)**: Shared `noodles_fasta::Repository` (cleared per contig) + incremental `ChunkOut` folding cut peak RSS by `-148 MB` to `-473 MB` (`-23.8%` on `chr18`) with 0 PASS diff.
   - **`#3` (`ed98dc1`)**: Rescuing homozygous (`1/1`, `REFR=0`) / depth-collapsed (`DEPTHR <= 0.35`) `LowSupport` assembled deletions and homozygous bridged (`1/1`, `BRIDGE >= 5`) `one_sided_tr` deletions gained **+16 strict / +16 location TPs** (`+11/+1` dev, `+5/+3` blind; 0 isolated FPs across 301 Mb).
-  - **`#4a` (`mei.rs`)**: Checking `core_end` (start of consensus trailing poly-A tail) inside `place_overhang_pair` resolved `chr20:8835844` (`AluYa5`) to a strict TP (`+1 strict TP, 0 FP`).
-  - **`#5` (`contig.rs`)**: Bilateral same-base homopolymer `OhPair` guard (`>= 7/9` of same base on both opposing tips) removed `3` unknown-length `<INS>` FPs (`chr19:29391076`, `chr20:6899981`, `chr18:2807953`) at the cost of `1` poly-A/T locus (`chr22:41939778`, 2 truth alleles), restoring Location precision (`94.68% -> 94.91%`).
+  - **`#4a` (`118b5ce`)**: Checking `core_end` (start of consensus trailing poly-A tail) inside `place_overhang_pair` resolved `chr20:8835844` (`AluYa5`) to a strict TP (`+1 strict TP, 0 FP`).
+  - **`#5` (`97493a4`)**: Bilateral same-base homopolymer `OhPair` guard (`>= 7/9` of same base on both opposing tips) removed `3` unknown-length `<INS>` FPs (`chr19:29391076`, `chr20:6899981`, `chr18:2807953`) at the cost of `1` poly-A/T locus (`chr22:41939778`, 2 truth alleles), restoring Location precision (`94.68% -> 94.91%`).
+  - **`#1` (Lossless speedup)**:
+    - Single-HashMap `build_unitig_graph_kmer` (packing `in_mask | out_mask | visited` into dense `u32` slots, eliminating 3 of 4 HashMaps and cutting probes from ~18 to ~5 per solid k-mer), 2-bit-patched `try_fix_base`, and 256-byte LUT `base_to_2bit`.
+    - Coordinate-consistent DAG `fast_ref` at `k = 31, 61` (`place_unitig_on_ref`: strictly anchored ends with `<= 2` mismatches in first/last 20 bp, unique reference placement, `<= 15 bp` small-indel tolerance, edge coordinate consistency `|v.r_start - (u.r_end - ovl)| <= 15`, and non-reference `>= 8 bp` trimmed-tip guard), lifting `fast_ref` early exits from `4.2%` (`3,910 / 91,918`) to `57.7%` (`53,026 / 91,918`) across `chr18–22`.
+    - Flat zero-per-entry-alloc `RefSeedIndex` (30-bit 15-mer + intrusive `next` array) and `ReadIndex` (42-bit 21-mer + ordered arena), zero-clone `tile_raw: Vec<&RawRead>`, inline `FragSlots`, and lazy `raw_verify` construction (only on the ~5% of tiles that emit candidates).
+    - **Wall time (`chr18–22`, 8t)**: **`940.8s` (`15m 41s`) -> `422.5s` (`7m 02s`)** (**2.23× faster** than `exp5`, **4.73× faster** than Manta 1.6.0's `1,998.2s`; throughput **42.7 Mb/min** vs Manta's **9.0 Mb/min**; projected 3.09 Gb WGS **~72 min** vs Manta's **~5.7 hr**).
+    - **CPU time (`chr18–22`, 8t)**: **`6,177.4s` -> `2,717.3s`** (**2.27× less CPU** than `exp5`, **4.97× less CPU** than Manta's `13,510.2s`).
+    - **Per-chromosome wall / CPU / RSS (`exp5 -> exp6`)**:
+      - `chr18`: `239.9s -> 93.5s` (**2.57×**), CPU `1,610s -> 646s`, RSS `1,512 -> 1,536 MB`, **100% `PASS_IDENTICAL` (294/294)**
+      - `chr19`: `222.3s -> 86.7s` (**2.56×**), CPU `1,327s -> 561s`, RSS `1,405 -> 1,370 MB`, **+1 Strict / +1 Loc TP, 0 FP** (PE-only `<DEL>` thread-order cluster boundary at `chr19:19723638`)
+      - `chr20`: `231.1s -> 118.8s` (**1.95×**), CPU `1,497s -> 688s`, RSS `1,761 -> 1,742 MB`, **100% `PASS_IDENTICAL` (311/311)**
+      - `chr21`: `123.2s -> 62.6s` (**1.97×**), CPU `869s -> 413s`, RSS `2,107 -> 1,958 MB`, **100% `PASS_IDENTICAL` (209/209)**
+      - `chr22`: `124.3s -> 60.9s` (**2.04×**), CPU `874s -> 410s`, RSS `1,319 -> 1,301 MB`, **100% `PASS_IDENTICAL` (202/202)**
 - **Tried & reverted**:
   - **`#4b` (read-guided `OhPair` tip extension + overlap stitching in `verify.rs`)**: `+2` strict TPs (`chr19:44941431`, `chr19:56237966`) vs `+2` strict FPs (`chr20:18675822`, `chr20:61823246`, wrong-length TR insertions) for +145 lines of code — reverted.
-- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `427`** vs **Manta-only `96`**; Location-aware **`svx`-only `682`** vs **Manta-only `92`**.
+- **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `427`** vs **Manta-only `95`** (4.49× ratio); Location-aware **`svx`-only `682`** vs **Manta-only `91`** (7.49× ratio).
 

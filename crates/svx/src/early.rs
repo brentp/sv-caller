@@ -592,6 +592,7 @@ fn process_chunk(
     let mut chunk_normal_models: Vec<(CallModelKey, NormalModel)> = Vec::new();
     let mut t_start = chunk_start;
     let mut read_cursor = 0usize;
+    let mut tile_raw: Vec<&RawRead> = Vec::with_capacity(2048);
 
     while t_start < chunk_end {
         let t_end = (t_start + TILE_SIZE).min(ctx.contig_len);
@@ -601,11 +602,11 @@ fn process_chunk(
         while read_cursor < reads.len() && reads[read_cursor].pos < lo - 400 {
             read_cursor += 1;
         }
-        let mut tile_raw: Vec<RawRead> = Vec::new();
+        tile_raw.clear();
         let mut i = read_cursor;
         while i < reads.len() && reads[i].pos < hi {
             if reads[i].ref_end >= lo {
-                tile_raw.push(reads[i].clone());
+                tile_raw.push(&reads[i]);
             }
             i += 1;
         }
@@ -620,8 +621,13 @@ fn process_chunk(
             t_start += TILE_STEP;
             continue;
         }
-        let (asm_reads, raw_verify, has_activity) =
-            assemble::prepare_tile_reads(&tile_raw, &local_ref, ctx.cfg.mismap, ctx.stats);
+        let (asm_reads, has_activity) = assemble::prepare_tile_reads(
+            &tile_raw,
+            &local_ref,
+            ctx.cfg.mismap,
+            ctx.cfg.all_tiles,
+            ctx.stats,
+        );
         if !ctx.cfg.all_tiles && !has_activity {
             t_start += TILE_STEP;
             continue;
@@ -766,6 +772,7 @@ fn process_chunk(
                     clusters.push(vec![cand]);
                 }
             }
+            let raw_verify = assemble::build_verify_reads(&tile_raw, ctx.cfg.mismap);
             let vctx = VerifyCtx {
                 tid: ctx.tid,
                 contig_name: ctx.contig_name,

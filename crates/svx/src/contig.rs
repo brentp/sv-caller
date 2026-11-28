@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::call;
 use crate::fasta::Fasta;
+use crate::seq;
 
 pub const SEED: usize = 15;
 const WIDE_DEL_PAD: i64 = 60_000;
@@ -64,37 +65,102 @@ pub struct Anchor {
     pub len: usize,
 }
 
-pub fn build_ref_seed_index(reference: &[u8]) -> FxHashMap<&[u8], Vec<u32>> {
-    let mut idx: FxHashMap<&[u8], Vec<u32>> =
-        FxHashMap::with_capacity_and_hasher(reference.len(), Default::default());
-    if reference.len() < SEED {
-        return idx;
-    }
-    let mut base = 0usize;
-    for run in reference.split(|&b| b == b'N') {
-        if run.len() >= SEED {
-            for (i, w) in run.windows(SEED).enumerate() {
-                idx.entry(w).or_default().push((base + i) as u32);
-            }
+/// Flat 2-bit 15-mer seed index over a local reference window (zero per-seed Vec allocations).
+pub struct RefSeedIndex {
+    /// 30-bit 15-mer -> (first_pos, count)
+    map: FxHashMap<u32, (u32, u32)>,
+    /// Intrusive singly-linked list in ascending position order (`u32::MAX` terminates).
+    next: Vec<u32>,
+}
+
+pub struct RefSeedIter<'a> {
+    next: &'a [u32],
+    cur: u32,
+}
+
+impl Iterator for RefSeedIter<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.cur == u32::MAX {
+            None
+        } else {
+            let p = self.cur;
+            self.cur = self.next[p as usize];
+            Some(p)
         }
-        base += run.len() + 1;
     }
-    idx
+}
+
+#[inline]
+fn encode_seed15(s: &[u8]) -> Option<u32> {
+    debug_assert_eq!(s.len(), SEED);
+    let mut v = 0u32;
+    for &b in s {
+        v = (v << 2) | (seq::base_to_2bit(b)? as u32);
+    }
+    Some(v)
+}
+
+impl RefSeedIndex {
+    #[inline]
+    pub fn count(&self, seed: &[u8]) -> usize {
+        encode_seed15(seed)
+            .and_then(|k| self.map.get(&k))
+            .map_or(0, |&(_, c)| c as usize)
+    }
+
+    #[inline]
+    pub fn iter_hits(&self, seed: &[u8]) -> Option<(usize, RefSeedIter<'_>)> {
+        let k = encode_seed15(seed)?;
+        let &(head, count) = self.map.get(&k)?;
+        Some((count as usize, RefSeedIter { next: &self.next, cur: head }))
+    }
+}
+
+pub fn build_ref_seed_index(reference: &[u8]) -> RefSeedIndex {
+    let mut map: FxHashMap<u32, (u32, u32)> =
+        FxHashMap::with_capacity_and_hasher(reference.len(), Default::default());
+    let mut next = vec![u32::MAX; reference.len()];
+    if reference.len() < SEED {
+        return RefSeedIndex { map, next };
+    }
+    // Scan in reverse so prepending to each bucket yields exact ascending position order.
+    let mut val = 0u32;
+    let mut good = 0usize;
+    let shift = 2 * (SEED - 1);
+    for i in (0..reference.len()).rev() {
+        if let Some(bits) = seq::base_to_2bit(reference[i]) {
+            val = (val >> 2) | ((bits as u32) << shift);
+            good += 1;
+            if good >= SEED {
+                let pos = i as u32;
+                let e = map.entry(val).or_insert((u32::MAX, 0));
+                next[i] = e.0;
+                e.0 = pos;
+                e.1 += 1;
+            }
+        } else {
+            good = 0;
+            val = 0;
+        }
+    }
+    RefSeedIndex { map, next }
 }
 
 /// Fast O(1)-amortized check whether `needle` occurs verbatim in `haystack` using `ref_index`.
 pub fn is_exact_substring(
     needle: &[u8],
     haystack: &[u8],
-    ref_index: &FxHashMap<&[u8], Vec<u32>>,
+    ref_index: &RefSeedIndex,
 ) -> bool {
     if needle.len() < SEED || needle.len() > haystack.len() {
         return false;
     }
-    let Some(hits) = ref_index.get(&needle[..SEED]) else {
+    let Some((_, hits)) = ref_index.iter_hits(&needle[..SEED]) else {
         return false;
     };
-    for &pos in hits {
+    for pos in hits {
         let p = pos as usize;
         if p + needle.len() <= haystack.len() && &haystack[p..p + needle.len()] == needle {
             return true;
@@ -103,67 +169,238 @@ pub fn is_exact_substring(
     false
 }
 
-/// Check whether `needle` aligns end-to-end along ONE single diagonal of `haystack` with at most
-/// 4% mismatches (i.e. pure reference + homozygous/heterozygous SNPs, ZERO indels).
-pub fn is_ref_with_snps(
+/// Verify that `needle` aligns end-to-end along `haystack` with only SNPs and small (`<= 15 bp`)
+/// indels, NO unanchored overhangs at either end (`<= 2` mismatches in the first and last 20 bp),
+/// and at a UNIQUE location in `haystack`. Returns `Some((r_start, r_end))` if unique, else `None`.
+/// Used by `assemble_tile`'s fast reference early exit so tiles with SVs, `<INS>` overhangs, or
+/// repeat-mediated jumps are never skipped.
+pub fn place_unitig_on_ref(
     needle: &[u8],
     haystack: &[u8],
-    ref_index: &FxHashMap<&[u8], Vec<u32>>,
-) -> bool {
-    if needle.len() < SEED || needle.len() > haystack.len() {
-        return false;
+    ref_index: &RefSeedIndex,
+) -> Option<(usize, usize)> {
+    const MAX_SHIFT: usize = 15;
+    let nlen = needle.len();
+    if nlen < SEED || nlen > haystack.len() + MAX_SHIFT {
+        return None;
     }
-    if is_exact_substring(needle, haystack, ref_index) {
-        return true;
+
+    // 1. Fast path: exact substring match, verifying uniqueness in `haystack`.
+    if nlen <= haystack.len()
+        && let Some((cnt, hits)) = ref_index.iter_hits(&needle[..SEED])
+    {
+        if cnt == 1 {
+            let p = hits.into_iter().next().unwrap() as usize;
+            if p + nlen <= haystack.len() && &haystack[p..p + nlen] == needle {
+                // Also ensure the right end isn't a repeated copy of the whole unitig.
+                if ref_index.count(&needle[nlen - SEED..]) == 1
+                    || ref_index.count(&needle[nlen / 2 - SEED / 2..nlen / 2 - SEED / 2 + SEED]) == 1
+                {
+                    return Some((p, p + nlen));
+                }
+            }
+        } else if cnt <= 16 {
+            let mut match_pos: Option<usize> = None;
+            let mut n_matches = 0usize;
+            for pos in hits {
+                let p = pos as usize;
+                if p + nlen <= haystack.len() && &haystack[p..p + nlen] == needle {
+                    match_pos = Some(p);
+                    n_matches += 1;
+                    if n_matches >= 2 {
+                        return None;
+                    }
+                }
+            }
+            if let Some(p) = match_pos {
+                // Require at least one unique seed inside `needle` to rule out a near-identical
+                // second repeat copy in `haystack`.
+                let last = nlen - SEED;
+                if [0, last / 2, last]
+                    .iter()
+                    .any(|&off| ref_index.count(&needle[off..off + SEED]) == 1)
+                {
+                    return Some((p, p + nlen));
+                }
+                return None;
+            }
+        }
     }
-    let max_mm = (needle.len() / 25).max(1);
-    let step = (needle.len() / 6).clamp(SEED, 120);
-    let mut checked: [usize; 8] = [usize::MAX; 8];
-    let mut n_checked = 0usize;
-    let mut q = 0usize;
-    while q + SEED <= needle.len() {
-        if let Some(hits) = ref_index.get(&needle[q..q + SEED])
-            && hits.len() <= 8
+
+    // Helper: count mismatches in slice pair up to `limit + 1`.
+    let mm_le = |a: &[u8], b: &[u8], limit: usize| -> bool {
+        let mut mm = 0usize;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            if x != y {
+                mm += 1;
+                if mm > limit {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    // 2. SNP-only path (single diagonal, <= 4% total mismatches AND <= 2 mismatches in the first
+    // and last 20 bp so an unanchored overhang at either end is never mistaken for SNPs).
+    if nlen <= haystack.len() {
+        let max_mm = (nlen / 25).max(1);
+        let edge = 20.min(nlen);
+        let step = (nlen / 6).clamp(SEED, 120);
+        let mut checked: [usize; 12] = [usize::MAX; 12];
+        let mut n_checked = 0usize;
+        let mut found_start: Option<usize> = None;
+        let mut q = 0usize;
+        while q + SEED <= nlen {
+            if let Some((cnt, hits)) = ref_index.iter_hits(&needle[q..q + SEED])
+                && cnt <= 8
+            {
+                for rpos in hits {
+                    let rpos = rpos as usize;
+                    if rpos < q {
+                        continue;
+                    }
+                    let start = rpos - q;
+                    if start + nlen > haystack.len() || checked[..n_checked].contains(&start) {
+                        continue;
+                    }
+                    if n_checked < checked.len() {
+                        checked[n_checked] = start;
+                        n_checked += 1;
+                    }
+                    let h = &haystack[start..start + nlen];
+                    if mm_le(&needle[..edge], &h[..edge], 2)
+                        && mm_le(&needle[nlen - edge..], &h[nlen - edge..], 2)
+                        && mm_le(needle, h, max_mm)
+                    {
+                        if let Some(prev) = found_start {
+                            if prev != start {
+                                return None; // ambiguous placement
+                            }
+                        } else {
+                            found_start = Some(start);
+                        }
+                    }
+                }
+            }
+            q += step;
+        }
+        if let Some(start) = found_start {
+            return Some((start, start + nlen));
+        }
+    }
+
+    // 3. Small-indel path: strictly anchored at base 0 and base nlen-1 (<= 2 mismatches in any
+    // <= 15 bp prefix/suffix before the first/last exact 15-mer), stepping every <= 80 bp with
+    // <= 15 bp local and cumulative indel shift.
+    if nlen < SEED * 2 {
+        return None;
+    }
+    let mut start_candidates: Vec<(usize, usize)> = Vec::new();
+    for q in (0..=15.min(nlen - SEED)).step_by(5) {
+        if let Some((cnt, hits)) = ref_index.iter_hits(&needle[q..q + SEED])
+            && cnt <= 8
         {
-            for &rpos in hits {
-                let rpos = rpos as usize;
-                if rpos < q {
+            for rpos in hits {
+                let r = rpos as usize;
+                if r >= q && mm_le(&needle[..q], &haystack[r - q..r], 2) {
+                    start_candidates.push((q, r));
+                }
+            }
+            if !start_candidates.is_empty() {
+                break;
+            }
+        }
+    }
+    if start_candidates.is_empty() {
+        return None;
+    }
+    let last_q = nlen - SEED;
+    const STEP: usize = 80;
+    let mut found_span: Option<(usize, usize)> = None;
+
+    'cand: for (q0, r0) in start_candidates {
+        let r_start = r0 - q0;
+        let mut prev_q = q0;
+        let mut prev_r = r0;
+        let mut target_q = (q0 + STEP).min(last_q);
+        loop {
+            let mut found: Option<(usize, usize)> = None;
+            let lo_q = target_q.saturating_sub(15).max(prev_q + 1);
+            let hi_q = (target_q + 15).min(last_q);
+            let probes = if target_q == last_q {
+                [
+                    last_q,
+                    last_q.saturating_sub(5).max(lo_q),
+                    last_q.saturating_sub(10).max(lo_q),
+                    last_q.saturating_sub(15).max(lo_q),
+                    lo_q,
+                ]
+            } else {
+                [
+                    target_q,
+                    hi_q,
+                    lo_q,
+                    target_q.saturating_sub(7).max(lo_q),
+                    (target_q + 7).min(hi_q),
+                ]
+            };
+            for &q in &probes {
+                if q <= prev_q || q > last_q {
                     continue;
                 }
-                let start = rpos - q;
-                if start + needle.len() > haystack.len() {
-                    continue;
-                }
-                if checked[..n_checked].contains(&start) {
-                    continue;
-                }
-                if n_checked < checked.len() {
-                    checked[n_checked] = start;
-                    n_checked += 1;
-                }
-                let mut mm = 0usize;
-                for (&a, &b) in needle.iter().zip(&haystack[start..start + needle.len()]) {
-                    if a != b {
-                        mm += 1;
-                        if mm > max_mm {
+                if let Some((cnt, hits)) = ref_index.iter_hits(&needle[q..q + SEED])
+                    && cnt <= 8
+                {
+                    let dq = q - prev_q;
+                    for rp in hits {
+                        let r = rp as usize;
+                        if r > prev_r && (r - prev_r).abs_diff(dq) <= MAX_SHIFT {
+                            found = Some((q, r));
                             break;
                         }
                     }
                 }
-                if mm <= max_mm {
-                    return true;
+                if found.is_some() {
+                    break;
                 }
             }
+            let Some((nq, nr)) = found else {
+                continue 'cand;
+            };
+            prev_q = nq;
+            prev_r = nr;
+            if target_q == last_q {
+                let tail_q = prev_q + SEED;
+                let tail_r = prev_r + SEED;
+                let tail_len = nlen - tail_q;
+                if tail_len <= 15
+                    && tail_r + tail_len <= haystack.len()
+                    && mm_le(&needle[tail_q..], &haystack[tail_r..tail_r + tail_len], 2)
+                {
+                    let r_end = tail_r + tail_len;
+                    if r_end > r_start && (r_end - r_start).abs_diff(nlen) <= MAX_SHIFT {
+                        if let Some((ps, _)) = found_span {
+                            if ps.abs_diff(r_start) > MAX_SHIFT {
+                                return None; // ambiguous placement
+                            }
+                        } else {
+                            found_span = Some((r_start, r_end));
+                        }
+                    }
+                }
+                continue 'cand;
+            }
+            target_q = (prev_q + STEP).min(last_q);
         }
-        q += step;
     }
-    false
+    found_span
 }
 
 pub fn chain_contig(
     contig: &[u8],
     reference: &[u8],
-    ref_index: &FxHashMap<&[u8], Vec<u32>>,
+    ref_index: &RefSeedIndex,
 ) -> Vec<Anchor> {
     if contig.len() < SEED || reference.len() < SEED {
         return Vec::new();
@@ -171,10 +408,10 @@ pub fn chain_contig(
     let mut by_diag: FxHashMap<i64, Vec<usize>> = FxHashMap::default();
     let step = 4usize;
     let mut record = |pos: usize| {
-        if let Some(hits) = ref_index.get(&contig[pos..pos + SEED])
-            && hits.len() <= 32
+        if let Some((cnt, hits)) = ref_index.iter_hits(&contig[pos..pos + SEED])
+            && cnt <= 32
         {
-            for &rpos in hits {
+            for rpos in hits {
                 by_diag.entry(rpos as i64 - pos as i64).or_default().push(pos);
             }
         }
@@ -1104,4 +1341,76 @@ pub fn stitch_overhangs(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pseudo_ref(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.push(b"ACGT"[((x >> 32) & 3) as usize]);
+        }
+        out
+    }
+
+    #[test]
+    fn ref_seed_index_preserves_ascending_order_and_skips_n() {
+        let unit = b"ACGTTGCATGCATCG"; // 15 bp
+        let mut reference = Vec::new();
+        reference.extend_from_slice(b"AAAAA");
+        reference.extend_from_slice(unit); // pos 5
+        reference.extend_from_slice(b"NNNNN");
+        reference.extend_from_slice(unit); // pos 25
+        reference.extend_from_slice(b"TTTTT");
+
+        let idx = build_ref_seed_index(&reference);
+        assert_eq!(idx.count(unit), 2);
+        let (cnt, hits) = idx.iter_hits(unit).unwrap();
+        assert_eq!(cnt, 2);
+        assert_eq!(hits.collect::<Vec<_>>(), vec![5, 25]);
+        assert_eq!(idx.count(b"NNNNNACGTTGCATG"), 0);
+    }
+
+    #[test]
+    fn place_unitig_on_ref_accepts_snps_and_small_indels_but_rejects_overhangs_svs_and_repeats() {
+        let mut reference = pseudo_ref(1200, 0x1234_5678_9abc_def0);
+        // Embed an exact 100 bp tandem repeat at 800..900 and 900..1000.
+        let rep = reference[800..900].to_vec();
+        reference[900..1000].copy_from_slice(&rep);
+        let idx = build_ref_seed_index(&reference);
+
+        // 1. Exact unique unitig.
+        assert_eq!(place_unitig_on_ref(&reference[100..500], &reference, &idx), Some((100, 500)));
+
+        // 2. SNP-only unitig.
+        let mut snp = reference[100..500].to_vec();
+        snp[120] = if snp[120] == b'A' { b'G' } else { b'A' };
+        snp[260] = if snp[260] == b'C' { b'T' } else { b'C' };
+        assert_eq!(place_unitig_on_ref(&snp, &reference, &idx), Some((100, 500)));
+
+        // 3. Small internal 10 bp deletion.
+        let mut small_del = Vec::new();
+        small_del.extend_from_slice(&reference[100..300]);
+        small_del.extend_from_slice(&reference[310..500]);
+        assert_eq!(place_unitig_on_ref(&small_del, &reference, &idx), Some((100, 500)));
+
+        // 4. Rejects >= 15 bp novel <INS> overhang at the right tip even when < 4% of length.
+        let mut with_overhang = reference[100..650].to_vec();
+        let novel = pseudo_ref(18, 0xdead_beef);
+        with_overhang.extend_from_slice(&novel);
+        assert_eq!(place_unitig_on_ref(&with_overhang, &reference, &idx), None);
+
+        // 5. Rejects 50 bp deletion.
+        let mut big_del = Vec::new();
+        big_del.extend_from_slice(&reference[100..300]);
+        big_del.extend_from_slice(&reference[350..550]);
+        assert_eq!(place_unitig_on_ref(&big_del, &reference, &idx), None);
+
+        // 6. Rejects ambiguous 2-copy repeat unitig.
+        assert_eq!(place_unitig_on_ref(&rep, &reference, &idx), None);
+    }
 }
