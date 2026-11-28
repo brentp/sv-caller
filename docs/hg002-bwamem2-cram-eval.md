@@ -1,0 +1,90 @@
+# HG002 30× BWA-MEM2 CRAM Evaluation (`svx` vs Manta 1.6.0)
+
+## Dataset & Setup
+
+- **Input CRAM**: `/media/brentp/elements/genomic-data/hg002-60x-cram/HG002_Illumina_30x_BWA-MEM2.cram` (13.9 GB, indexed `.crai`)
+  - Aligner: `bwa-mem2 mem -K 100000000 -Y` (v2.2.1), `sambamba markdup` (~11.3% duplicates), downsampled to ~30× (`DownsampleSam`, `P=0.7881`)
+  - Library profile (auto-estimated by `svx`): **~30.1×** non-duplicate depth, **2×159 bp** reads (NovaSeq X Plus 25B), insert size **421 ± 98 bp** (`9.3–9.7%` overlapping read-pair merge rate), tags `AS`/`XS`/`MC`/`MD`/`NM`/`SA`/`XA` (no `MQ` tag)
+- **Reference**: Uncompressed `GCA_000001405.15_GRCh38_no_alt_analysis_set` (exact 195-contig match to the CRAM header), used identically by `svx`, Manta 1.6.0, and Truvari 5.5.0
+- **Scope**: 5 complete chromosomes (`chr18`, `chr19`, `chr20`, `chr21`, `chr22` — **301.0 Mb**, **3,775** GIAB GRCh38 `v5.0q` `stvar` truth SVs `>= 50 bp` in confident regions)
+- **Callers & Resources**:
+  - `svx` (`HEAD 8b25872`, v32 + cleanup): `svx call --threads 8` (default germline parameters, auto-estimated library stats)
+  - Manta 1.6.0 (`quay.io/biocontainers/manta:1.6.0--h9ee0642_2`): standard diploid WGS mode, `runWorkflow.py -m local -j 8 -g 12`
+  - Both run sequentially per chromosome with 8 threads on an 8-core host (uncontended timing)
+- **Scoring**: `scripts/benchmark-real-svs.sh` (Truvari v5.5.0 raw bench, GIAB settings: `--pick ac --passonly -r 2000 -C 5000 --dup-to-ins -B -1 --sizemin 50 --sizefilt 30`) and `scripts/sv-funnel.py` (location-aware scoring and loss funnel)
+
+## Performance (8 threads)
+
+| Chromosome | Length | `svx` Wall | `svx` CPU | `svx` Peak RSS | Manta Wall | Manta CPU | Manta Child Max RSS | Speedup (`svx` vs Manta) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `chr18` | 80.37 Mb | 223.8s | 1,593.6s | 1.94 GB | 378.6s | 2,659.9s | 295 MB | **1.69×** |
+| `chr19` | 58.62 Mb | 187.5s | 1,277.3s | 1.65 GB | 513.8s | 3,428.5s | 335 MB | **2.74×** |
+| `chr20` | 64.44 Mb | 199.7s | 1,439.8s | 1.97 GB | 468.7s | 3,112.4s | 385 MB | **2.35×** |
+| `chr21` | 46.71 Mb | 122.9s | 865.7s | 2.20 GB | 288.5s | 1,905.7s | 364 MB | **2.35×** |
+| `chr22` | 50.82 Mb | 125.4s | 876.1s | 1.54 GB | 348.6s | 2,403.6s | 370 MB | **2.78×** |
+| **Total (5 chrs)** | **300.96 Mb** | **859.2s (14m 19s)** | **6,052.6s (7.0×)** | **2.20 GB** | **1,998.2s (33m 18s)** | **13,510.2s (6.8×)** | **385 MB** | **2.33× faster** |
+
+- **Throughput**: `svx` processes **21.0 Mb/min** vs Manta's **9.0 Mb/min** on CRAM (8 threads). Extrapolated to 3.09 Gb WGS, `svx` takes ~2.4 hours vs Manta's ~5.7 hours.
+- **Why Manta is slower on CRAM**: `svx` streams 500 kb chunks linearly once, whereas Manta's `GenerateSVCandidates` performs thousands of random CRAM slice seeks (each decoding a full CRAM container).
+- **Memory trade-off**: `svx` peaks at 1.54–2.20 GB RSS (holding 8 concurrent 500 kb tile windows + assembly graphs), vs Manta's ~385 MB max single-child RSS.
+
+## Accuracy (GIAB v5.0q, 5 Chromosomes, `n = 3,775`)
+
+### Combined & Per-Chromosome Summary
+
+| Chr (`n`) | Caller | Strict TPb | Strict TPc | Strict FP | Strict Recall | Strict Prec | Strict F1 | GT Conc | Loc Found | Loc FP | Loc Recall | Loc Prec | Loc F1 | unkINS (TP/FP) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `chr18` (835) | Manta | 152 | 139 | 11 | 18.20% | 92.67% | 0.3043 | 84.2% | 191 | 6 | 22.87% | 96.32% | 0.3697 | 13 / 0 |
+| `chr18` (835) | **`svx`** | **213** | **198** | 19 | **25.51%** | 91.24% | **0.3987** | **89.4%** | **307** | 19 | **36.77%** | 92.80% | **0.5267** | 41 / 6 |
+| `chr19` (986) | Manta | 151 | 144 | 17 | 15.31% | 89.44% | 0.2615 | **89.6%** | 217 | 7 | 22.01% | 95.91% | 0.3580 | 10 / 0 |
+| `chr19` (986) | **`svx`** | **238** | **219** | 20 | **24.14%** | **91.63%** | **0.3821** | 84.0% | **374** | 15 | **37.93%** | 95.24% | **0.5425** | 73 / 3 |
+| `chr20` (804) | Manta | 128 | 117 | 11 | 15.92% | 91.41% | 0.2712 | 83.8% | 164 | 3 | 20.40% | 97.92% | 0.3376 | 16 / 0 |
+| `chr20` (804) | **`svx`** | **198** | **187** | 13 | **24.63%** | **93.50%** | **0.3899** | **88.2%** | **280** | 6 | **34.83%** | 97.56% | **0.5133** | 45 / 1 |
+| `chr21` (584) | Manta | 92 | 88 | 9 | 15.75% | 90.72% | 0.2685 | **90.9%** | 106 | 5 | 18.15% | 95.15% | 0.3049 | 6 / 0 |
+| `chr21` (584) | **`svx`** | **150** | **141** | 15 | **25.68%** | 90.38% | **0.4000** | 87.2% | **208** | 9 | **35.62%** | 95.11% | **0.5183** | 27 / 1 |
+| `chr22` (566) | Manta | 91 | 86 | 15 | 16.08% | 85.15% | 0.2705 | 91.9% | 110 | 8 | 19.43% | 92.52% | 0.3212 | 6 / 0 |
+| `chr22` (566) | **`svx`** | **129** | **127** | 13 | **22.79%** | **90.71%** | **0.3643** | **94.5%** | **195** | 11 | **34.45%** | **93.71%** | **0.5038** | 33 / 2 |
+| **All 5 chrs (3,775)** | **Manta** | 614 | 574 | 63 | 16.26% | 90.11% | 0.2756 | 87.6% | 788 | 29 | 20.87% | **95.78%** | 0.3428 | 51 / 0 |
+| **All 5 chrs (3,775)** | **`svx`** | **928** | **872** | 80 | **24.58%** | **91.60%** | **0.3876** | **88.2%** | **1,364** | 60 | **36.13%** | 94.93% | **0.5234** | 219 / 13 |
+
+- **Strict FP breakdown by SVTYPE**:
+  - `svx` (80 FPs): `36 DEL`, `39 INS`, `4 INV`, `1 DUP` (excluding the 4 non-benchmarked `<INV>` calls in GIAB `DEL`/`INS`-only truth, `svx` `DEL+INS` strict precision is **91.98%**).
+  - Manta (63 FPs): `25 DEL`, `16 INS`, `22 DUP`.
+- **Event Overlap (`n = 3,775`)**:
+  - **Strict**: Both `518` | **`svx`-only `410`** | **Manta-only `96`** (4.27× ratio in `svx`'s favor). Of the 96 Manta-only strict events, `svx` already detected `39` at the exact locus as `ins-location`, filtered `28` (`9 RepeatShift`, `8 LowSupport`, `5 Small`, `4 LowAlleleFraction`, `1 FlatDepth`, `1 Unbridged`), misclassified `5` as `wrong-type`, `4` as `wrong-length`, and missed `20` completely (`none`).
+  - **Location-aware**: Both `697` | **`svx`-only `667`** | **Manta-only `91`** (7.33× ratio in `svx`'s favor). Of the 91 Manta-only location events, `svx` missed `40` (`none`), filtered `37` (`14 LowSupport`, `9 RepeatShift`, `7 Small`, `4 LowAlleleFraction`, `2 Unbridged`, `1 FlatDepth`), called `10` as `wrong-type`, and `4` as `wrong-length`.
+
+### Recall by SV Class (`n = 3,775`)
+
+| Class | `n` | Manta Strict | `svx` Strict | Manta Location | `svx` Location |
+|---|---:|---:|---:|---:|---:|
+| `DEL nonTR` | 381 | 248 (65.1%) | **270 (70.9%)** | 248 (65.1%) | **270 (70.9%)** |
+| `DEL TR` | 920 | 129 (14.0%) | **261 (28.4%)** | 129 (14.0%) | **261 (28.4%)** |
+| `INS nonTR` | 514 | 120 (23.3%) | **205 (39.9%)** | 194 (37.7%) | **365 (71.0%)** |
+| `INS TR` | 1,960 | 117 (6.0%) | **192 (9.8%)** | 217 (11.1%) | **468 (23.9%)** |
+
+### Loss Funnel (`n = 3,775`)
+
+| Category | `svx` | Manta 1.6.0 |
+|---|---:|---:|
+| `strict` | **928 (24.6%)** | 614 (16.3%) |
+| `ins-location` | **436 (11.5%)** | 174 (4.6%) |
+| `wrong-length` | 43 (1.1%) | 23 (0.6%) |
+| `wrong-type` | 101 (2.7%) | 61 (1.6%) |
+| `filtered:LowSupport` | 243 (6.4%) | — |
+| `filtered:RepeatShift` | 80 (2.1%) | — |
+| `filtered:Small` | 46 (1.2%) | — |
+| `filtered:SampleFT` | — | 82 (2.2%) |
+| `filtered:MaxDepth` | 7 (0.2%) | 24 (0.6%) |
+| `filtered:other` | 48 (1.3%) | 13 (0.3%) |
+| `none` | **1,843 (48.8%)** | 2,784 (73.7%) |
+
+## Findings & Avenues of Research
+
+1. **Bug — `Fasta::open` silently misreads bgzipped `.fasta.gz` references (`crates/svx/src/fasta.rs`)**:
+   - Passing `GCA_000001405.15_GRCh38_no_alt_analysis_set.fasta.gz` (which has `.fai` and `.gzi` alongside it) did **not** error: `Fasta::fetch` used raw `FileExt::read_exact_at` on the compressed stream, returning garbage bytes and silently dropping `335/335` assembly tiles (`tiles 0/335`). `Fasta::open` should either detect gzip magic bytes (`0x1f 0x8b`) and return a clear error or support `.gzi`/BGZF decoding natively.
+2. **Recall gap vs prior 380 ± 164 bp NovaSeq PCR-free BAM (`LowSupport` / `sv_bwa_frags < 2`)**:
+   - On the prior 30× NovaSeq PCR-free BWA-MEM BAM (`ins = 380 ± 164 bp`, 2×151 bp), `svx` v26 achieved `1,049` strict / `1,596` location-aware TPs across `chr18–22` (vs Manta `630 / 784`). On this `HG002_Illumina_30x_BWA-MEM2.cram` (`ins = 421 ± 98 bp`, 2×159 bp, 11.3% duplicates), Manta stayed nearly flat (`614 / 788`) while `svx` dropped to `928 / 1,364`.
+   - Two mechanisms account for the difference:
+     1. **Lower read-pair overlap rate (`9.3–9.7%` merged pairs)**: The tighter, longer insert size (`421 ± 98 bp` vs `380 ± 164 bp`) yields far fewer merged super-reads (200–280 bp) for `k = 135` assembly across 100–300 bp tandem repeats.
+     2. **`sv_bwa_frags.len() < 2` (`bwa_clean_nm >= 4`) filtering assembled TR SVs as `LowSupport`**: `filtered:LowSupport` accounts for **243** missed truth SVs across `chr18–22` (`71` on `chr20` alone, double the `35` on the earlier NovaSeq BAM). Inspecting examples such as `chr20:18776542` (homozygous 226 bp TR deletion, `SUPPORT=11`, `BRIDGE=23`, `REFR=0`, `DEPTHR=0.08`, TLEN `585–760 bp`) shows BWA-MEM2 aligns 159 bp reads across adjacent repeat units cleanly as `159M` with `MAPQ=21–39` and `NM <= 3`, so `bwa_clean_nm < 4` excludes them from `sv_bwa_frags` despite overwhelming assembly bridging, depth drop, and stretched insert sizes. Relaxing `sv_bwa_frags` when deletions/insertions are strongly confirmed by depth ratio or pair-TLEN shift (or high homozygous `BRIDGE` with `REFR=0`) is a promising structural improvement to investigate.
