@@ -1,13 +1,18 @@
 //! svx: a standalone short-read structural variant caller using tiled multi-k local assembly.
 
 mod aln;
+mod assemble;
 mod call;
+mod contig;
 mod early;
 mod fasta;
 mod mei;
+mod normal;
 mod rearr;
 mod scan;
+mod seq;
 mod vcf;
+mod verify;
 
 use std::path::PathBuf;
 

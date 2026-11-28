@@ -2,6 +2,8 @@
 
 use std::hash::{Hash, Hasher};
 
+use rustc_hash::FxHashSet;
+
 pub const PAIRED: u16 = 0x1;
 pub const UNMAPPED: u16 = 0x4;
 pub const MATE_UNMAPPED: u16 = 0x8;
@@ -14,25 +16,6 @@ pub const SUPPLEMENTARY: u16 = 0x800;
 
 /// Depth bin width in bases.
 pub const BIN: i64 = 100;
-
-/// A read's CIGAR gap or chain of nearby gaps: reference `[start, end)` reads as `alt`.
-#[derive(Debug, Clone)]
-pub struct Gap {
-    pub start: i64,
-    pub end: i64,
-    pub alt: Vec<u8>,
-    pub frag: u64,
-}
-
-/// A split read whose two parts join `start` to `end`, removing `[start, end)` and adding
-/// `ins` between them.
-#[derive(Debug, Clone)]
-pub struct Split {
-    pub start: i64,
-    pub end: i64,
-    pub ins: Vec<u8>,
-    pub frag: u64,
-}
 
 /// A long inward-facing pair: the left read ends at `left_end`, the right starts at
 /// `right_start`.
@@ -63,12 +46,27 @@ pub struct Span {
     pub frag: u64,
 }
 
+/// Count sorted `spans` covering `[from, to)` with `anchor` bases on each side, excluding `exclude`.
+pub fn spanning_count(
+    spans: &[Span],
+    from: i64,
+    to: i64,
+    anchor: i64,
+    exclude: &FxHashSet<u64>,
+) -> u32 {
+    const MAX_READ_SPAN: i64 = 2_000;
+    let first = spans.partition_point(|s| s.start < from - anchor - MAX_READ_SPAN);
+    spans[first..]
+        .iter()
+        .take_while(|s| s.start <= from - anchor)
+        .filter(|s| s.end >= to + anchor && !exclude.contains(&s.frag))
+        .count() as u32
+}
+
 #[derive(Debug, Default)]
 pub struct ContigEvidence {
     pub tid: usize,
     pub spans: Vec<Span>,
-    pub gaps: Vec<Gap>,
-    pub splits: Vec<Split>,
     pub pairs: Vec<Pair>,
     /// Aligned bases per `BIN`, from reads with MAPQ at least `min_mapq`.
     pub depth: Vec<u32>,
@@ -113,6 +111,16 @@ impl ContigEvidence {
             .map(|i| u64::from(self.depth.get(i as usize).copied().unwrap_or(0)))
             .sum();
         Some(total as f64 / ((b - a) * BIN) as f64)
+    }
+
+    /// Mean depth inside `[start, end)` divided by mean depth over flanking windows of width
+    /// `(end - start).min(5_000)`.
+    pub fn depth_ratio(&self, start: i64, end: i64) -> Option<f64> {
+        let flank = (end - start).min(5_000);
+        let inside = self.depth(start, end)?;
+        let left = self.depth(start - flank, start)?;
+        let right = self.depth(end, end + flank)?;
+        (left + right > 0.0).then(|| inside / (0.5 * (left + right)))
     }
 }
 

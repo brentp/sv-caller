@@ -15,6 +15,7 @@ use rustc_hash::FxHashMap;
 use crate::call::Call;
 use crate::fasta::Fasta;
 use crate::scan::ContigEvidence;
+use crate::seq::{encode_kmer_u32 as kmer_key, revcomp};
 
 /// Seed length for placing clipped segments on the library.
 const K: usize = 11;
@@ -50,32 +51,6 @@ const REFERENCE_COVER: f64 = 0.6;
 pub struct Library {
     entries: Vec<(String, Vec<u8>)>,
     index: FxHashMap<u32, Vec<(u32, u32)>>,
-}
-
-fn kmer_key(w: &[u8]) -> Option<u32> {
-    w.iter().try_fold(0u32, |k, &b| {
-        let v = match b {
-            b'A' => 0,
-            b'C' => 1,
-            b'G' => 2,
-            b'T' => 3,
-            _ => return None,
-        };
-        Some((k << 2) | v)
-    })
-}
-
-pub fn revcomp(s: &[u8]) -> Vec<u8> {
-    s.iter()
-        .rev()
-        .map(|&b| match b {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            other => other,
-        })
-        .collect()
 }
 
 impl Library {
@@ -366,6 +341,42 @@ fn vote(pile: &[Member], lib: &Library) -> Option<(&'static str, usize, bool)> {
     Some((fam_static, best_entry, rev))
 }
 
+/// Validate the 5'/3' bounds of a placed MEI interval on `lib.entries[entry]` and return the
+/// oriented consensus sequence (reverse-complemented when `rev` is true) plus clamped `(a, b)`.
+fn extract_consensus(
+    lib: &Library,
+    entry: usize,
+    rev: bool,
+    low_opt: Option<i64>,
+    high_opt: Option<i64>,
+    tail3: bool,
+) -> Option<(i64, i64, Vec<u8>)> {
+    let lib_seq = &lib.entries[entry].1;
+    let lib_len = lib_seq.len() as i64;
+    let a = low_opt?.clamp(0, lib_len);
+    let b = high_opt.unwrap_or(lib_len).clamp(0, lib_len);
+    let consensus_end = poly_a_end(lib_seq);
+    let fam = family_of(&lib.entries[entry].0);
+    let three_prime = if !consensus_end {
+        // Non-poly-A consensus (e.g. HERVK, chrM/NUMT, or custom viral FASTA): require
+        // aligned clips on both ends, except for internal L1 pieces which must terminate at
+        // a poly-A tail or L1 3' end.
+        fam != "L1" && high_opt.is_some()
+    } else if high_opt.is_none() {
+        tail3
+    } else {
+        tail3 || b >= lib_len - TAIL_RUN as i64
+    };
+    if !three_prime || b - a < MIN_LENGTH {
+        return None;
+    }
+    let mut seq = lib_seq[a as usize..b as usize].to_vec();
+    if rev {
+        seq = revcomp(&seq);
+    }
+    Some((a, b, seq))
+}
+
 /// Insertion calls from the clip piles of one contig. Each call is sized from the library
 /// interval its clips cover, and carries the clips' fragments as support.
 pub fn calls(
@@ -433,6 +444,7 @@ pub fn calls(
             clusters.len()
         );
     }
+    let log_mei = std::env::var_os("SVX_MEI_LOG").is_some();
     let mut out = Vec::new();
     for mut cluster in clusters {
         // A call needs both junctions, so a pile on one side alone is not worth checking.
@@ -534,35 +546,11 @@ pub fn calls(
                 highs.push(h.la + m.len - h.qa as i64);
             }
         }
-        // The insert's 5' end is where it leaves the reference, and may be truncated, so it
-        // must be placed by an alignment. Its 3' end must be a consensus 3' end: a poly-A
-        // tail on that side, or an aligned end within a tail's length of the library's end.
-        // With no aligned 3' end, the end is taken as the library's end, which only holds
-        // for a consensus that ends in poly-A.
-        let lib_seq = &lib.entries[entry].1;
-        let lib_len = lib_seq.len() as i64;
-        let (n_lows, n_highs) = (lows.len(), highs.len());
-        let a = median(lows).unwrap_or(0).clamp(0, lib_len);
-        let b = median(highs).unwrap_or(lib_len).clamp(0, lib_len);
         let tail3 = fam.iter().any(|m| m.tail && m.right == rev);
-        let consensus_end = poly_a_end(lib_seq);
-        let three_prime = if !consensus_end {
-            // Non-poly-A consensus (e.g. HERVK, chrM/NUMT, or custom viral FASTA): require
-            // aligned clips on both ends, except for internal L1 pieces which must terminate at
-            // a poly-A tail or L1 3' end.
-            win_fam != "L1" && n_highs > 0
-        } else if n_highs == 0 {
-            tail3
-        } else {
-            tail3 || b >= lib_len - TAIL_RUN as i64
-        };
-        if n_lows == 0 || !three_prime || b - a < MIN_LENGTH {
+        let Some((a, b, seq)) = extract_consensus(lib, entry, rev, median(lows), median(highs), tail3)
+        else {
             continue;
-        }
-        let mut seq = lib.entries[entry].1[a as usize..b as usize].to_vec();
-        if rev {
-            seq = revcomp(&seq);
-        }
+        };
         let right_pos: Vec<i64> = fam.iter().filter(|m| m.right).map(|m| m.pos).collect();
         let left_pos: Vec<i64> = fam.iter().filter(|m| !m.right).map(|m| m.pos).collect();
         let at = median(right_pos)
@@ -583,7 +571,7 @@ pub fn calls(
         call.frags = frags.iter().copied().collect();
         call.gap_reads = call.frags.len() as u32;
         call.family = Some(lib.entries[entry].0.clone());
-        if std::env::var_os("SVX_MEI_LOG").is_some() {
+        if log_mei {
             let ident: Vec<f64> = fam
                 .iter()
                 .filter_map(|m| m.hit.map(|h| h.aligned as f64))
@@ -671,26 +659,7 @@ pub fn place_overhang_pair(
         (None, None) => return None,
     };
 
-    let lib_seq = &lib.entries[entry].1;
-    let lib_len = lib_seq.len() as i64;
-    let a = low_opt?.clamp(0, lib_len);
-    let b = high_opt.unwrap_or(lib_len).clamp(0, lib_len);
-    let consensus_end = poly_a_end(lib_seq);
-    let fam = family_of(&lib.entries[entry].0);
-    let three_prime = if !consensus_end {
-        fam != "L1" && high_opt.is_some()
-    } else if high_opt.is_none() {
-        tail3
-    } else {
-        tail3 || b >= lib_len - TAIL_RUN as i64
-    };
-    if !three_prime || b - a < MIN_LENGTH {
-        return None;
-    }
-    let mut seq = lib_seq[a as usize..b as usize].to_vec();
-    if rev {
-        seq = revcomp(&seq);
-    }
+    let (_, _, seq) = extract_consensus(lib, entry, rev, low_opt, high_opt, tail3)?;
     Some((lib.entries[entry].0.clone(), seq))
 }
 

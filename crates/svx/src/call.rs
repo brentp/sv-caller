@@ -1,21 +1,16 @@
 //! Candidates from one contig's evidence, their support, genotypes and filters.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::fasta::Fasta;
-use crate::scan::{ContigEvidence, Gap, Pair, Split, BIN};
+use crate::scan::{self, ContigEvidence, Pair, BIN};
+use crate::seq;
 
 #[derive(Debug, Clone)]
 pub struct CallParams {
     pub insert_median: f64,
     pub insert_sigma: f64,
     pub read_len: i64,
-    /// Gap observations this far apart, of similar size, are one event.
-    pub gap_window: i64,
-    /// Smallest ratio of the smaller to the larger size within a gap cluster.
-    pub size_similarity: f64,
-    /// Split junctions with both ends within this distance are one event.
-    pub split_window: i64,
     pub min_support: usize,
     /// Smallest net size to pass.
     pub min_len: i64,
@@ -92,10 +87,6 @@ pub struct Call {
     pub inv_orient: u8,
     pub pairs: u32,
     pub ref_reads: u32,
-    /// Reads spanning an assembled event and its repeat, for the alternate and reference.
-    pub span: Option<(u32, u32)>,
-    /// Reads near an assembled event that fit no haplotype.
-    pub unexplained: Option<u32>,
     /// Fewest closely fitting reads over any base of an assembled event.
     pub bridge: Option<u32>,
     pub depth_ratio: Option<f64>,
@@ -138,8 +129,6 @@ impl Call {
             inv_orient: 0,
             pairs: 0,
             ref_reads: 0,
-            span: None,
-            unexplained: None,
             bridge: None,
             depth_ratio: None,
             gt: (0, 0),
@@ -162,126 +151,14 @@ impl Call {
     }
 }
 
-fn net(g: &Gap) -> i64 {
-    g.alt.len() as i64 - (g.end - g.start)
-}
-
 pub fn similar(a: i64, b: i64, min: f64) -> bool {
     a.signum() == b.signum() && (a.abs().min(b.abs()) as f64) >= min * a.abs().max(b.abs()) as f64
 }
 
-/// Gap observations grouped by position and size. The representative is the most common
-/// exact allele, ties going to the size nearest the cluster's median.
-fn gap_calls(tid: usize, gaps: &[Gap], p: &CallParams) -> Vec<Call> {
-    let mut order: Vec<usize> = (0..gaps.len()).filter(|&i| net(&gaps[i]) != 0).collect();
-    order.sort_by_key(|&i| (gaps[i].start, gaps[i].end));
-    let mut clusters: Vec<Vec<usize>> = Vec::new();
-    let mut open: Vec<usize> = Vec::new();
-    for i in order {
-        let g = &gaps[i];
-        open.retain(|&c| gaps[clusters[c][0]].start + p.gap_window >= g.start);
-        let best = open
-            .iter()
-            .copied()
-            .filter(|&c| similar(net(&gaps[clusters[c][0]]), net(g), p.size_similarity))
-            .min_by_key(|&c| (net(&gaps[clusters[c][0]]) - net(g)).abs());
-        match best {
-            Some(c) => clusters[c].push(i),
-            None => {
-                open.push(clusters.len());
-                clusters.push(vec![i]);
-            }
-        }
-    }
-    clusters
-        .into_iter()
-        .map(|members| {
-            let mut sizes: Vec<i64> = members.iter().map(|&i| net(&gaps[i])).collect();
-            sizes.sort_unstable();
-            let median = sizes[sizes.len() / 2];
-            let mut alleles: FxHashMap<(i64, i64, &[u8]), (usize, FxHashSet<u64>)> =
-                FxHashMap::default();
-            for &i in &members {
-                let g = &gaps[i];
-                let e = alleles.entry((g.start, g.end, &g.alt)).or_default();
-                e.0 += 1;
-                e.1.insert(g.frag);
-            }
-            let (&(start, end, alt), _) = alleles
-                .iter()
-                .max_by_key(|((s, e, a), (n, _))| {
-                    let size = a.len() as i64 - (e - s);
-                    (*n, -(size - median).abs(), -*s)
-                })
-                .expect("cluster is not empty");
-            let mut c = Call::new(tid, start, end, Some(alt.to_vec()), alt.len() as i64 - (end - start));
-            for &i in &members {
-                c.frags.insert(gaps[i].frag);
-            }
-            c.gap_reads = c.frags.len() as u32;
-            c
-        })
-        .collect()
-}
-
-/// Split junctions grouped by both breakpoints.
-fn split_calls(tid: usize, splits: &[Split], p: &CallParams) -> Vec<Call> {
-    let mut order: Vec<usize> = (0..splits.len()).collect();
-    order.sort_by_key(|&i| (splits[i].start, splits[i].end));
-    let mut clusters: Vec<Vec<usize>> = Vec::new();
-    let mut open: Vec<usize> = Vec::new();
-    for i in order {
-        let s = &splits[i];
-        open.retain(|&c| splits[clusters[c][0]].start + p.split_window >= s.start);
-        let found = open.iter().copied().find(|&c| {
-            let f = &splits[clusters[c][0]];
-            (f.end - s.end).abs() <= p.split_window
-        });
-        match found {
-            Some(c) => clusters[c].push(i),
-            None => {
-                open.push(clusters.len());
-                clusters.push(vec![i]);
-            }
-        }
-    }
-    clusters
-        .into_iter()
-        .map(|members| {
-            let mut alleles: FxHashMap<(i64, i64, &[u8]), usize> = FxHashMap::default();
-            for &i in &members {
-                let s = &splits[i];
-                *alleles.entry((s.start, s.end, &s.ins)).or_default() += 1;
-            }
-            let (&(start, end, ins), _) = alleles
-                .iter()
-                .max_by_key(|((s, _, a), n)| (**n, -(a.len() as i64), -*s))
-                .expect("cluster is not empty");
-            let mut c = Call::new(tid, start, end, Some(ins.to_vec()), ins.len() as i64 - (end - start));
-            for &i in &members {
-                c.frags.insert(splits[i].frag);
-            }
-            c.split_reads = c.frags.len() as u32;
-            c
-        })
-        .collect()
-}
-
-/// Whether a long pair fits a deletion of `[start, end)`.
-fn pair_fits(pr: &Pair, start: i64, end: i64, p: &CallParams) -> bool {
-    let slack = 30;
-    let reach = (p.insert_median + 4.0 * p.insert_sigma) as i64;
-    pr.left_end <= start + slack
-        && pr.left_end >= start - reach
-        && pr.right_start >= end - slack
-        && pr.right_start <= end + reach
-        && ((pr.tlen - (end - start)) as f64 - p.insert_median).abs() <= 4.0 * p.insert_sigma
-}
-
 /// Long pairs grouped where they could all span one deletion, for imprecise calls.
-fn pair_calls(tid: usize, pairs: &[&Pair], p: &CallParams) -> Vec<Call> {
+pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
     let reach = (p.insert_median + 4.0 * p.insert_sigma) as i64;
-    let mut sorted: Vec<&Pair> = pairs.to_vec();
+    let mut sorted: Vec<&Pair> = ev.pairs.iter().collect();
     sorted.sort_by_key(|q| q.left_end);
     let mut clusters: Vec<Vec<&Pair>> = Vec::new();
     for q in sorted {
@@ -310,7 +187,7 @@ fn pair_calls(tid: usize, pairs: &[&Pair], p: &CallParams) -> Vec<Call> {
             let size = (t[t.len() / 2] as f64 - p.insert_median).max(1.0) as i64;
             let size = size.min((hi - lo).max(1));
             let start = lo + ((hi - lo) - size).max(0) / 2;
-            let mut call = Call::new(tid, start, start + size, None, -size);
+            let mut call = Call::new(ev.tid, start, start + size, None, -size);
             call.pairs = frags.len() as u32;
             call.frags = frags;
             Some(call)
@@ -357,24 +234,10 @@ pub fn repeat_extent(seq: &[u8], at: usize, max_period: usize) -> (usize, usize)
     best
 }
 
-/// Reads spanning `[from, to)` with `anchor` bases each side, other than `exclude`.
-fn spanning(ev: &ContigEvidence, from: i64, to: i64, anchor: i64, exclude: &FxHashSet<u64>) -> u32 {
-    const MAX_READ_SPAN: i64 = 2_000;
-    let first = ev.spans.partition_point(|s| s.start < from - anchor - MAX_READ_SPAN);
-    ev.spans[first..]
-        .iter()
-        .take_while(|s| s.start <= from - anchor)
-        .filter(|s| s.end >= to + anchor && !exclude.contains(&s.frag))
-        .count() as u32
-}
-
 /// Binomial genotype likelihoods, flat prior. Returns GT, GQ and QUAL.
 pub fn genotype(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     let (k, n) = (f64::from(alt), f64::from(alt + reference));
-    let ll: Vec<f64> = [0.03, 0.5, 0.97]
-        .iter()
-        .map(|&f: &f64| k * f.log10() + (n - k) * (1.0 - f).log10())
-        .collect();
+    let ll = [0.03f64, 0.5, 0.97].map(|f| k * f.log10() + (n - k) * (1.0 - f).log10());
     let best = (0..3).max_by(|&a, &b| ll[a].total_cmp(&ll[b])).expect("three genotypes");
     let second = (0..3)
         .filter(|&g| g != best)
@@ -410,50 +273,31 @@ pub fn genotype_somatic(alt: u32, reference: u32) -> ((u8, u8), f64, f64) {
     (gt, qual.min(99.0), qual)
 }
 
-/// Support needed on this contig: the configured minimum, or the depth-scaled one.
-pub fn min_support(ev: &ContigEvidence, p: &CallParams) -> usize {
-    p.min_support.max((p.min_support_fraction * ev.median_depth()).round() as usize)
+/// Dispatch to somatic GLRT or diploid binomial genotyping.
+pub fn genotype_for(alt: u32, reference: u32, somatic: bool) -> ((u8, u8), f64, f64) {
+    if somatic {
+        genotype_somatic(alt, reference)
+    } else {
+        genotype(alt, reference)
+    }
 }
 
-/// Unfinished calls from gaps, splits and pairs on one contig.
-pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
-    let mut calls = gap_calls(ev.tid, &ev.gaps, p);
-    // Splits that agree with a gap cluster add to it rather than making a second call.
-    for s in split_calls(ev.tid, &ev.splits, p) {
-        let same = calls.iter_mut().find(|c| {
-            c.kind == s.kind
-                && (c.start - s.start).abs() <= p.split_window.max(p.gap_window)
-                && similar(c.svlen, s.svlen, p.size_similarity)
-        });
-        match same {
-            Some(c) => {
-                c.split_reads += s.split_reads;
-                c.frags.extend(s.frags);
-            }
-            None => calls.push(s),
-        }
+/// Record matched-normal `(nr, na)` support on `c` and apply `Germline` / `LowNormalDepth` filters.
+pub fn apply_normal_filter(c: &mut Call, nr: u32, na: u32) {
+    c.normal_ad = Some((nr, na));
+    let naf = f64::from(na) / f64::from((na + nr).max(1));
+    let ta = c.frags.len() as f64;
+    let taf = ta / (ta + f64::from(c.ref_reads)).max(1.0);
+    if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && (naf >= 0.05 || naf >= 0.25 * taf)) {
+        c.filters.push("Germline");
+    } else if nr < 3 {
+        c.filters.push("LowNormalDepth");
     }
-    let mut pairs: Vec<&Pair> = ev.pairs.iter().collect();
-    pairs.sort_by_key(|q| q.left_end);
-    let reach = (p.insert_median + 4.0 * p.insert_sigma) as i64;
-    let mut used: FxHashSet<usize> = FxHashSet::default();
-    for c in calls.iter_mut().filter(|c| c.kind == Kind::Del) {
-        let first = pairs.partition_point(|q| q.left_end < c.start - reach);
-        for (i, pr) in pairs.iter().enumerate().skip(first) {
-            if pr.left_end > c.start + 30 {
-                break;
-            }
-            if pair_fits(pr, c.start, c.end, p) {
-                used.insert(i);
-                if c.frags.insert(pr.frag) {
-                    c.pairs += 1;
-                }
-            }
-        }
-    }
-    let rest: Vec<&Pair> = pairs.iter().enumerate().filter(|(i, _)| !used.contains(i)).map(|(_, q)| *q).collect();
-    calls.extend(pair_calls(ev.tid, &rest, p));
-    calls
+}
+
+/// Support needed on a contig with `median_depth`: the configured minimum, or the depth-scaled one.
+pub fn min_support_for(median_depth: f64, p: &CallParams) -> usize {
+    p.min_support.max((p.min_support_fraction * median_depth).round() as usize)
 }
 
 /// Standard deviations above the heterozygous depth ratio at which a deletion is unsupported.
@@ -521,14 +365,14 @@ impl DepthNoise {
 }
 
 /// Reference support and genotypes for calls not from assembly, then filters for all.
-pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &Fasta, p: &CallParams) {
+pub fn finish(calls: &mut [Call], ev: &ContigEvidence, contig: &str, fasta: &Fasta, p: &CallParams) {
     // Support needed grows with coverage: a real heterozygous event has about half the
     // reads at its locus, and a handful of misplaced reads should not pass at high depth.
-    let min_support = p.min_support.max((p.min_support_fraction * ev.median_depth()).round() as usize);
+    let median = ev.median_depth();
+    let min_support = min_support_for(median, p);
     // An assembled allele must be read through: a correct one, even heterozygous, has
     // several closely fitting reads over every base. A path joining two pieces of a longer
     // allele does not.
-    let median = ev.median_depth();
     let min_bridge = if p.min_bridge_fraction > 0.0 {
         (p.min_bridge_fraction * median).round() as u32
     } else {
@@ -546,11 +390,11 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
             // they carry; inside one, the event's written position is arbitrary.
             let pad = 2_000;
             if matches!(c.kind, Kind::Inv | Kind::Dup) || (c.kind == Kind::Del && c.end - c.start > 10_000) {
-                c.ref_reads = (spanning(ev, c.start, c.start, p.anchor, &c.frags)
-                    + spanning(ev, c.end, c.end, p.anchor, &c.frags))
+                c.ref_reads = (scan::spanning_count(&ev.spans, c.start, c.start, p.anchor, &c.frags)
+                    + scan::spanning_count(&ev.spans, c.end, c.end, p.anchor, &c.frags))
                     / 2;
             } else if c.kind == Kind::Bnd {
-                c.ref_reads = spanning(ev, c.start, c.start, p.anchor, &c.frags);
+                c.ref_reads = scan::spanning_count(&ev.spans, c.start, c.start, p.anchor, &c.frags);
             } else {
                 let lo = (c.start - pad).max(0);
                 let window = fasta.fetch(contig, lo, c.end + pad);
@@ -558,34 +402,24 @@ pub fn finish(calls: &mut Vec<Call>, ev: &ContigEvidence, contig: &str, fasta: &
                 let (_, b) = repeat_extent(&window, ((c.end - lo) as usize).min(window.len()), 100);
                 let (from, to) = ((lo + a as i64).min(c.start), (lo + b as i64).max(c.end));
                 c.ref_reads = if to - from + 2 * p.anchor <= p.read_len {
-                    spanning(ev, from, to, p.anchor, &c.frags)
+                    scan::spanning_count(&ev.spans, from, to, p.anchor, &c.frags)
                 } else {
-                    (spanning(ev, from, from, p.anchor, &c.frags) + spanning(ev, to, to, p.anchor, &c.frags)) / 2
+                    (scan::spanning_count(&ev.spans, from, from, p.anchor, &c.frags)
+                        + scan::spanning_count(&ev.spans, to, to, p.anchor, &c.frags))
+                        / 2
                 };
             }
-            let (gt, gq, qual) = if p.somatic {
-                genotype_somatic(c.frags.len() as u32, c.ref_reads)
-            } else {
-                genotype(c.frags.len() as u32, c.ref_reads)
-            };
-            (c.gt, c.gq, c.qual) = (gt, gq, qual);
+            (c.gt, c.gq, c.qual) = genotype_for(c.frags.len() as u32, c.ref_reads, p.somatic);
         }
         let mut depth_limit = None;
-        if (c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len)
-            || (c.kind == Kind::Dup && c.svlen >= p.depth_test_min_len)
+        if ((c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len)
+            || (c.kind == Kind::Dup && c.svlen >= p.depth_test_min_len))
+            && let Some(ratio) = ev.depth_ratio(c.start, c.end)
         {
-            let len = c.end - c.start;
-            let flank = len.min(5_000);
-            if let (Some(inside), Some(left), Some(right)) = (
-                ev.depth(c.start, c.end),
-                ev.depth(c.start - flank, c.start),
-                ev.depth(c.end, c.end + flank),
-            ) && left + right > 0.0
-            {
-                c.depth_ratio = Some(inside / (0.5 * (left + right)));
-                if c.kind == Kind::Del {
-                    depth_limit = noise.het_limit(len, flank);
-                }
+            c.depth_ratio = Some(ratio);
+            if c.kind == Kind::Del {
+                let len = c.end - c.start;
+                depth_limit = noise.het_limit(len, len.min(5_000));
             }
         }
         if c.frags.len() < min_support {
@@ -652,41 +486,17 @@ pub fn in_repeat(fasta: &Fasta, contig: &str, start: i64, end: i64) -> bool {
 /// Fraction of valid 11-mers in `a` appearing in `b` (`dir_sim`) or `revcomp(b)` (`rc_sim`).
 pub fn seq_kmer_sim(a: &[u8], b: &[u8]) -> (f64, f64) {
     const K: usize = 11;
-    let encode = |w: &[u8]| -> Option<u32> {
-        let mut k = 0u32;
-        for &ch in w {
-            let v = match ch.to_ascii_uppercase() {
-                b'A' => 0,
-                b'C' => 1,
-                b'G' => 2,
-                b'T' => 3,
-                _ => return None,
-            };
-            k = (k << 2) | v;
-        }
-        Some(k)
-    };
     if a.len() < K || b.len() < K {
         return (0.0, 0.0);
     }
-    let sa: FxHashSet<u32> = a.windows(K).filter_map(encode).collect();
+    let sa: FxHashSet<u32> = a.windows(K).filter_map(seq::encode_kmer_u32).collect();
     if sa.is_empty() {
         return (0.0, 0.0);
     }
-    let sb: FxHashSet<u32> = b.windows(K).filter_map(encode).collect();
+    let sb: FxHashSet<u32> = b.windows(K).filter_map(seq::encode_kmer_u32).collect();
     let dir_hits = sa.iter().filter(|k| sb.contains(k)).count();
-    let rev_b: Vec<u8> = b
-        .iter()
-        .rev()
-        .map(|&ch| match ch.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            other => other,
-        })
-        .collect();
-    let srb: FxHashSet<u32> = rev_b.windows(K).filter_map(encode).collect();
+    let rev_b = seq::revcomp(b);
+    let srb: FxHashSet<u32> = rev_b.windows(K).filter_map(seq::encode_kmer_u32).collect();
     let rc_hits = sa.iter().filter(|k| srb.contains(k)).count();
     let denom = sa.len() as f64;
     (dir_hits as f64 / denom, rc_hits as f64 / denom)
@@ -748,17 +558,7 @@ mod tests {
         let a = b"ACGTACTTGCAAGGCTTAGCGTACCGATGCTTAGGCTAGCATCGATCGTTAGCTAGCATC";
         let (dir_same, rc_same) = seq_kmer_sim(a, a);
         assert!(dir_same > 0.99 && rc_same < 0.05, "{dir_same} {rc_same}");
-        let rc_a: Vec<u8> = a
-            .iter()
-            .rev()
-            .map(|&b| match b {
-                b'A' => b'T',
-                b'C' => b'G',
-                b'G' => b'C',
-                b'T' => b'A',
-                x => x,
-            })
-            .collect();
+        let rc_a = seq::revcomp(a);
         let (dir_inv, rc_inv) = seq_kmer_sim(a, &rc_a);
         assert!(rc_inv > 0.99 && dir_inv < 0.05, "{dir_inv} {rc_inv}");
     }

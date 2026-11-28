@@ -58,7 +58,29 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
 }
 
 /// Longest REF or ALT written as sequence.
-const MAX_SEQUENCE: i64 = 10_000;
+pub const MAX_SEQUENCE: i64 = 10_000;
+
+/// Exact 1-based VCF POS that `record` will emit for `c` (accounting for common-suffix and
+/// common-prefix trimming of sequence-resolved DEL/INS alleles).
+pub fn emitted_pos(c: &Call, contig: &str, fasta: &Fasta) -> i64 {
+    if matches!(c.kind, Kind::Del | Kind::Ins)
+        && let Some(alt) = c
+            .alt
+            .as_ref()
+            .filter(|a| c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE)
+    {
+        let mut ref_seq = fasta.fetch(contig, c.start, c.end);
+        let mut a = alt.as_slice();
+        while !ref_seq.is_empty() && !a.is_empty() && ref_seq.last() == a.last() {
+            ref_seq.pop();
+            a = &a[..a.len() - 1];
+        }
+        let common = ref_seq.iter().zip(a).take_while(|(x, y)| x == y).count();
+        c.start + common as i64
+    } else {
+        c.start.max(1)
+    }
+}
 
 pub fn record(
     out: &mut impl Write,
@@ -146,12 +168,6 @@ pub fn record(
         c.pairs,
         c.ref_reads
     ));
-    if let Some((a, r)) = c.span {
-        info.push_str(&format!(";SPAN={a},{r}"));
-    }
-    if let Some(u) = c.unexplained {
-        info.push_str(&format!(";UNEXP={u}"));
-    }
     if let Some(b) = c.bridge {
         info.push_str(&format!(";BRIDGE={b}"));
     }

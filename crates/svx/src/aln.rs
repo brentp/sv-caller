@@ -164,7 +164,6 @@ pub fn compute_nm(pos: i64, ops: &[(u8, u32)], seq: &[u8], ref_slice: &[u8], ref
     nm
 }
 
-#[allow(dead_code)]
 pub fn sa_tag(rec: &dyn sam::alignment::Record) -> io::Result<Option<String>> {
     let data = rec.data();
     match data.get(&Tag::OTHER_ALIGNMENTS) {
