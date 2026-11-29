@@ -39,7 +39,6 @@ pub const FLT_MAX_DEPTH: &str = "MaxDepth";
 pub const FLT_LOW_MQ_MAX_DEPTH: &str = "LowMqMaxDepth";
 pub const FLT_REPEAT_SHIFT: &str = "RepeatShift";
 pub const FLT_HAP_DELTA_CONFLICT: &str = "HapDeltaConflict";
-pub const FLT_ONE_SIDED_TR: &str = "OneSidedTr";
 pub const FLT_FLANK_HOMOLOGY: &str = "FlankHomology";
 pub const FLT_OVER_BRIDGED_DEL: &str = "OverBridgedDel";
 pub const FLT_UNPAIRED_TR_SV: &str = "UnpairedTrSv";
@@ -248,9 +247,6 @@ fn apply_single_call_filters(
 
         if c.hap_delta_conflict {
             push_unique(&mut c.filters, FLT_HAP_DELTA_CONFLICT);
-        }
-        if c.one_sided_tr {
-            push_unique(&mut c.filters, FLT_ONE_SIDED_TR);
         }
         if c.flank_hom_one_sided {
             push_unique(&mut c.filters, FLT_FLANK_HOMOLOGY);
@@ -634,11 +630,9 @@ mod tests {
         let mut c_base_flat = mk_call(CallOrigin::LocalHap, Kind::Del, 3_000, 3_150, -150, 8);
         c_base_flat.base_depth_ratio = Some(0.95);
 
-        // 3. HapDeltaConflict, OneSidedTr, FlankHomology, OverBridgedDel, UnpairedTrSv, TrComplexSub.
+        // 3. HapDeltaConflict, FlankHomology, OverBridgedDel, UnpairedTrSv, TrComplexSub.
         let mut c_hap_delta = mk_call(CallOrigin::LocalHap, Kind::Del, 4_000, 4_100, -100, 8);
         c_hap_delta.hap_delta_conflict = true;
-        let mut c_one_sided = mk_call(CallOrigin::LocalHap, Kind::Del, 4_500, 4_600, -100, 8);
-        c_one_sided.one_sided_tr = true;
         let mut c_flank_hom = mk_call(CallOrigin::LocalHap, Kind::Del, 5_000, 5_300, -300, 8);
         c_flank_hom.flank_hom_one_sided = true;
         let mut c_over_br = mk_call(CallOrigin::LocalHap, Kind::Del, 5_500, 5_800, -300, 6);
@@ -678,7 +672,6 @@ mod tests {
             c_bwa_hom_rescue,
             c_base_flat,
             c_hap_delta,
-            c_one_sided,
             c_flank_hom,
             c_over_br,
             c_unpaired_tr,
@@ -697,7 +690,6 @@ mod tests {
         assert!(by_pos(2_500).is_empty(), "hom bridged DEL should rescue LowBwaSupport");
         assert_eq!(by_pos(3_000), vec![FLT_BASE_FLAT_DEPTH]);
         assert_eq!(by_pos(4_000), vec![FLT_HAP_DELTA_CONFLICT]);
-        assert_eq!(by_pos(4_500), vec![FLT_ONE_SIDED_TR]);
         assert_eq!(by_pos(5_000), vec![FLT_FLANK_HOMOLOGY]);
         assert_eq!(by_pos(5_500), vec![FLT_OVER_BRIDGED_DEL]);
         assert_eq!(by_pos(6_000), vec![FLT_UNPAIRED_TR_SV]);

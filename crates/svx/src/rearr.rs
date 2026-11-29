@@ -1549,10 +1549,10 @@ mod tests {
                 format!("{br}{mate}{br}{t}")
             }
         };
-        assert_eq!(fmt_alt('G', "12:72666892", true, false), "G[12:72666892[");
-        assert_eq!(fmt_alt('T', "19:17396810", false, true), "]19:17396810]T");
-        assert_eq!(fmt_alt('T', "10:36119127", true, true), "T]10:36119127]");
-        assert_eq!(fmt_alt('T', "6:26194041", false, false), "[6:26194041[T");
+        assert_eq!(fmt_alt('G', "chr2:100000", true, false), "G[chr2:100000[");
+        assert_eq!(fmt_alt('T', "chr3:200000", false, true), "]chr3:200000]T");
+        assert_eq!(fmt_alt('T', "chr4:300000", true, true), "T]chr4:300000]");
+        assert_eq!(fmt_alt('T', "chr5:400000", false, false), "[chr5:400000[T");
     }
 
     #[test]

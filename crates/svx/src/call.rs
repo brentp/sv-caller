@@ -143,8 +143,6 @@ pub struct Call {
     pub normal_ad: Option<(u32, u32)>,
     /// Assembled DEL haplotype carries an unlabeled `>= 30 bp` length delta or opposite-sign co-event.
     pub hap_delta_conflict: bool,
-    /// Assembled tandem-repeat DEL supported by reads from only one side (not homozygous bridged).
-    pub one_sided_tr: bool,
     /// Assembled non-TR DEL `>= 250 bp` with one-sided HQ support and flanking homology.
     pub flank_hom_one_sided: bool,
     /// Assembled somatic deletion flagged as a direct-repeat / homology collapse unless rescued by
@@ -185,7 +183,6 @@ impl Call {
             joined: false,
             normal_ad: None,
             hap_delta_conflict: false,
-            one_sided_tr: false,
             flank_hom_one_sided: false,
             del_collapse_suspect: false,
         }

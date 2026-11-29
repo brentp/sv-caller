@@ -58,7 +58,6 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=LowMqMaxDepth,Description=\"Excessive total or low-MAPQ depth or pair pileup at breakend\">",
         "##FILTER=<ID=RepeatShift,Description=\"Cancelling opposite-sign tandem-repeat pair\">",
         "##FILTER=<ID=HapDeltaConflict,Description=\"Assembled deletion haplotype carries conflicting unlabeled or opposite-sign delta\">",
-        "##FILTER=<ID=OneSidedTr,Description=\"Tandem-repeat deletion supported by reads from only one side\">",
         "##FILTER=<ID=FlankHomology,Description=\"Deletion with one-sided HQ support and flanking homology\">",
         "##FILTER=<ID=OverBridgedDel,Description=\"Unpaired assembled deletion with bridge coverage exceeding 2x alt fragments\">",
         "##FILTER=<ID=UnpairedTrSv,Description=\"Large tandem-repeat deletion or duplication without discordant-pair support\">",

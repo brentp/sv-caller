@@ -903,8 +903,6 @@ fn verify_local_cluster(
             let mut ref_left_frags: FxHashSet<u64> = FxHashSet::default();
             let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
             let mut ref_junc_frags: FxHashSet<u64> = FxHashSet::default();
-            let mut pos_left = 0usize;
-            let mut pos_right = 0usize;
             let mut pos_left_hq = 0usize;
             let mut pos_right_hq = 0usize;
             let mut alt_tlens: Vec<i32> = Vec::new();
@@ -921,15 +919,11 @@ fn verify_local_cluster(
                         }
                     }
                     if r.pos < cand.start {
-                        pos_left += 1;
                         if r.eff_mapq >= HQ_ANCHOR_MAPQ {
                             pos_left_hq += 1;
                         }
-                    } else {
-                        pos_right += 1;
-                        if r.eff_mapq >= HQ_ANCHOR_MAPQ {
-                            pos_right_hq += 1;
-                        }
+                    } else if r.eff_mapq >= HQ_ANCHOR_MAPQ {
+                        pos_right_hq += 1;
                     }
                     let tl = r.tlen.abs();
                     if (50..=2000).contains(&tl) {
@@ -1012,18 +1006,9 @@ fn verify_local_cluster(
                 } else {
                     let (ra, rb) = call::repeat_extent(&ref_hap, *rs, 250);
                     let (rc, rd) = call::repeat_extent(&ref_hap, (*re).min(ref_hap.len()), 250);
-                    if rb > ra || rd > rc {
-                        alt_tlens.sort_unstable();
-                        let med_tl = alt_tlens.get(alt_tlens.len() / 2).copied().unwrap_or(0);
-                        let hom_bridged =
-                            !ctx.cfg.somatic && gt_hap == (1, 1) && ref_frags.is_empty() && bridge >= 5;
-                        call.one_sided_tr = !hom_bridged
-                            && (!ctx.cfg.somatic || alt_frags.len() >= 10)
-                            && (pos_right == 0
-                                || (pos_left == 0
-                                    && med_tl > 0
-                                    && f64::from(med_tl) < ctx.cfg.insert_median - 40.0));
-                    } else if cand.svlen <= -250
+                    if rb == ra
+                        && rd == rc
+                        && cand.svlen <= -250
                         && (pos_left_hq == 0 || pos_right_hq == 0)
                         && has_flank_homology(&ref_hap, *rs, *re, 60, 42)
                     {
@@ -1085,7 +1070,6 @@ fn verify_local_cluster(
             call.gap_reads = call.frags.len() as u32;
             if ctx.cfg.normal_bam.is_some()
                 && !call.hap_delta_conflict
-                && !call.one_sided_tr
                 && !call.flank_hom_one_sided
             {
                 let bg_haps: Vec<Vec<u8>> = non_carriers
