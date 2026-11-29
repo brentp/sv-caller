@@ -7,7 +7,7 @@ FILTER, including svx's `<BRK>` breakpoint records).
 
 Each truth event of at least 50 bp is put in the first category that applies, looking
 for caller records near it: within the truth's tandem repeat (TRFstart..TRFend) plus
-100 bp if it is in one, otherwise within 100 bp of its reference span.
+10 bp if it is in one, otherwise within 10 bp of its reference span.
 
   strict          matched by Truvari (size, sequence and position)
   ins-location    an insertion called at the right place, length wrong or unknown
@@ -99,7 +99,7 @@ def funnel(bench, truth_vcf, bed_path, calls_vcf):
         else:
             lo, hi = pos, end
         truth.append(dict(key=(f[0], pos, f[3], f[4]), chrom=f[0], pos=pos, type=t, size=n,
-                          lo=lo - 100, hi=hi + 100, cls=truth_class(t, n, d)))
+                          lo=lo - 10, hi=hi + 10, cls=truth_class(t, n, d)))
     calls = collections.defaultdict(list)
     for f in lines(calls_vcf):
         t, n, d = size_of(f)
