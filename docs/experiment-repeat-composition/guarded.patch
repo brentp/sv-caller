@@ -1,0 +1,312 @@
+diff --git a/crates/svx/src/asm.rs b/crates/svx/src/asm.rs
+index 01df31c..f866dce 100644
+--- a/crates/svx/src/asm.rs
++++ b/crates/svx/src/asm.rs
+@@ -40,6 +40,9 @@ pub struct AsmParams {
+     /// Lowest chance a read comes from somewhere other than the locus. A read's own chance
+     /// is its MAPQ's, never below this (see `LocusRead::mismap`).
+     pub mismap: f64,
++    /// Coalesce nearby same-sign edits when one assembled haplotype carries both in one
++    /// tandem-repeat array.
++    pub compose_repeat_events: bool,
+     /// Preserve read order across a repeat's entry and exit during graph search.
+     pub read_threads: bool,
+     /// Bases beyond each window within which the mates of confident anchors are recruited
+@@ -470,7 +473,7 @@ impl Ev {
+ 
+ /// SV-sized differences of `hap` from `reference`. Gaps separated by fewer than `MERGE`
+ /// aligned bases are one event.
+-fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
++fn events(hap: &[u8], reference: &[u8], min_event: i64, compose_repeat_events: bool) -> Vec<Ev> {
+     let prefix = hap.iter().zip(reference).take_while(|(a, b)| a == b).count();
+     let suffix = hap[prefix..]
+         .iter()
+@@ -539,7 +542,82 @@ fn events(hap: &[u8], reference: &[u8], min_event: i64) -> Vec<Ev> {
+         }
+         joined.push(ev);
+     }
+-    joined
++    compose_repeat_events_in_repeat(joined, reference, compose_repeat_events)
++}
++
++fn compose_repeat_events_in_repeat(mut events: Vec<Ev>, reference: &[u8], enabled: bool) -> Vec<Ev> {
++    if !enabled {
++        return events;
++    }
++    // One assembled haplotype can represent a repeat allele as two same-sign gaps
++    // separated by unchanged repeat bases. Emit their compound replacement only when the
++    // same repeat motif and a shared repeat interval cover both complete event spans.
++    const REPEAT_JOIN: usize = 100;
++    let mut composed: Vec<Ev> = Vec::new();
++    for ev in events.drain(..) {
++        if let Some(last) = composed.last_mut()
++            && ev.net().signum() == last.net().signum()
++            && ev.rs.saturating_sub(last.re) <= REPEAT_JOIN
++        {
++            let (a0, a1, ap) = crate::call::repeat_extent_with_period(reference, last.rs, 100);
++            let (b0, b1, bp) = crate::call::repeat_extent_with_period(reference, ev.rs, 100);
++            let common_lo = a0.max(b0);
++            let common_hi = a1.min(b1);
++            if ap > 0
++                && bp > 0
++                && repeat_motifs_match(reference, last.rs, ap, ev.rs, bp)
++                && common_lo <= last.rs
++                && common_hi >= ev.re
++            {
++                last.alt.extend_from_slice(&reference[last.re..ev.rs]);
++                last.alt.extend_from_slice(&ev.alt);
++                last.re = ev.re;
++                last.he = ev.he;
++                continue;
++            }
++        }
++        composed.push(ev);
++    }
++    composed
++}
++
++/// Canonicalize a repeat unit so equivalent rotations and non-primitive periods compare equal.
++fn repeat_motifs_match(
++    reference: &[u8],
++    a_at: usize,
++    a_period: usize,
++    b_at: usize,
++    b_period: usize,
++) -> bool {
++    let Some(a) = repeat_motif(reference, a_at, a_period) else {
++        return false;
++    };
++    let Some(b) = repeat_motif(reference, b_at, b_period) else {
++        return false;
++    };
++    a == b
++}
++
++fn repeat_motif(reference: &[u8], at: usize, period: usize) -> Option<Vec<u8>> {
++    let motif = reference
++        .get(at..at.checked_add(period)?)
++        .or_else(|| at.checked_sub(period).and_then(|start| reference.get(start..at)))?;
++    if motif.contains(&b'N') {
++        return None;
++    }
++    let primitive = (1..=period)
++        .find(|&size| {
++            period % size == 0 && (size..period).all(|i| motif[i] == motif[i % size])
++        })
++        .unwrap_or(period);
++    let unit = &motif[..primitive];
++    (0..primitive)
++        .map(|rotation| {
++            (0..primitive)
++                .map(|i| unit[(i + rotation) % primitive])
++                .collect::<Vec<_>>()
++        })
++        .min()
+ }
+ 
+ /// Fragments needed at one junction, on each side, for its clipped sequence to count.
+@@ -762,8 +840,10 @@ pub fn assemble(
+         return Vec::new();
+     }
+     // Events of each haplotype; haplotypes with none add nothing but a background competitor.
+-    let mut hap_events: Vec<Vec<Ev>> =
+-        haps.iter().map(|h| events(h, window, p.min_event)).collect();
++    let mut hap_events: Vec<Vec<Ev>> = haps
++        .iter()
++        .map(|h| events(h, window, p.min_event, p.compose_repeat_events))
++        .collect();
+     // The search may find an SV and the sample's substitutions only on separate paths. A
+     // read with both then fits neither well, and the background alone can win. So each
+     // event is also offered on each background that differs from the reference only by
+@@ -789,7 +869,7 @@ pub fn assemble(
+         }
+     }
+     for h in combined.into_iter().take(MAX_HAPLOTYPES.saturating_sub(haps.len())) {
+-        hap_events.push(events(&h, window, p.min_event));
++        hap_events.push(events(&h, window, p.min_event, p.compose_repeat_events));
+         haps.push(h);
+         joins.push(None);
+     }
+@@ -1040,6 +1120,7 @@ mod tests {
+             min_read_mapq: 10,
+             mismap: 0.02,
+             read_threads: true,
++            compose_repeat_events: true,
+             recruit_reach: None,
+             recruit_cap: 20,
+         }
+@@ -1197,7 +1278,7 @@ mod tests {
+         let r = random(300, 3);
+         let mut h = r[..100].to_vec();
+         h.extend_from_slice(&r[180..]);
+-        let ev = events(&h, &r, 20);
++        let ev = events(&h, &r, 20, true);
+         assert_eq!(ev.len(), 1);
+         let (s, e, alt) = (&ev[0].rs, &ev[0].re, &ev[0].alt);
+         assert_eq!(e - s, 80);
+@@ -1206,4 +1287,100 @@ mod tests {
+         applied.extend_from_slice(&r[*e..]);
+         assert_eq!(applied, h);
+     }
++
++    #[test]
++    fn same_haplotype_repeat_edits_compose_without_losing_the_intervening_sequence() {
++        let mut reference = random(100, 17);
++        let unit = b"ACGTTGCAAGTCGATCCTGA";
++        reference.extend(unit.repeat(20));
++        reference.extend(random(100, 29));
++        let (a, b) = (150usize, 170usize);
++        let (c, d) = (205usize, 225usize);
++        let hap = [&reference[..a], &reference[b..c], &reference[d..]].concat();
++        let original = vec![
++            Ev {
++                rs: a,
++                re: b,
++                alt: Vec::new(),
++                hs: a,
++                he: a,
++            },
++            Ev {
++                rs: c,
++                re: d,
++                alt: Vec::new(),
++                hs: c - (b - a),
++                he: c - (b - a),
++            },
++        ];
++
++        let composed = compose_repeat_events_in_repeat(original.clone(), &reference, true);
++        assert_eq!(composed.len(), 1);
++        assert_eq!((composed[0].rs, composed[0].re, composed[0].net()), (a, d, -40));
++        assert_eq!(composed[0].alt, reference[b..c]);
++        let rebuilt = [
++            &reference[..composed[0].rs],
++            &composed[0].alt,
++            &reference[composed[0].re..],
++        ]
++        .concat();
++        assert_eq!(rebuilt, hap);
++        assert_eq!(compose_repeat_events_in_repeat(original, &reference, false).len(), 2);
++    }
++
++    #[test]
++    fn same_sign_events_outside_a_shared_repeat_stay_separate() {
++        let reference = random(500, 73);
++        let events = vec![
++            Ev {
++                rs: 150,
++                re: 170,
++                alt: Vec::new(),
++                hs: 150,
++                he: 150,
++            },
++            Ev {
++                rs: 205,
++                re: 225,
++                alt: Vec::new(),
++                hs: 185,
++                he: 185,
++            },
++        ];
++        assert_eq!(compose_repeat_events_in_repeat(events, &reference, true).len(), 2);
++    }
++
++    #[test]
++    fn same_sign_events_in_adjacent_different_motifs_stay_separate() {
++        let mut reference = random(80, 137);
++        reference.extend_from_slice(&b"ACG".repeat(20));
++        reference.extend_from_slice(&b"TGA".repeat(20));
++        reference.extend(random(80, 139));
++        let events = vec![
++            Ev { rs: 110, re: 114, alt: Vec::new(), hs: 110, he: 110 },
++            Ev { rs: 145, re: 149, alt: Vec::new(), hs: 141, he: 141 },
++        ];
++        assert_eq!(compose_repeat_events_in_repeat(events, &reference, true).len(), 2);
++    }
++
++    #[test]
++    fn event_crossing_repeat_boundary_does_not_compose() {
++        let mut reference = random(100, 149);
++        reference.extend_from_slice(&b"ACG".repeat(20));
++        reference.extend(random(100, 151));
++        let events = vec![
++            Ev { rs: 150, re: 165, alt: Vec::new(), hs: 150, he: 150 },
++            Ev { rs: 180, re: 190, alt: Vec::new(), hs: 165, he: 165 },
++        ];
++        assert_eq!(compose_repeat_events_in_repeat(events, &reference, true).len(), 2);
++    }
++
++    #[test]
++    fn repeat_motif_near_right_edge_uses_left_context() {
++        let reference = b"ACG".repeat(20);
++        assert_eq!(
++            repeat_motif(&reference, reference.len() - 1, 3),
++            Some(b"ACG".to_vec())
++        );
++    }
+ }
+diff --git a/crates/svx/src/call.rs b/crates/svx/src/call.rs
+index 6989847..0b59dc3 100644
+--- a/crates/svx/src/call.rs
++++ b/crates/svx/src/call.rs
+@@ -292,8 +292,19 @@ fn pair_calls(tid: usize, pairs: &[&Pair], p: &CallParams) -> Vec<Call> {
+ /// The widest tandem repeat of at least two copies containing `at` in `seq`, as in
+ /// sv-caller's `repeat_extent`; `(at, at)` if none.
+ pub fn repeat_extent(seq: &[u8], at: usize, max_period: usize) -> (usize, usize) {
++    let (lo, hi, _) = repeat_extent_with_period(seq, at, max_period);
++    (lo, hi)
++}
++
++/// The widest tandem repeat containing `at`, and the period that produced it.
++/// `(at, at, 0)` if no repeat of at least two copies contains the position.
++pub fn repeat_extent_with_period(
++    seq: &[u8],
++    at: usize,
++    max_period: usize,
++) -> (usize, usize, usize) {
+     const DROP: i32 = 15;
+-    let mut best = (at.min(seq.len()), at.min(seq.len()));
++    let mut best = (at.min(seq.len()), at.min(seq.len()), 0);
+     if at >= seq.len() {
+         return best;
+     }
+@@ -322,7 +333,7 @@ pub fn repeat_extent(seq: &[u8], at: usize, max_period: usize) -> (usize, usize)
+         }
+         let hi = hi.max(at);
+         if hi - lo >= 2 * period && hi - lo > best.1 - best.0 {
+-            best = (lo, hi);
++            best = (lo, hi, period);
+         }
+     }
+     best
+diff --git a/crates/svx/src/main.rs b/crates/svx/src/main.rs
+index 0232844..d42639d 100644
+--- a/crates/svx/src/main.rs
++++ b/crates/svx/src/main.rs
+@@ -60,6 +60,10 @@ enum Command {
+         /// Disable rescue of original seed windows lost to an oversized merged component.
+         #[arg(long)]
+         no_merged_window_rescue: bool,
++        /// Compose same-sign events only when one assembled haplotype places them in one
++        /// tandem-repeat array with the same motif and a shared extent covering both events.
++        #[arg(long)]
++        repeat_event_compose: bool,
+         /// Lowest MAPQ of a read used in local assembly.
+         #[arg(long, default_value_t = 10)]
+         min_read_mapq: u8,
+@@ -648,6 +652,7 @@ fn main() -> std::io::Result<()> {
+         no_assembly,
+         no_read_threads,
+         no_merged_window_rescue,
++        repeat_event_compose,
+         min_read_mapq,
+         mismap,
+         min_allele_fraction,
+@@ -727,6 +732,7 @@ fn main() -> std::io::Result<()> {
+         min_read_mapq,
+         mismap,
+         read_threads: !no_read_threads,
++        compose_repeat_events: repeat_event_compose,
+         // Anchors within the insert's median plus two sigmas of a window are read, and the
+         // mates of confident ones recruited (about 710 bp for the default library).
+         recruit_reach: (!no_recruit_mates).then(|| (insert_median + 2.0 * insert_sigma).round() as i64),

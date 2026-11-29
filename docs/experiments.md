@@ -1279,3 +1279,19 @@ commands and limitations, especially missing/mappability-biased depth, one
 repeat-associated insertion loss, and the remaining GIAB stress precision gap.
 The matched [Dysgu comparison](dysgu-comparison.md) retains raw outputs and adds
 50 bp output harmonization; sparse pooled simulation contexts limit interpretation.
+
+## Reject BAMs without mate tags (2026-11-06)
+
+The first real BAM had `MC` but no `MQ`, and the caller ran to completion with its
+discordant-pair, outward-pair and fragment-span evidence silently off. `sv-caller call`
+now exits with an error unless `MQ` and `MC` are each on more than half of eligible
+reads, checking at 100,000 eligible reads and at the end of the scan. The threshold
+reads "most" literally and was not tuned against any result.
+
+This is an input check, not a calling change. Only the CLI path changed, and the
+harness calls the library directly, so panels are unaffected by construction and were
+not rerun. Caller tests: 193 unit and 4 CLI pass. On real data, the pilot slice without
+`MQ` fails in 1.8 s with no VCF, a 20 kb slice without `MQ` fails at the end of its scan,
+and the same 20 kb with `MQ` filled in succeeds, with 3 of 8 records carrying `PE`
+compared with 0 of 2,398 in the pilot. The effect on recall and precision is still
+unmeasured. See [Input requirements](index.md#input-requirements).

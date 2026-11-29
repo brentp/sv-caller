@@ -23,6 +23,8 @@ def main():
     p.add_argument('--assembly-background-balance', action='store_true')
     p.add_argument('--retain-graph-alleles', action='store_true')
     p.add_argument('--require-deletion-support', action='store_true')
+    p.add_argument('--validate-unknown-insertions', action='store_true')
+    p.add_argument('--require-allele-confidence', action='store_true')
     p.add_argument('--insert-median', type=float, default=350)
     p.add_argument('--insert-sigma', type=float, default=50)
     p.add_argument('--read-length', type=int, default=150)
@@ -71,6 +73,10 @@ def main():
             command += ['--retain-graph-alleles']
         if args.require_deletion_support:
             command += ['--require-deletion-support']
+        if args.validate_unknown_insertions:
+            command += ['--validate-unknown-insertions']
+        if args.require_allele_confidence:
+            command += ['--require-allele-confidence']
         if args.repeat_span_min_llr is not None:
             command += ['--repeat-span-min-llr', str(args.repeat_span_min_llr)]
         if args.repeat_expansion:
@@ -107,6 +113,8 @@ def main():
               'assembly_background_balance': args.assembly_background_balance,
               'retain_graph_alleles': args.retain_graph_alleles,
               'require_deletion_support': args.require_deletion_support,
+              'validate_unknown_insertions': args.validate_unknown_insertions,
+              'require_allele_confidence': args.require_allele_confidence,
               'insert_sigma': args.insert_sigma, 'read_length': args.read_length,
               'min_sv_len': args.min_sv_len,
               'repeat_span_min_llr': args.repeat_span_min_llr,

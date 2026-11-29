@@ -14,6 +14,36 @@ so agents can iterate rapidly on deterministic cases and reference-only controls
 **SVSIG v1 is a deferred storage draft; it does not define the scope of the first
 caller release.**
 
+## Input requirements
+
+**`sv-caller call` requires the `MQ` and `MC` mate tags.** It exits with an error and
+writes no VCF unless each tag is on more than half of eligible reads: primary, mapped,
+non-duplicate, non-QC-fail reads with a mapped mate. It checks at 100,000 eligible reads,
+so a BAM without the tags fails within seconds, and again at the end of the scan. A BAM
+with no eligible reads passes. Mate reconciliation for BAMs without these tags is
+designed but not implemented.
+
+The check covers the whole BAM, so a passing BAM can still have untagged reads, and
+those reads lose the evidence below. The harness calls the library directly and skips
+the check, so `--mate-tags absent` still tests this degraded path.
+
+| Missing tag | Evidence lost |
+|---|---|
+| `MQ` | Discordant long-insert pairs, outward-facing pairs and fragment spans. Long tandem duplications then pass `NoOutwardPairs` only on depth. |
+| `MC` | Fragment spans. Outward-facing pair ends fall back to an estimate from read length. |
+
+A missing `MQ` also loosens one test instead of only removing evidence. Rescue into local
+assembly rejects a read whose mate has low MAPQ, and it can't apply that test without the
+tag. In the 5 Mb HG002 pilot, it admits 56,862 reads whose mates are in the slice, and
+only 7,069 of those have a mate with MAPQ of at least 20.
+
+Some aligner pipelines omit one of these: the public HG002 BAM has `MC` but no `MQ`.
+`dupblaster --add-mate-tags` adds both. See
+[hg002-real-data.md](hg002-real-data.md#missing-mq-disables-paired-evidence) for what
+this looks like on real data.
+
+## Documents
+
 | Document | Purpose |
 |---|---|
 | [caller-design.md](caller-design.md) | Authoritative scope, shared evidence model, bounded state, pass budget, and extension boundaries |
@@ -27,6 +57,7 @@ caller release.**
 | [read-balance.md](read-balance.md) | Comparing supported haplotypes with local reads, conservative contradiction handling and measured precision |
 | [precision-recall-round8.md](precision-recall-round8.md) | Tandem junction recovery, error/SNP/indel guards and follow-up hypotheses |
 | [hg002-real-data.md](hg002-real-data.md) | Real 30× HG002 acquisition, library calibration, GIAB/Truvari method and scalability validation |
+| [real-data-experiments.md](real-data-experiments.md) | Diagnosis of the real-data gap and the ordered experiments to run on the realigned BAM |
 | [dysgu-comparison.md](dysgu-comparison.md) | Matched simulation comparison with Dysgu and methods worth exploring |
 | [experiments.md](experiments.md) | What has been tried against the harness, what it did, and the current scores |
 | [alternative-recruitment.md](alternative-recruitment.md) | How XA and MAPQ 0 reads join local assembly |

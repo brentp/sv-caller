@@ -1,0 +1,18 @@
+{
+  "truth": 41,
+  "strict": {
+    "found": 1,
+    "fp": 0,
+    "recall": 0.024390243902439025,
+    "precision": 1.0
+  },
+  "location": {
+    "found": 1,
+    "fp": 0,
+    "recall": 0.024390243902439025,
+    "precision": 1.0,
+    "ins_wrong_length_moved": 0,
+    "unknown_ins_tp": 0,
+    "unknown_ins_fp": 0
+  }
+}

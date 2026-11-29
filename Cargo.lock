@@ -867,20 +867,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
-name = "sv-caller"
-version = "0.1.0"
-dependencies = [
- "clap",
- "noodles-bam",
- "noodles-bgzf",
- "noodles-sam",
- "rustc-hash",
- "tempfile",
- "thiserror 2.0.21",
- "wfa2lib-rs",
-]
-
-[[package]]
 name = "sv-harness"
 version = "0.1.0"
 dependencies = [
@@ -893,7 +879,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sv-caller",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1049,10 +1034,6 @@ checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
 ]
-
-[[package]]
-name = "wfa2lib-rs"
-version = "0.1.0"
 
 [[package]]
 name = "windows-link"

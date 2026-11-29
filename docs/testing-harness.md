@@ -222,7 +222,10 @@ The crate emits `NM`, `MD`, `AS`, `XS`, `HN`, `MC`, and `MQ` on every record, an
 on split reads, but no `RG` unless configured. The default profile keeps `MQ` and
 `MC`, and the caller should use them: they give a mate's MAPQ and alignment without
 reconciling records. A test confirms they match the mate's actual record.
-`--mate-tags absent` strips them, to test BAMs that lack them.
+`--mate-tags absent` strips them, to test BAMs that lack them. `sv-caller call` rejects
+such BAMs (see [Input requirements](index.md#input-requirements)), but the harness calls
+the library directly and skips that check, so this mode still measures what the tags
+are worth.
 
 Decode these records with the same code that reads real files. Include a small test
 that writes a real BAM and confirms that the file path gives the same calls.

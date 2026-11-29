@@ -130,6 +130,31 @@ Profiling and the independently committed exact correction optimization are in
 [novaseq-profiling.md](novaseq-profiling.md). It saves 21% CPU on the cached panel
 with all 80 VCFs byte-identical.
 
+## Allele-specific confidence screen
+
+A passing site can still have little evidence for the chosen alternate allele:
+chr19:1,323,292 is a 1,605 bp deletion with site QUAL 3,089.8 but
+`ALLELE_GQ=0.8` and genotype GQ 0.8. The terminal `--require-allele-confidence`
+screen adds `LowAlleleGQ` below the existing allele-GQ floor of 20 when the caller
+has a complete allele to test. This uses allele existence confidence rather than
+FORMAT GQ, which also reflects heterozygous-versus-homozygous uncertainty. Symbolic
+insertions without sequence remain unchanged; precise deletions with numeric
+`SVLEN` qualify.
+
+Replaying that filter on the chr19 NovaSeq calls changes raw GIAB results from
+TP 3 / FP 2 / FN 14 (60.0% precision, 17.65% recall) to TP 3 / FP 1 / FN 14
+(75.0% precision, 17.65% recall), matching Manta's 3 / 1 / 14. It removes the
+false-positive deletion at chr19:1,323,292 and loses no true match. One
+sequence-resolved low-confidence insertion is also filtered; it was not an
+additional scored GIAB false positive. Manta-only truth events remain 0.
+
+The held-out full-sites NovaSeq panel (seed 17, 80 events plus 80 matched nulls,
+50–5,000 bp) had no passing known-allele call below the allele-GQ floor in either
+the baseline or payload VCFs. Both replay scores are unchanged at 76/80 event
+matches, 3 event extras, and 0/80 null extras; all 76 baseline matches are
+retained. Per-case BAM hashes and VCF hashes, replay reports, and the real-data
+quality VCF are saved under `.sv-harness/novaseq-round2/`.
+
 ## Next research
 
 The goal remains higher recall with Manta-like specificity on representative real

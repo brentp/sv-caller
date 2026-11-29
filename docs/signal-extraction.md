@@ -65,6 +65,10 @@ anomalies. They do not establish the other mate's MAPQ or full CIGAR. Never copy
 the current read's MAPQ into the mate field or classify missing mate metadata
 as low MAPQ.
 
+**Status: the fallback described below is not implemented, so `sv-caller call`
+fails on BAMs where most reads lack `MQ` or `MC`.** See
+[Input requirements](index.md#input-requirements).
+
 Use `MQ` and `MC` when present: `MQ` gives the mate's MAPQ, and `MC` gives its
 reference end and clips, so a discordant pair can be judged from either record
 alone. Otherwise

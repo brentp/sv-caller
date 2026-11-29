@@ -1,3 +1,6 @@
 /target
 /.sv-harness
 /data
+.codex
+.claude
+__pycache__

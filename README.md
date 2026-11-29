@@ -176,4 +176,4 @@ Run `target/release/svx call --help` for the full list of options.
 ## Development Notes & Benchmarks
 
 - Experiment logs and HG002 / 100× germline & somatic benchmark results vs Manta 1.6.0 are documented in [`docs/experiment-early-assembly.md`](docs/experiment-early-assembly.md).
-- The workspace also contains `crates/sv-caller` and `crates/sv-harness` for synthetic and gnomAD-based SV benchmarking.
+- The workspace also contains `crates/sv-harness` for synthetic and gnomAD-based SV benchmarking.

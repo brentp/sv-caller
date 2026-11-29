@@ -128,7 +128,9 @@ together. Do not keep a whole chromosome's reads or an unbounded mate hash map.
   Freeze the model and replay those summaries without rereading BAM/CRAM.
 - Use mate tags when sufficient; otherwise reconcile compact candidate-anchor
   summaries through bounded caches and sorted temporary runs. Missing mate MAPQ
-  is unknown, never evidence of good or bad mapping.
+  is unknown, never evidence of good or bad mapping. **Status: reconciliation is
+  not implemented, so `sv-caller call` fails on BAMs where most reads lack `MQ` or
+  `MC`.** See [Input requirements](index.md#input-requirements).
 - Sort sparse observations by topology and anchor using bounded runs. Cluster
   local evidence by chromosome and interchromosomal evidence by chromosome pair.
 - Store each observation once. In-memory references to either anchor are cheap;
