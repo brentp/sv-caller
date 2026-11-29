@@ -6,6 +6,7 @@ mod call;
 mod contig;
 mod early;
 mod fasta;
+mod filter;
 mod mei;
 mod normal;
 mod rearr;

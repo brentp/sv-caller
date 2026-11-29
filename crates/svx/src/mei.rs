@@ -576,6 +576,7 @@ pub fn calls(
         };
         let mut call = Call::new(tid, at, at, alt, len);
         call.kind = crate::call::Kind::Ins;
+        call.origin = crate::call::CallOrigin::Mei;
         call.frags = frags.iter().copied().collect();
         call.gap_reads = call.frags.len() as u32;
         call.family = Some(lib.entries[entry].0.clone());

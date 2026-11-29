@@ -2,8 +2,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::assemble::{AsmRead, SmallIndelObs};
-use crate::call::{self, Call, Kind};
+use crate::assemble::{self, AsmRead, SmallIndelObs};
+use crate::call::{self, Call, CallOrigin, Kind};
 use crate::contig::{AlignedContig, CandidateEvent, OhPair};
 use crate::early::EarlyConfig;
 use crate::fasta::Fasta;
@@ -12,6 +12,56 @@ use crate::mei;
 pub const PLACE_SEED: usize = 16;
 pub const MAX_MISMATCHES: u32 = 8;
 pub const JUNCTION_ANCHOR: i64 = 8;
+/// Effective MAPQ threshold for counting a BWA-divergent read as high-quality SV support.
+const HQ_BWA_MAPQ: u8 = 10;
+/// Effective MAPQ threshold for high-quality positional flank anchors and `OhPair` clip anchors.
+const HQ_ANCHOR_MAPQ: u8 = 20;
+/// Raw primary BWA MAPQ threshold for base-resolution short-deletion depth estimation (excludes
+/// mate-rescued `MAPQ < 10` reads whose effective MAPQ is capped at 20).
+const BASE_DEPTH_RAW_MAPQ: u8 = 20;
+/// Flank offset and width (bp) used by `base_depth_ratio` on each side of `[start, end)`.
+const BASE_DEPTH_FLANK_GAP: i64 = 100;
+const BASE_DEPTH_FLANK_LEN: i64 = 300;
+const BASE_DEPTH_MIN_FLANK_FRAC: f64 = 0.20;
+const BASE_DEPTH_MIN_FLANK_ABS: f64 = 3.0;
+
+/// Compute the base-resolution coverage ratio inside `[start, end)` against two flanking 300 bp
+/// windows (`[start - 400, start - 100)` and `[end + 100, end + 400)`), using strictly raw
+/// `MAPQ >= 20` reads without large CIGAR deletions. Returns `None` when flanking coverage is
+/// too thin to measure reliably.
+pub fn base_depth_ratio(
+    reads: &[AsmRead],
+    start: i64,
+    end: i64,
+    est_median_depth: f64,
+) -> Option<f64> {
+    if end <= start {
+        return None;
+    }
+    let fl_lo = start - BASE_DEPTH_FLANK_GAP - BASE_DEPTH_FLANK_LEN;
+    let fl_hi = start - BASE_DEPTH_FLANK_GAP;
+    let fr_lo = end + BASE_DEPTH_FLANK_GAP;
+    let fr_hi = end + BASE_DEPTH_FLANK_GAP + BASE_DEPTH_FLANK_LEN;
+    let (mut in_b, mut fl_b, mut fr_b) = (0i64, 0i64, 0i64);
+    for r in reads {
+        if r.mapq < BASE_DEPTH_RAW_MAPQ || r.ref_end <= r.pos || r.has_cigar_del {
+            continue;
+        }
+        if r.ref_end > start && r.pos < end {
+            in_b += r.ref_end.min(end) - r.pos.max(start);
+        }
+        if r.ref_end > fl_lo && r.pos < fl_hi {
+            fl_b += r.ref_end.min(fl_hi) - r.pos.max(fl_lo);
+        }
+        if r.ref_end > fr_lo && r.pos < fr_hi {
+            fr_b += r.ref_end.min(fr_hi) - r.pos.max(fr_lo);
+        }
+    }
+    let in_d = in_b as f64 / (end - start).max(1) as f64;
+    let fl_d = (fl_b + fr_b) as f64 / (2 * BASE_DEPTH_FLANK_LEN) as f64;
+    (fl_d >= (BASE_DEPTH_MIN_FLANK_FRAC * est_median_depth).max(BASE_DEPTH_MIN_FLANK_ABS))
+        .then_some(in_d / fl_d)
+}
 
 /// Exact haplotype/junction model captured during tumor verification so matched-normal scoring
 /// evaluates normal reads against the exact same phased alleles (preserving flanking germline
@@ -713,7 +763,7 @@ fn verify_local_cluster(
         .iter()
         .zip(&local_reads)
         .map(|(row, r)| {
-            let mu = r.mismap;
+            let mu = assemble::read_mismap(r.eff_mapq, ctx.cfg.mismap);
             row.iter()
                 .map(|&(_, _, c)| ((1.0 - mu) * (-c).exp() + mu).ln())
                 .collect()
@@ -849,7 +899,6 @@ fn verify_local_cluster(
             let mut alt_frags: FxHashSet<u64> = FxHashSet::default();
             let mut sv_bwa_frags: FxHashSet<u64> = FxHashSet::default();
             let mut sv_bwa_hq_frags: FxHashSet<u64> = FxHashSet::default();
-            let mut sv_clip_frags: FxHashSet<u64> = FxHashSet::default();
             let mut ref_frags: FxHashSet<u64> = FxHashSet::default();
             let mut ref_left_frags: FxHashSet<u64> = FxHashSet::default();
             let mut ref_right_frags: FxHashSet<u64> = FxHashSet::default();
@@ -867,21 +916,18 @@ fn verify_local_cluster(
                     alt_frags.insert(r.frag);
                     if r.bwa_clean_nm >= 4 {
                         sv_bwa_frags.insert(r.frag);
-                        if r.mismap <= 0.11 {
+                        if r.eff_mapq >= HQ_BWA_MAPQ {
                             sv_bwa_hq_frags.insert(r.frag);
                         }
                     }
-                    if r.has_sv_clip {
-                        sv_clip_frags.insert(r.frag);
-                    }
                     if r.pos < cand.start {
                         pos_left += 1;
-                        if r.mismap <= 0.011 {
+                        if r.eff_mapq >= HQ_ANCHOR_MAPQ {
                             pos_left_hq += 1;
                         }
                     } else {
                         pos_right += 1;
-                        if r.mismap <= 0.011 {
+                        if r.eff_mapq >= HQ_ANCHOR_MAPQ {
                             pos_right_hq += 1;
                         }
                     }
@@ -953,9 +999,8 @@ fn verify_local_cluster(
             }
             let bridge = cover.iter().copied().min().unwrap_or(0);
             let mut call = Call::new(ctx.tid, cand.start, cand.end, cand.alt.clone(), cand.svlen);
-            if sv_bwa_frags.len() < 2 {
-                call.filters.push("LowSupport");
-            }
+            call.origin = CallOrigin::LocalHap;
+            call.sv_bwa_reads = sv_bwa_frags.len() as u32;
             if cand.svlen < 0 {
                 let ev_sum: i64 = hap_evs[h].iter().map(|(e, _, _, _, _)| e.svlen).sum();
                 let unlabeled_delta = (haps[h].len() as i64 - ref_hap.len() as i64) - ev_sum;
@@ -963,108 +1008,34 @@ fn verify_local_cluster(
                     .iter()
                     .any(|(e, _, _, _, _)| e.svlen.signum() != cand.svlen.signum());
                 if unlabeled_delta.abs() >= 30 || has_opp {
-                    call.filters.push("RepeatShift");
+                    call.hap_delta_conflict = true;
                 } else {
                     let (ra, rb) = call::repeat_extent(&ref_hap, *rs, 250);
                     let (rc, rd) = call::repeat_extent(&ref_hap, (*re).min(ref_hap.len()), 250);
                     if rb > ra || rd > rc {
                         alt_tlens.sort_unstable();
                         let med_tl = alt_tlens.get(alt_tlens.len() / 2).copied().unwrap_or(0);
-                        let mut no_clip_flat = false;
-                        let af_est = alt_frags.len() as f64
-                            / (alt_frags.len() + ref_frags.len()).max(1) as f64;
-                        if cand.svlen <= -70
-                            && cand.svlen > -400
-                            && !ctx.cfg.somatic
-                            && gt_hap != (1, 1)
-                            && !ref_frags.is_empty()
-                            && af_est >= 0.25
-                            && sv_clip_frags.is_empty()
-                        {
-                            let (ds, de) = (cand.start, cand.end);
-                            let (fl_lo, fl_hi) = (ds - 400, ds - 100);
-                            let (fr_lo, fr_hi) = (de + 100, de + 400);
-                            let (mut in_b, mut fl_b, mut fr_b) = (0i64, 0i64, 0i64);
-                            for r in ctx.reads {
-                                if r.mismap > 0.011 || r.ref_end <= r.pos {
-                                    continue;
-                                }
-                                if r.ref_end > ds && r.pos < de {
-                                    in_b += r.ref_end.min(de) - r.pos.max(ds);
-                                }
-                                if r.ref_end > fl_lo && r.pos < fl_hi {
-                                    fl_b += r.ref_end.min(fl_hi) - r.pos.max(fl_lo);
-                                }
-                                if r.ref_end > fr_lo && r.pos < fr_hi {
-                                    fr_b += r.ref_end.min(fr_hi) - r.pos.max(fr_lo);
-                                }
-                            }
-                            let in_d = in_b as f64 / (de - ds).max(1) as f64;
-                            let fl_d = (fl_b + fr_b) as f64 / 600.0;
-                            if fl_d >= (0.20 * ctx.est_median_depth).max(3.0) && in_d / fl_d >= 0.65 {
-                                no_clip_flat = true;
-                            }
-                        }
                         let hom_bridged =
                             !ctx.cfg.somatic && gt_hap == (1, 1) && ref_frags.is_empty() && bridge >= 5;
-                        let one_sided_tr = !hom_bridged
+                        call.one_sided_tr = !hom_bridged
                             && (!ctx.cfg.somatic || alt_frags.len() >= 10)
                             && (pos_right == 0
                                 || (pos_left == 0
                                     && med_tl > 0
                                     && f64::from(med_tl) < ctx.cfg.insert_median - 40.0));
-                        if no_clip_flat || one_sided_tr {
-                            call.filters.push("RepeatShift");
-                        }
                     } else if cand.svlen <= -250
                         && (pos_left_hq == 0 || pos_right_hq == 0)
                         && has_flank_homology(&ref_hap, *rs, *re, 60, 42)
                     {
-                        call.filters.push("RepeatShift");
+                        call.flank_hom_one_sided = true;
                     }
-                    // Base-resolution M/=/X FlatDepth for 100-249 bp germline assembled DELs
-                    // (below ev.depth's 100 bp bin resolution, and wide enough that 150 bp reads
-                    // anchored on the flanks do not bleed across the entire interval). Excludes
-                    // reads with CIGAR D >= 15 and mate-rescued MAPQ<10 reads (eff MAPQ capped at 20).
-                    if !ctx.cfg.somatic
-                        && call.filters.is_empty()
-                        && cand.svlen <= -100
-                        && cand.svlen > -250
-                    {
-                        let af_est = alt_frags.len() as f64
-                            / (alt_frags.len() + ref_frags.len()).max(1) as f64;
-                        if af_est >= 0.25 {
-                            let (ds, de) = (cand.start, cand.end);
-                            let (fl_lo, fl_hi) = (ds - 400, ds - 100);
-                            let (fr_lo, fr_hi) = (de + 100, de + 400);
-                            let (mut in_b, mut fl_b, mut fr_b) = (0i64, 0i64, 0i64);
-                            for r in ctx.reads {
-                                // Strictly require MAPQ > 20 (`mismap <= 0.009`), excluding
-                                // mate-rescued MAPQ<10 reads whose effective MAPQ is capped at 20.
-                                if r.mismap > 0.009 || r.ref_end <= r.pos || r.has_cigar_del {
-                                    continue;
-                                }
-                                if r.ref_end > ds && r.pos < de {
-                                    in_b += r.ref_end.min(de) - r.pos.max(ds);
-                                }
-                                if r.ref_end > fl_lo && r.pos < fl_hi {
-                                    fl_b += r.ref_end.min(fl_hi) - r.pos.max(fl_lo);
-                                }
-                                if r.ref_end > fr_lo && r.pos < fr_hi {
-                                    fr_b += r.ref_end.min(fr_hi) - r.pos.max(fr_lo);
-                                }
-                            }
-                            let in_d = in_b as f64 / (de - ds).max(1) as f64;
-                            let fl_d = (fl_b + fr_b) as f64 / 600.0;
-                            if fl_d >= (0.20 * ctx.est_median_depth).max(3.0) {
-                                let ratio = in_d / fl_d;
-                                if (gt_hap == (1, 1) && ratio >= 0.60) || ratio >= 0.83 {
-                                    call.filters.push("FlatDepth");
-                                }
-                            }
-                        }
+                    // Base-resolution depth ratio for germline assembled DELs below the 100 bp
+                    // depth bins; tested against DepthNoise in the unified filter stage.
+                    if !ctx.cfg.somatic && cand.svlen <= -100 && cand.svlen > -400 {
+                        call.base_depth_ratio =
+                            base_depth_ratio(ctx.reads, cand.start, cand.end, ctx.est_median_depth);
                     }
-                    if ctx.cfg.somatic && call.filters.is_empty() && cand.svlen <= -150 {
+                    if ctx.cfg.somatic && cand.svlen <= -150 {
                         let ref_junc_collapse = ref_junc_frags.len() >= 3
                             && ref_junc_frags.len() * 2 >= alt_frags.len();
                         let no_hq_bwa = sv_bwa_hq_frags.len() < 2;
@@ -1113,8 +1084,9 @@ fn verify_local_cluster(
             }
             call.gap_reads = call.frags.len() as u32;
             if ctx.cfg.normal_bam.is_some()
-                && (call.filters.is_empty()
-                    || (call.filters.len() == 1 && call.filters[0] == "LowSupport"))
+                && !call.hap_delta_conflict
+                && !call.one_sided_tr
+                && !call.flank_hom_one_sided
             {
                 let bg_haps: Vec<Vec<u8>> = non_carriers
                     .iter()
@@ -1267,7 +1239,7 @@ fn verify_oh_pair(
         let right_ok =
             right_cand && rhit.is_some_and(|(_, _, crr, _, _)| !(bg_m <= 3 && bg_c <= crr + 2.0));
         let mut is_alt = false;
-        let hq = r.mismap <= 0.011 && r.has_sv_clip;
+        let hq = r.eff_mapq >= HQ_ANCHOR_MAPQ && r.has_sv_clip;
         if left_ok && (!right_ok || lhit.unwrap().2 <= rhit.unwrap().2) {
             left_frags.insert(r.frag);
             if hq {
@@ -1369,6 +1341,7 @@ fn verify_oh_pair(
         };
     let mut call = Call::new(ctx.tid, cand.start, cand.end, call_alt, call_len);
     call.kind = Kind::Ins;
+    call.origin = CallOrigin::OhPair;
     call.assembled = true;
     call.joined = true;
     call.family = call_fam;
@@ -1443,9 +1416,12 @@ fn verify_junction(
     } else {
         Call::new(ctx.tid, cand.start, cand.end, Some(alt.clone()), cand.svlen)
     };
-    if jc.sv_bwa_frags.len() < 2 {
-        call.filters.push("LowSupport");
-    }
+    call.origin = if cand.dup_span.is_some() {
+        CallOrigin::SplitDup
+    } else {
+        CallOrigin::Junction
+    };
+    call.sv_bwa_reads = jc.sv_bwa_frags.len() as u32;
     call.assembled = true;
     call.split_reads = jc.alt_frags.len() as u32;
     call.frags = jc.alt_frags;
@@ -1456,10 +1432,7 @@ fn verify_junction(
     };
     (call.gt, call.gq, call.qual) =
         call::genotype_for(call.frags.len() as u32, call.ref_reads, ctx.cfg.somatic);
-    if ctx.cfg.normal_bam.is_some()
-        && (call.filters.is_empty()
-            || (call.filters.len() == 1 && call.filters[0] == "LowSupport"))
-    {
+    if ctx.cfg.normal_bam.is_some() {
         normal_models_out.push((
             (call.kind, call.start, call.end, call.svlen),
             NormalModel::Junction {

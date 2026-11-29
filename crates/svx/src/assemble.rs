@@ -39,14 +39,15 @@ pub struct RawRead {
 }
 
 impl RawRead {
-    pub fn to_asm(&self, eff_mapq: u8, mismap_floor: f64) -> AsmRead {
+    pub fn to_asm(&self, eff_mapq: u8) -> AsmRead {
         AsmRead {
             frag: self.frag,
             seq: self.seq.clone(),
             qual: self.qual.clone(),
             pos: self.pos,
             ref_end: self.ref_end,
-            mismap: read_mismap(eff_mapq, mismap_floor),
+            mapq: if self.unmapped { 0 } else { self.mapq },
+            eff_mapq,
             bwa_clean_nm: self.bwa_clean_nm,
             has_sv_clip: self.has_sv_clip,
             has_cigar_del: self.has_cigar_del,
@@ -62,7 +63,10 @@ pub struct AsmRead {
     pub qual: Vec<u8>,
     pub pos: i64,
     pub ref_end: i64,
-    pub mismap: f64,
+    /// Raw primary alignment MAPQ (`0` if unmapped).
+    pub mapq: u8,
+    /// Effective MAPQ after local mate-MAPQ rescue (used for read-likelihood scoring).
+    pub eff_mapq: u8,
     pub bwa_clean_nm: u8,
     pub has_sv_clip: bool,
     pub has_cigar_del: bool,
@@ -282,7 +286,7 @@ impl FragSlots {
 
 /// Pair reads locally to recover mate MAPQ without merging overlaps (used for candidate and
 /// normal-BAM verification).
-pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R], mismap_floor: f64) -> Vec<AsmRead> {
+pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R]) -> Vec<AsmRead> {
     let mut by_frag: FxHashMap<u64, FragSlots> =
         FxHashMap::with_capacity_and_hasher(raw.len(), Default::default());
     for (idx, r) in raw.iter().enumerate() {
@@ -302,7 +306,7 @@ pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R], mismap_floor: f64) -> V
                 let pair_mapq = paired_mapq(r1, r2);
                 if pair_mapq >= 10 {
                     for r in [r1, r2] {
-                        raw_verify.push(r.to_asm(eff_pair_mapq(r, pair_mapq), mismap_floor));
+                        raw_verify.push(r.to_asm(eff_pair_mapq(r, pair_mapq)));
                     }
                 }
                 continue;
@@ -311,7 +315,7 @@ pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R], mismap_floor: f64) -> V
         for &idx in idxs {
             let r = raw[idx].borrow();
             if !r.unmapped && r.mapq >= 10 {
-                raw_verify.push(r.to_asm(r.mapq, mismap_floor));
+                raw_verify.push(r.to_asm(r.mapq));
             }
         }
     }
@@ -325,7 +329,6 @@ pub fn build_verify_reads<R: Borrow<RawRead>>(raw: &[R], mismap_floor: f64) -> V
 pub fn prepare_tile_reads(
     raw: &[&RawRead],
     local_ref: &[u8],
-    mismap_floor: f64,
     all_tiles: bool,
     stats: &TileStats,
 ) -> (Vec<AsmRead>, bool) {
@@ -393,7 +396,8 @@ pub fn prepare_tile_reads(
                             qual: mqual,
                             pos: fwd.pos.min(rev.pos),
                             ref_end: fwd.ref_end.max(rev.ref_end),
-                            mismap: read_mismap(pair_mapq, mismap_floor),
+                            mapq: pair_mapq,
+                            eff_mapq: pair_mapq,
                             bwa_clean_nm: 255,
                             has_sv_clip: fwd.has_sv_clip || rev.has_sv_clip,
                             has_cigar_del: fwd.has_cigar_del || rev.has_cigar_del,
@@ -403,7 +407,7 @@ pub fn prepare_tile_reads(
                     }
                 }
                 for r in [r1, r2] {
-                    out.push(r.to_asm(eff_pair_mapq(r, pair_mapq), mismap_floor));
+                    out.push(r.to_asm(eff_pair_mapq(r, pair_mapq)));
                 }
                 continue;
             }
@@ -413,7 +417,7 @@ pub fn prepare_tile_reads(
             if r.unmapped || r.mapq < 10 {
                 continue;
             }
-            out.push(r.to_asm(r.mapq, mismap_floor));
+            out.push(r.to_asm(r.mapq));
         }
     }
     out.sort_unstable_by_key(|r| r.frag);

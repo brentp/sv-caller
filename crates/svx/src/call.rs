@@ -46,6 +46,34 @@ pub enum Kind {
     Bnd,
 }
 
+/// Which calling path produced a `Call`, used by the unified filter stage instead of
+/// reconstructing provenance from flag combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallOrigin {
+    /// Phased local haplotype assembly (`verify_local_cluster`), including stitched overhangs.
+    LocalHap,
+    /// Opposing assembled overhang pair (`verify_oh_pair`: unknown-length `<INS>` or MEI).
+    OhPair,
+    /// Split-contig junction deletion (`verify_junction` without `dup_span`).
+    Junction,
+    /// Overhang split-search tandem duplication (`verify_junction` with `dup_span`).
+    SplitDup,
+    /// Direct clip-based mobile-element insertion (`mei::calls`).
+    Mei,
+    /// Discordant-pair imprecise deletion (`call::candidates`).
+    PairOnly,
+    /// Intrachromosomal or interchromosomal rearrangement (`rearr`: `DUP`/`INV`/SA-`DEL`/`BND`).
+    Rearr,
+    /// Bilateral discordant/unmapped-mate anchor + tight clip pile `<INS>` (`disc_mate_ins_calls`).
+    DiscMateIns,
+}
+
+impl CallOrigin {
+    pub fn is_assembled(self) -> bool {
+        matches!(self, Self::LocalHap | Self::OhPair | Self::Junction | Self::SplitDup)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BndInfo {
     /// Custom VCF record ID so `MATEID` matches the exact emitted partner record ID.
@@ -78,11 +106,14 @@ pub struct Call {
     pub alt: Option<Vec<u8>>,
     pub svlen: i64,
     pub kind: Kind,
+    pub origin: CallOrigin,
     pub frags: FxHashSet<u64>,
     pub gap_reads: u32,
     pub split_reads: u32,
     /// Direct `SA:Z` split-read fragments linking both breakends (excludes single-end clip piles).
     pub sa_reads: u32,
+    /// Assembled supporting fragments whose primary BWA alignment showed divergence (`bwa_clean_nm >= 4`).
+    pub sv_bwa_reads: u32,
     /// Inversion pair/SA orientation bitmask (`1` = FF, `2` = RR, `3` = both).
     pub inv_orient: u8,
     pub pairs: u32,
@@ -90,6 +121,8 @@ pub struct Call {
     /// Fewest closely fitting reads over any base of an assembled event.
     pub bridge: Option<u32>,
     pub depth_ratio: Option<f64>,
+    /// Base-resolution depth ratio of a short assembled deletion, for those below the depth bins.
+    pub base_depth_ratio: Option<f64>,
     pub gt: (u8, u8),
     pub gq: f64,
     pub qual: f64,
@@ -108,8 +141,14 @@ pub struct Call {
     pub joined: bool,
     /// Matched-normal `(ref_reads, alt_reads)` support when `--normal-bam` is supplied.
     pub normal_ad: Option<(u32, u32)>,
+    /// Assembled DEL haplotype carries an unlabeled `>= 30 bp` length delta or opposite-sign co-event.
+    pub hap_delta_conflict: bool,
+    /// Assembled tandem-repeat DEL supported by reads from only one side (not homozygous bridged).
+    pub one_sided_tr: bool,
+    /// Assembled non-TR DEL `>= 250 bp` with one-sided HQ support and flanking homology.
+    pub flank_hom_one_sided: bool,
     /// Assembled somatic deletion flagged as a direct-repeat / homology collapse unless rescued by
-    /// discordant-pair support (`PE >= 2`) or a real depth drop (`DEPTHR < 0.72`).
+    /// discordant-pair support (`PE >= 2`) or a real depth drop.
     pub del_collapse_suspect: bool,
 }
 
@@ -122,15 +161,18 @@ impl Call {
             alt,
             svlen,
             kind: if svlen < 0 { Kind::Del } else { Kind::Ins },
+            origin: CallOrigin::LocalHap,
             frags: FxHashSet::default(),
             gap_reads: 0,
             split_reads: 0,
             sa_reads: 0,
+            sv_bwa_reads: 0,
             inv_orient: 0,
             pairs: 0,
             ref_reads: 0,
             bridge: None,
             depth_ratio: None,
+            base_depth_ratio: None,
             gt: (0, 0),
             gq: 0.0,
             qual: 0.0,
@@ -142,12 +184,25 @@ impl Call {
             tr: false,
             joined: false,
             normal_ad: None,
+            hap_delta_conflict: false,
+            one_sided_tr: false,
+            flank_hom_one_sided: false,
             del_collapse_suspect: false,
         }
     }
 
     pub fn precise(&self) -> bool {
         self.alt.is_some() || self.precise_bp
+    }
+
+    pub fn is_unknown_ins(&self) -> bool {
+        self.kind == Kind::Ins && self.alt.is_none() && self.svlen == 0
+    }
+
+    pub fn allele_fraction(&self) -> f64 {
+        let alt = self.frags.len() as f64;
+        let tot = alt + f64::from(self.ref_reads);
+        if tot > 0.0 { alt / tot } else { 0.0 }
     }
 }
 
@@ -195,6 +250,7 @@ pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
             let size = size.min((hi - lo).max(1));
             let start = lo + ((hi - lo) - size).max(0) / 2;
             let mut call = Call::new(ev.tid, start, start + size, None, -size);
+            call.origin = CallOrigin::PairOnly;
             call.pairs = frags.len() as u32;
             call.frags = frags;
             Some(call)
@@ -307,46 +363,99 @@ pub fn min_support_for(median_depth: f64, p: &CallParams) -> usize {
     p.min_support.max((p.min_support_fraction * median_depth).round() as usize)
 }
 
-/// Standard deviations above the heterozygous depth ratio at which a deletion is unsupported.
-const HET_SIGMAS: f64 = 3.0;
+/// Standard deviations of depth noise a depth ratio must move past before it counts as
+/// evidence for or against a copy-number change.
+const DEPTH_SIGMAS: f64 = 3.0;
 
-/// Spread of mean depth over blocks of a given length, from this contig's own depth. A
-/// depth ratio of a block against its flanks carries this spread beyond the true change.
-struct DepthNoise {
-    /// (log length in bp, coefficient of variation), for a grid of block lengths.
+/// Fraction of copies at which a depth test treats an event: half in germline mode (a
+/// heterozygous event, the smallest change a germline event can make), or in somatic mode the
+/// smallest allele fraction the reads allow (Wilson lower bound at DEPTH_SIGMAS), at most half.
+pub fn depth_test_fraction(alt: usize, refr: u32, somatic: bool) -> f64 {
+    if !somatic {
+        return 0.5;
+    }
+    let n = (alt + refr as usize) as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    let (p, z) = (alt as f64 / n, DEPTH_SIGMAS);
+    let centre = p + z * z / (2.0 * n);
+    let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt();
+    ((centre - half) / (1.0 + z * z / n)).clamp(0.0, 0.5)
+}
+
+/// Spread of the depth ratio `ContigEvidence::depth_ratio` measures, from this contig's own
+/// depth: the ratio is taken for blocks of a grid of lengths tiled along the contig, and its
+/// spread is the robust relative spread (1.4826 MAD / median). Large-scale changes such as GC
+/// bias are shared by a block and its flanks and cancel, as they do for a real call; rare true
+/// events and collapsed repeats do not move the median absolute deviation.
+pub struct DepthNoise {
+    /// (log length in bp, relative spread of the ratio), for a grid of block lengths.
     grid: Vec<(f64, f64)>,
+    /// Empirical relative spread for a 100 bp interior against two 300 bp flanks (matching
+    /// `base_depth_ratio` for events below the 200-250 bp binned depth threshold).
+    base_spread_100: Option<f64>,
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f64::total_cmp).1
 }
 
 impl DepthNoise {
-    fn new(ev: &ContigEvidence) -> Self {
+    fn measure_spread(sum: &[u64], zeros: &[u32], nb: usize, bins: usize, fl: usize) -> Option<f64> {
+        let mut ratios = Vec::new();
+        let mut i = fl;
+        while i + bins + fl <= nb {
+            let (a, b, c, d) = (i - fl, i, i + bins, i + bins + fl);
+            // Blocks touching an uncovered bin, such as at a gap, are not counted:
+            // their depth is low for reasons that are not noise.
+            if zeros[d] == zeros[a] {
+                let inside = (sum[c] - sum[b]) as f64 / bins as f64;
+                let flank = (sum[b] - sum[a] + sum[d] - sum[c]) as f64 / (2 * fl) as f64;
+                ratios.push(inside / flank);
+            }
+            i += bins;
+        }
+        if ratios.len() < 10 {
+            return None;
+        }
+        let m = median(&mut ratios);
+        let mut dev: Vec<f64> = ratios.iter().map(|r| (r - m).abs()).collect();
+        let mad = median(&mut dev);
+        (m > 0.0).then(|| 1.4826 * mad / m)
+    }
+
+    pub fn new(ev: &ContigEvidence) -> Self {
         const LENGTHS: [i64; 8] = [200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
+        // Prefix sums of depth and of uncovered bins, for block means in constant time.
+        let mut sum = vec![0u64; ev.depth.len() + 1];
+        let mut zeros = vec![0u32; ev.depth.len() + 1];
+        for (i, &d) in ev.depth.iter().enumerate() {
+            sum[i + 1] = sum[i] + u64::from(d);
+            zeros[i + 1] = zeros[i] + u32::from(d == 0);
+        }
+        let nb = ev.depth.len();
         let grid = LENGTHS
             .iter()
             .filter_map(|&len| {
-                let bins = (len / BIN) as usize;
-                // Blocks with any uncovered bin, such as at a gap, are not counted: their
-                // mean is low for reasons that are not noise.
-                let sums: Vec<f64> = ev
-                    .depth
-                    .chunks_exact(bins)
-                    .filter(|b| b.iter().all(|&x| x > 0))
-                    .map(|b| b.iter().map(|&x| f64::from(x)).sum::<f64>())
-                    .collect();
-                if sums.len() < 10 {
-                    return None;
-                }
-                let n = sums.len() as f64;
-                let mean = sums.iter().sum::<f64>() / n;
-                let sd = (sums.iter().map(|s| (s - mean) * (s - mean)).sum::<f64>() / n).sqrt();
-                Some(((len as f64).ln(), sd / mean))
+                let (bins, fl) = ((len / BIN) as usize, (ratio_flank(len) / BIN) as usize);
+                Self::measure_spread(&sum, &zeros, nb, bins, fl).map(|s| ((len as f64).ln(), s))
             })
             .collect();
-        Self { grid }
+        let base_spread_100 = Self::measure_spread(&sum, &zeros, nb, 1, 3);
+        Self { grid, base_spread_100 }
     }
 
-    /// Coefficient of variation over blocks of `len` bp, interpolated on log length.
-    fn cv(&self, len: i64) -> Option<f64> {
-        let x = (len as f64).ln();
+    #[cfg(test)]
+    pub fn from_grid(grid: Vec<(f64, f64)>, base_spread_100: Option<f64>) -> Self {
+        Self { grid, base_spread_100 }
+    }
+
+    /// Relative spread of the depth ratio of a `len`-bp block, interpolated on log length.
+    /// `_flank` is the flank length used; the grid is measured with `ratio_flank(len)`.
+    fn spread(&self, len: i64, _flank: i64) -> Option<f64> {
+        let x = (len.max(1) as f64).ln();
         let (first, last) = (self.grid.first()?, self.grid.last()?);
         if x <= first.0 {
             return Some(first.1);
@@ -360,39 +469,102 @@ impl DepthNoise {
         Some(last.1)
     }
 
-    /// Depth ratio above which a deletion of `len` bp, with flanks of `flank` bp, is not
-    /// heterozygous: half the depth, plus HET_SIGMAS times the ratio's spread. The ratio is
-    /// `inside / mean(flanks)`, whose relative spread is that of the inside block plus half
-    /// the variance of the two flanks.
-    fn het_limit(&self, len: i64, flank: i64) -> Option<f64> {
-        let (cv_in, cv_fl) = (self.cv(len)?, self.cv(flank)?);
-        let sigma = 0.5 * (cv_in * cv_in + cv_fl * cv_fl / 2.0).sqrt();
-        Some(0.5 + HET_SIGMAS * sigma)
+    /// Relative spread for base-resolution depth ratios (`< 250 bp`, measured against 300 bp flanks),
+    /// interpolating between the 100 bp (300 bp flank) and 200 bp spreads when `len < 200`.
+    fn base_spread(&self, len: i64) -> Option<f64> {
+        if len >= 200 {
+            return self.spread(len, 300);
+        }
+        let Some(s100) = self.base_spread_100 else {
+            return self.spread(len, 300);
+        };
+        let Some(s200) = self.spread(200, 300) else {
+            return Some(s100);
+        };
+        let x = (len.clamp(100, 200) as f64).ln();
+        let (x0, x1) = (100f64.ln(), 200f64.ln());
+        let t = (x - x0) / (x1 - x0);
+        Some(s100 + t * (s200 - s100))
+    }
+
+    pub fn debug_grid(&self) -> Vec<(i64, f64)> {
+        [100i64, 200, 500, 1000, 2000, 5000, 20000]
+            .iter()
+            .map(|&l| (l, self.base_spread(l).unwrap_or(-1.0)))
+            .collect()
+    }
+
+    /// Whether a depth `ratio` contradicts an event whose expected ratio is `e` (`1 - frac` for
+    /// a deletion, `1 + frac` for a duplication) given relative noise `s`.
+    ///
+    /// Takes the conservative bound between `DEPTH_SIGMAS` standard deviations from `e` (dominates
+    /// on short/noisy events so true variants are not rejected by noise) and the likelihood-ratio
+    /// harmonic midpoint `2e / (1 + e)` between `e` and `1` (dominates on long/quiet events so a
+    /// ratio much closer to `e` than to `1` is not rejected).
+    fn contradicted_with_spread(s: f64, ratio: f64, e: f64) -> bool {
+        let even = 2.0 * e / (1.0 + e);
+        if e < 1.0 {
+            ratio >= (e * (1.0 + DEPTH_SIGMAS * s)).max(even)
+        } else {
+            ratio <= (e / (1.0 + DEPTH_SIGMAS * s)).min(even)
+        }
+    }
+
+    fn contradicted(&self, len: i64, flank: i64, ratio: f64, e: f64) -> bool {
+        self.spread(len, flank)
+            .is_some_and(|s| Self::contradicted_with_spread(s, ratio, e))
+    }
+
+    /// A depth ratio that contradicts a deletion carried by `frac` of the copies.
+    pub fn del_contradicted(&self, len: i64, flank: i64, ratio: f64, frac: f64) -> bool {
+        self.contradicted(len, flank, ratio, 1.0 - frac)
+    }
+
+    /// Base-resolution deletion depth check for short events (`< 250 bp`, measured with 300 bp
+    /// flanks) using the 100..200 bp noise interpolation.
+    pub fn base_del_contradicted(&self, len: i64, ratio: f64, frac: f64) -> bool {
+        self.base_spread(len)
+            .is_some_and(|s| Self::contradicted_with_spread(s, ratio, 1.0 - frac))
+    }
+
+    /// A depth ratio that contradicts a duplication carried by `frac` of the copies (germline
+    /// `frac = 0.5` tests against `1.5 * (1 - k*sigma)` and the harmonic midpoint `1.2`).
+    pub fn dup_contradicted(&self, len: i64, flank: i64, ratio: f64, frac: f64) -> bool {
+        self.contradicted(len, flank, ratio, 1.0 + frac)
+    }
+
+    /// Depth clearly below that of the flanks: a copy loss the noise does not explain.
+    pub fn loss_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
+        self.spread(len, flank).is_some_and(|s| ratio <= 1.0 - DEPTH_SIGMAS * s)
+    }
+
+    /// Depth clearly above that of the flanks: a copy gain the noise does not explain.
+    pub fn gain_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
+        self.spread(len, flank).is_some_and(|s| ratio >= 1.0 + DEPTH_SIGMAS * s)
     }
 }
 
-/// Reference support and genotypes for calls not from assembly, then filters for all.
-pub fn finish(calls: &mut [Call], ev: &ContigEvidence, contig: &str, fasta: &Fasta, p: &CallParams) {
-    // Support needed grows with coverage: a real heterozygous event has about half the
-    // reads at its locus, and a handful of misplaced reads should not pass at high depth.
-    let median = ev.median_depth();
-    let min_support = min_support_for(median, p);
-    // An assembled allele must be read through: a correct one, even heterozygous, has
-    // several closely fitting reads over every base. A path joining two pieces of a longer
-    // allele does not.
-    let min_bridge = if p.min_bridge_fraction > 0.0 {
-        (p.min_bridge_fraction * median).round() as u32
-    } else {
-        1
-    };
-    let noise = DepthNoise::new(ev);
+/// Flank length `ContigEvidence::depth_ratio` uses for an event of `len` bp.
+pub fn ratio_flank(len: i64) -> i64 {
+    len.min(5_000)
+}
+
+/// Annotate tandem-repeat status, reference support, genotypes (for non-assembled calls), and
+/// binned `depth_ratio`. All filtering runs later in the single unified `filter` stage.
+pub fn annotate_and_genotype(
+    calls: &mut [Call],
+    ev: &ContigEvidence,
+    contig: &str,
+    fasta: &Fasta,
+    p: &CallParams,
+) {
     for c in calls.iter_mut() {
         c.tr = if c.kind == Kind::Bnd {
             in_repeat(fasta, contig, c.start, c.start)
         } else {
             in_repeat(fasta, contig, c.start, c.end)
         };
-        if !c.assembled {
+        if !c.origin.is_assembled() {
             // Reads must reach past any tandem repeat around the event to show which allele
             // they carry; inside one, the event's written position is arbitrary.
             let pad = 2_000;
@@ -418,62 +590,11 @@ pub fn finish(calls: &mut [Call], ev: &ContigEvidence, contig: &str, fasta: &Fas
             }
             (c.gt, c.gq, c.qual) = genotype_for(c.frags.len() as u32, c.ref_reads, p.somatic);
         }
-        let mut depth_limit = None;
         if ((c.kind == Kind::Del && -c.svlen >= p.depth_test_min_len)
             || (c.kind == Kind::Dup && c.svlen >= p.depth_test_min_len))
             && let Some(ratio) = ev.depth_ratio(c.start, c.end)
         {
             c.depth_ratio = Some(ratio);
-            if c.kind == Kind::Del {
-                let len = c.end - c.start;
-                depth_limit = noise.het_limit(len, len.min(5_000));
-            }
-        }
-        if c.frags.len() < min_support {
-            c.filters.push("LowSupport");
-        }
-        if c.kind != Kind::Bnd && c.svlen.abs() < p.min_len {
-            c.filters.push("Small");
-        }
-        if c.gt == (0, 0) {
-            c.filters.push("RefGenotype");
-        } else if c.qual < p.min_qual {
-            c.filters.push("LowQual");
-        }
-        // Reads that tell the alleles apart should be near half alternate at a
-        // heterozygous site; far fewer suggests reads from a similar copy elsewhere.
-        let alt = c.frags.len() as f64;
-        if alt + f64::from(c.ref_reads) > 0.0 && alt / (alt + f64::from(c.ref_reads)) < p.min_allele_fraction {
-            c.filters.push("LowAlleleFraction");
-        }
-        let needed = if c.joined { 1 } else { min_bridge };
-        if c.bridge.is_some_and(|b| b < needed) {
-            c.filters.push("Unbridged");
-        }
-        if !p.somatic && c.depth_ratio.zip(depth_limit).is_some_and(|(r, limit)| r >= limit) {
-            c.filters.push("FlatDepth");
-        }
-        // Depth at a breakend far above the contig's median suggests reads from other copies
-        // of the sequence, as Manta checks it (3 times the median by default). One breakend
-        // for an insertion/BND, both for DEL/DUP/INV.
-        let breakends: &[i64] = if matches!(c.kind, Kind::Del | Kind::Dup | Kind::Inv) {
-            &[c.start, c.end]
-        } else {
-            &[c.start]
-        };
-        if breakends
-            .iter()
-            .any(|&b| ev.depth(b - BIN, b + BIN).is_some_and(|d| d > p.max_depth_factor * median))
-        {
-            c.filters.push("MaxDepth");
-        }
-        // Pairs give no breakpoint, so a pair-only deletion needs depth to agree. A long
-        // one where depth cannot be measured, as in a segmental duplication, is unproven.
-        if !c.precise() {
-            let long = -c.svlen >= p.depth_min_len;
-            if c.kind == Kind::Del && ((long && c.depth_ratio.is_none()) || (!long && c.pairs < (2 * p.min_pair_only) as u32)) {
-                c.filters.push("PairsOnly");
-            }
         }
     }
     calls.sort_by_key(|c| (c.start, c.end, c.svlen));
@@ -524,13 +645,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn het_depth_limit_is_above_half_and_tightens_with_length() {
+    fn depth_tests_follow_the_noise_and_the_better_fitting_copy_number() {
         let noise = DepthNoise {
-            grid: vec![(200f64.ln(), 0.2), (5_000f64.ln(), 0.09), (50_000f64.ln(), 0.07)],
+            grid: vec![(200f64.ln(), 0.25), (5_000f64.ln(), 0.06), (50_000f64.ln(), 0.05)],
+            base_spread_100: Some(0.30),
         };
-        let short = noise.het_limit(400, 400).expect("grid");
-        let long = noise.het_limit(20_000, 5_000).expect("grid");
-        assert!(0.5 < long && long < short && short < 1.0, "{long} {short}");
+        // Long, quiet events: depth separates a heterozygous change from none, and the
+        // boundary is the harmonic mean of 1 and the expected ratio (2/3 and 1.2).
+        assert!(!noise.del_contradicted(20_000, 5_000, 0.55, 0.5));
+        assert!(!noise.del_contradicted(20_000, 5_000, 0.62, 0.5));
+        assert!(noise.del_contradicted(20_000, 5_000, 0.7, 0.5));
+        assert!(!noise.dup_contradicted(20_000, 5_000, 1.3, 0.5));
+        assert!(!noise.dup_contradicted(20_000, 5_000, 1.24, 0.5));
+        assert!(noise.dup_contradicted(20_000, 5_000, 1.15, 0.5));
+        // Short, noisy events: only a ratio well beyond the heterozygous one contradicts.
+        assert!(!noise.del_contradicted(200, 200, 0.8, 0.5));
+        assert!(noise.del_contradicted(200, 200, 1.0, 0.5));
+        // Base-resolution < 200 bp uses the 100 bp spread interpolation.
+        assert!(!noise.base_del_contradicted(120, 0.85, 0.5));
+        assert!(noise.base_del_contradicted(120, 0.98, 0.5));
+        assert!(noise.loss_shown(20_000, 5_000, 0.5) && !noise.loss_shown(200, 200, 0.5));
+        assert!(noise.gain_shown(20_000, 5_000, 1.5) && !noise.gain_shown(20_000, 5_000, 1.05));
+    }
+
+    #[test]
+    fn somatic_depth_fraction_is_a_lower_bound() {
+        assert_eq!(depth_test_fraction(10, 10, false), 0.5);
+        let f = depth_test_fraction(10, 40, true);
+        assert!(0.0 < f && f < 0.2, "{f}");
+        assert_eq!(depth_test_fraction(0, 0, true), 0.0);
+        assert!(depth_test_fraction(100, 0, true) <= 0.5);
     }
 
     #[test]
@@ -590,17 +734,18 @@ mod tests {
             somatic: true,
         };
         let mut ev = ContigEvidence::default();
-        // Leftmost pair sits at +3.5 sigma (+400 bp above median) while the remaining pairs span
-        // the same 67.5 kb deletion across [-1 sigma, +2 sigma].
+        // Synthetic coordinates. The leftmost pair sits at +3.5 sigma (+400 bp above the
+        // median) while the remaining pairs span the same 67.5 kb deletion across
+        // [-1 sigma, +2 sigma].
         let pairs = [
-            (78_189_743, 78_257_949, 68_485, 1u64),
-            (78_189_778, 78_257_685, 68_208, 2),
-            (78_189_803, 78_257_685, 68_181, 3),
-            (78_189_855, 78_257_685, 68_113, 4),
-            (78_189_892, 78_257_685, 68_055, 5),
-            (78_189_952, 78_257_685, 67_994, 6),
-            (78_189_960, 78_257_685, 67_980, 7),
-            (78_190_012, 78_257_685, 67_923, 8),
+            (1_000_000, 1_068_206, 68_485, 1u64),
+            (1_000_035, 1_067_942, 68_208, 2),
+            (1_000_060, 1_067_942, 68_181, 3),
+            (1_000_112, 1_067_942, 68_113, 4),
+            (1_000_149, 1_067_942, 68_055, 5),
+            (1_000_209, 1_067_942, 67_994, 6),
+            (1_000_217, 1_067_942, 67_980, 7),
+            (1_000_269, 1_067_942, 67_923, 8),
         ];
         for (left_end, right_start, tlen, frag) in pairs {
             ev.pairs.push(Pair { left_end, right_start, tlen, frag });

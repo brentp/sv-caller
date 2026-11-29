@@ -7,7 +7,7 @@ use std::path::Path;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::aln::{self, AlnReader};
-use crate::call::{self, BndInfo, Call, CallParams, Kind};
+use crate::call::{self, BndInfo, Call, CallOrigin, CallParams, Kind};
 use crate::fasta::Fasta;
 use crate::scan::{self, ContigEvidence, Span, BIN};
 use crate::seq;
@@ -527,31 +527,6 @@ pub fn call_intra(
         {
             continue;
         }
-        // Copy-number and paralogous-repeat guards on large tandem DUPs (>= 500 bp):
-        // - Germline: require modest copy-number elevation (`DR >= 1.18`), matching split-DUPs.
-        // - Somatic pair-only (`SA == 0`): reject paralogous direct-repeat breakends lacking
-        //   copy-number elevation (`dir_sim >= 0.15 && DR < 1.15`) and calls with dropped/flat
-        //   internal depth (`DR < 1.00`, contradicting a duplication at any VAF).
-        let dup_dr = ev.depth_ratio(bp1, bp2);
-        if !p.somatic {
-            if dup_dr.is_some_and(|dr| dr < 1.18) {
-                continue;
-            }
-            if n_sa == 0 {
-                let (dir_sim, _) = call::breakend_kmer_sim(fasta, chrom, bp1, bp2);
-                if dir_sim >= 0.25 && dup_dr.is_none_or(|dr| dr < 1.35) {
-                    continue;
-                }
-            }
-        } else if n_sa == 0 {
-            if dup_dr.is_some_and(|dr| dr < 1.00) {
-                continue;
-            }
-            let (dir_sim, _) = call::breakend_kmer_sim(fasta, chrom, bp1, bp2);
-            if dir_sim >= 0.15 && dup_dr.is_none_or(|dr| dr < 1.15) {
-                continue;
-            }
-        }
         // Skip if already resolved as a PASS INS/DUP by local assembly at the same coordinates.
         let already = existing.iter().any(|e| {
             e.filters.is_empty()
@@ -564,6 +539,7 @@ pub fn call_intra(
         }
         let mut call = Call::new(tid, bp1.max(1), bp2, None, svlen);
         call.kind = Kind::Dup;
+        call.origin = CallOrigin::Rearr;
         call.precise_bp = precise;
         call.pairs = n_pe as u32;
         call.split_reads = sr;
@@ -683,17 +659,9 @@ pub fn call_intra(
         {
             continue;
         }
-        // Paralogous inverted/direct-repeat guard on pair-only inversions (`SA == 0`): two
-        // copies of an inverted repeat (e.g. Alu/LINE/segdup) cause mate mismapping as FF/RR
-        // pairs without genuine split-read junctions. Depth-invariant sequence check.
-        if ic.sa == 0 {
-            let (dir_sim, rc_sim) = call::breakend_kmer_sim(fasta, chrom, ic.bp1, ic.bp2);
-            if rc_sim >= 0.12 || dir_sim >= 0.12 {
-                continue;
-            }
-        }
         let mut call = Call::new(tid, ic.bp1.max(1), ic.bp2, None, svlen);
         call.kind = Kind::Inv;
+        call.origin = CallOrigin::Rearr;
         call.precise_bp = ic.precise;
         call.pairs = ic.pe as u32;
         call.split_reads = ic.sr;
@@ -722,11 +690,6 @@ pub fn call_intra(
             if !(500..=MAX_INTRA_SPAN).contains(&svlen) {
                 continue;
             }
-            // SA-only large DELs (`>= 1 kb`) with zero discordant pairs require clear local depth
-            // drop (< 0.85) so repeat/paralogous SA splits do not emit false deletions.
-            if svlen >= 1_000 && ev.depth_ratio(bp1, bp2).is_some_and(|r| r >= 0.85) {
-                continue;
-            }
             if !breakend_mappable_ok(&ev.depth, low_mq_depth, bp1, med, p.somatic)
                 || !breakend_mappable_ok(&ev.depth, low_mq_depth, bp2, med, p.somatic)
             {
@@ -740,6 +703,7 @@ pub fn call_intra(
             }
             let mut call = Call::new(tid, bp1.max(1), bp2, None, -svlen);
             call.kind = Kind::Del;
+            call.origin = CallOrigin::Rearr;
             call.precise_bp = true;
             call.split_reads = c.sa_frags.len() as u32;
             call.sa_reads = c.sa_frags.len() as u32;
@@ -1009,21 +973,7 @@ pub fn call_bnd(
             let ref2 = scan::spanning_count(&d2.spans, bp2, bp2, p.anchor, &frags);
             let ref_reads = (ref1 + ref2) / 2;
             let (gt, gq, qual) = call::genotype_for(n_tot as u32, ref_reads, p.somatic);
-            let mut filters = Vec::new();
-            if n_tot < eff_min {
-                filters.push("LowSupport");
-            }
-            if gt == (0, 0) {
-                filters.push("RefGenotype");
-            } else if qual < p.min_qual {
-                filters.push("LowQual");
-            }
-            let alt_f = n_tot as f64;
-            if alt_f + f64::from(ref_reads) > 0.0
-                && alt_f / (alt_f + f64::from(ref_reads)) < p.min_allele_fraction
-            {
-                filters.push("LowAlleleFraction");
-            }
+            let filters = crate::filter::bnd_filters(n_tot, ref_reads, gt, qual, eff_min, p);
             if !filters.is_empty() {
                 continue;
             }
@@ -1040,6 +990,7 @@ pub fn call_bnd(
             let make_bnd = |tid: usize, pos: i64, chrom: &str, frags: FxHashSet<u64>, info: BndInfo| {
                 let mut c = Call::new(tid, pos, pos, None, 0);
                 c.kind = Kind::Bnd;
+                c.origin = CallOrigin::Rearr;
                 c.precise_bp = precise;
                 c.pairs = n_pe as u32;
                 c.split_reads = sr;
@@ -1648,10 +1599,10 @@ mod tests {
     #[test]
     fn transitive_shadow_filter_catches_chained_pe_shadows_and_keeps_primaries() {
         let mut cids = FxHashMap::default();
-        cids.insert("1".to_owned(), 0u32);
-        cids.insert("6".to_owned(), 1u32);
-        cids.insert("10".to_owned(), 2u32);
-        cids.insert("15".to_owned(), 3u32);
+        cids.insert("chrA".to_owned(), 0u32);
+        cids.insert("chrB".to_owned(), 1u32);
+        cids.insert("chrC".to_owned(), 2u32);
+        cids.insert("chrD".to_owned(), 3u32);
 
         let mk_bnd = |t1: usize, p1: i64, l1: bool, mc: &str, p2: i64, l2: bool, eid: &str, sa: u32| -> Call {
             let mut c = Call::new(t1, p1, p1, None, 0);
@@ -1670,27 +1621,28 @@ mod tests {
             c
         };
 
+        // Synthetic coordinates throughout.
         let mut by_tid: FxHashMap<usize, Vec<Call>> = FxHashMap::default();
-        // Case 1: BND(1:87337011 T -- 10:36119127 T, sa=9) + DEL(10:33386390..36119060)
-        // shadows PE-only BND(1:87337011 T -- 10:33386464 T, sa=0) across 67 bp segment.
-        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 36_119_127, true, "e_prim", 9));
-        by_tid.entry(2).or_default().push(mk_bnd(2, 36_119_127, true, "1", 87_337_011, true, "e_prim", 9));
-        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 33_386_464, true, "e_shad", 0));
-        by_tid.entry(2).or_default().push(mk_bnd(2, 33_386_464, true, "1", 87_337_011, true, "e_shad", 0));
-        let del10 = Call::new(2, 33_386_390, 36_119_060, None, -2_732_670);
-        by_tid.entry(2).or_default().push(del10);
+        // Case 1: BND(chrA:5000000 -- chrC:4732737, sa=9) + DEL(chrC:2000000..4732670)
+        // shadows PE-only BND(chrA:5000000 -- chrC:2000074, sa=0) across a 74 bp segment.
+        by_tid.entry(0).or_default().push(mk_bnd(0, 5_000_000, true, "chrC", 4_732_737, true, "e_prim", 9));
+        by_tid.entry(2).or_default().push(mk_bnd(2, 4_732_737, true, "chrA", 5_000_000, true, "e_prim", 9));
+        by_tid.entry(0).or_default().push(mk_bnd(0, 5_000_000, true, "chrC", 2_000_074, true, "e_shad", 0));
+        by_tid.entry(2).or_default().push(mk_bnd(2, 2_000_074, true, "chrA", 5_000_000, true, "e_shad", 0));
+        let del_c = Call::new(2, 2_000_000, 4_732_670, None, -2_732_670);
+        by_tid.entry(2).or_default().push(del_c);
 
-        // Case 2: Templated 124 bp chr6 insertion between 15:23712619 and 15:23717165
-        // shadows PE-only DEL(15:23712619..23717165).
-        by_tid.entry(3).or_default().push(mk_bnd(3, 23_712_619, true, "6", 138_774_182, true, "e_t1", 10));
-        by_tid.entry(1).or_default().push(mk_bnd(1, 138_774_182, true, "15", 23_712_619, true, "e_t1", 10));
-        by_tid.entry(3).or_default().push(mk_bnd(3, 23_717_165, false, "6", 138_774_058, false, "e_t2", 10));
-        by_tid.entry(1).or_default().push(mk_bnd(1, 138_774_058, false, "15", 23_717_165, false, "e_t2", 10));
-        let shad_del = Call::new(3, 23_712_619, 23_717_165, None, -4_546);
+        // Case 2: a templated 124 bp chrB insertion between chrD:3000000 and chrD:3004546
+        // shadows PE-only DEL(chrD:3000000..3004546).
+        by_tid.entry(3).or_default().push(mk_bnd(3, 3_000_000, true, "chrB", 1_000_124, true, "e_t1", 10));
+        by_tid.entry(1).or_default().push(mk_bnd(1, 1_000_124, true, "chrD", 3_000_000, true, "e_t1", 10));
+        by_tid.entry(3).or_default().push(mk_bnd(3, 3_004_546, false, "chrB", 1_000_000, false, "e_t2", 10));
+        by_tid.entry(1).or_default().push(mk_bnd(1, 1_000_000, false, "chrD", 3_004_546, false, "e_t2", 10));
+        let shad_del = Call::new(3, 3_000_000, 3_004_546, None, -4_546);
         by_tid.entry(3).or_default().push(shad_del);
 
         // Direct SA-supported BND at same locus must NOT be filtered even if transitively reachable.
-        by_tid.entry(0).or_default().push(mk_bnd(0, 87_337_011, true, "10", 33_386_464, true, "e_dir", 12));
+        by_tid.entry(0).or_default().push(mk_bnd(0, 5_000_000, true, "chrC", 2_000_074, true, "e_dir", 12));
 
         filter_transitive_shadows(&mut by_tid, &cids, 900);
 

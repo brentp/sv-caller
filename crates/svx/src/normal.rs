@@ -224,7 +224,7 @@ pub fn filter_calls_with_normal(
             )));
         }
         Ok(NormSlice {
-            reads: assemble::build_verify_reads(&raw, cfg.mismap),
+            reads: assemble::build_verify_reads(&raw),
             disc_pairs,
             rf_pairs,
             clip_frags,
