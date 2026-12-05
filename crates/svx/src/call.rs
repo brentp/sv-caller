@@ -530,15 +530,62 @@ impl DepthNoise {
         self.contradicted(len, flank, ratio, 1.0 + frac)
     }
 
+    /// Depth below that of the flanks by at least `sigmas` standard deviations.
+    pub fn loss_shown_sigma(&self, len: i64, flank: i64, ratio: f64, sigmas: f64) -> bool {
+        self.spread(len, flank).is_some_and(|s| ratio <= 1.0 - sigmas * s)
+    }
+
     /// Depth clearly below that of the flanks: a copy loss the noise does not explain.
     pub fn loss_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
-        self.spread(len, flank).is_some_and(|s| ratio <= 1.0 - DEPTH_SIGMAS * s)
+        self.loss_shown_sigma(len, flank, ratio, DEPTH_SIGMAS)
+    }
+
+    /// Depth above that of the flanks by at least `sigmas` standard deviations.
+    pub fn gain_shown_sigma(&self, len: i64, flank: i64, ratio: f64, sigmas: f64) -> bool {
+        self.spread(len, flank).is_some_and(|s| ratio >= 1.0 + sigmas * s)
     }
 
     /// Depth clearly above that of the flanks: a copy gain the noise does not explain.
     pub fn gain_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
-        self.spread(len, flank).is_some_and(|s| ratio >= 1.0 + DEPTH_SIGMAS * s)
+        self.gain_shown_sigma(len, flank, ratio, DEPTH_SIGMAS)
     }
+}
+
+/// True if either breakend sits within an assembly `N`-gap (`>= 10` `N`s in ±150 bp) or if a
+/// `>= 1 kb` span crosses a substantial interior `N`-gap (e.g., a centromere or scaffold gap).
+pub fn spans_n_gap(fasta: &Fasta, contig: &str, start: i64, end: i64) -> bool {
+    let has_bp_n = |bp: i64| {
+        let s = fasta.fetch(contig, (bp - 150).max(0), bp + 150);
+        s.iter().filter(|&&b| b == b'N' || b == b'n').count() >= 10
+    };
+    if has_bp_n(start) || has_bp_n(end) {
+        return true;
+    }
+    let span = end - start;
+    if span < 1_000 {
+        return false;
+    }
+    // Sample up to 32 interior 500-bp windows (O(1) I/O even on multi-Mb spans).
+    let win = 500i64.min(span);
+    let samples = ((span / win) as usize).clamp(1, 32);
+    let step = if samples == 1 {
+        0
+    } else {
+        (span - win) / (samples as i64 - 1)
+    };
+    let mut n_bases = 0usize;
+    let mut tot_bases = 0usize;
+    for i in 0..samples {
+        let lo = start + (i as i64) * step;
+        let s = fasta.fetch(contig, lo, (lo + win).min(end));
+        let n_here = s.iter().filter(|&&b| b == b'N' || b == b'n').count();
+        if n_here >= 250 {
+            return true;
+        }
+        n_bases += n_here;
+        tot_bases += s.len();
+    }
+    tot_bases > 0 && n_bases * 10 >= tot_bases
 }
 
 /// Flank length `ContigEvidence::depth_ratio` uses for an event of `len` bp.

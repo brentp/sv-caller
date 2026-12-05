@@ -1102,16 +1102,26 @@ pub fn stitch_overhangs(
 ) -> Vec<CandidateEvent> {
     let stitch_cov = if somatic { 1.8f32 } else { 2.5f32 };
     let oh_cov = if somatic { 1.8f32 } else { 2.2f32 };
-    let rights: Vec<(usize, &Overhang)> = overhangs
+    let mut rights: Vec<(usize, &Overhang)> = overhangs
         .iter()
         .enumerate()
         .filter(|&(i, o)| !consumed[i] && o.right && o.cov >= stitch_cov)
         .collect();
-    let lefts: Vec<(usize, &Overhang)> = overhangs
+    let mut lefts: Vec<(usize, &Overhang)> = overhangs
         .iter()
         .enumerate()
         .filter(|&(i, o)| !consumed[i] && !o.right && o.cov >= stitch_cov)
         .collect();
+    for ho in hub_overhangs {
+        if ho.cov < stitch_cov || ho.seq.len() < 25 {
+            continue;
+        }
+        if ho.right {
+            rights.push((usize::MAX, ho));
+        } else {
+            lefts.push((usize::MAX, ho));
+        }
+    }
     let mut out = Vec::new();
     let mut used_r = vec![false; rights.len()];
     let mut used_l = vec![false; lefts.len()];
@@ -1125,7 +1135,7 @@ pub fn stitch_overhangs(
                 continue;
             }
             let diff = l.brk - r.brk;
-            if !(-30..=40).contains(&diff) {
+            if !(-65..=65).contains(&diff) {
                 continue;
             }
             let max_o = r.seq.len().min(l.seq.len()).saturating_sub(1);
@@ -1182,11 +1192,13 @@ pub fn stitch_overhangs(
                             dup_span: None,
                             oh_pair: None,
                         });
+                    } else {
+                        // Mark sub-40bp small-indel stitches used so they never fall through
+                        // into unknown-length <INS>; >=40bp stitches keep the OhPair fallback
+                        // (suppressed downstream whenever the resolved INS passes).
+                        used_r[ri] = true;
+                        used_l[li] = true;
                     }
-                    // Always mark stitched pairs used (even if svlen < 40) so a resolved
-                    // sub-40bp small indel never falls through into unknown-length <INS>.
-                    used_r[ri] = true;
-                    used_l[li] = true;
                     break;
                 }
             }
@@ -1343,6 +1355,249 @@ pub fn stitch_overhangs(
     out
 }
 
+/// Try to resolve an unknown-length `OhPair` insertion purely from local tile reads already in
+/// RAM (no remote-mate I/O) by running a bounded acyclic multi-k (`k = 31, 45, 61`) path search
+/// from the right overhang to a unique k-mer in the left overhang/flank.
+///
+/// Stops at the smallest `k` that cleanly resolves 1 or 2 acyclic paths (supporting heterozygous
+/// and compound-heterozygous 50–400 bp insertions) without hitting loops or search-budget
+/// ambiguity. Emitted candidates go through full `verify_local_cluster` verification while the
+/// caller retains the `OhPair` `<INS>` fallback.
+pub fn resolve_oh_pair_locally(
+    ohp: &OhPair,
+    reads: &[crate::assemble::AsmRead],
+    local_ref: &[u8],
+    ref_start: i64,
+) -> Vec<CandidateEvent> {
+    const KS: [usize; 3] = [31, 45, 61];
+    const MAX_EXT: usize = 450;
+    const MAX_STATES: usize = 2_000;
+    const MAX_PATHS: usize = 2;
+
+    let oh_min = ohp.r_brk.min(ohp.l_brk);
+    let oh_max = ohp.r_brk.max(ohp.l_brk);
+    if oh_max - oh_min > 800 {
+        return Vec::new();
+    }
+    let lo = oh_min - 650;
+    let hi = oh_max + 650;
+    let locus_reads: Vec<&[u8]> = reads
+        .iter()
+        .filter(|r| r.ref_end >= lo && r.pos <= hi && r.seq.len() > KS[0])
+        .map(|r| r.seq.as_slice())
+        .collect();
+    if locus_reads.len() < 4 {
+        return Vec::new();
+    }
+
+    let mut r_full = ohp.r_flank.clone();
+    r_full.extend_from_slice(&ohp.r_seq);
+    let mut target = ohp.l_seq.clone();
+    target.extend_from_slice(&ohp.l_flank);
+    let l_len = ohp.l_seq.len();
+
+    let enc = |w: &[u8]| -> Option<u128> {
+        let mut v = 0u128;
+        for &b in w {
+            v = (v << 2) | u128::from(seq::base_to_2bit(b)?);
+        }
+        Some(v)
+    };
+
+    for &k in &KS {
+        let mask: u128 = if k == 64 { u128::MAX } else { (1u128 << (2 * k)) - 1 };
+        let seed_start = ohp.r_flank.len().saturating_sub(k);
+        let s0 = r_full[seed_start..].to_vec();
+        let seed_len = ohp.r_flank.len() - seed_start;
+        if s0.len() < k || target.len() < k {
+            continue;
+        }
+        // Index target k-mers unique in `l_seq + l_flank` and absent from `local_ref`
+        // (preventing short-circuit joins onto repeat copies inside tandem repeats).
+        let mut ref_kmers: FxHashSet<u128> = FxHashSet::default();
+        if local_ref.len() >= k {
+            let mut cur = 0u128;
+            let mut valid = 0usize;
+            for &b in local_ref {
+                let Some(v) = seq::base_to_2bit(b) else {
+                    valid = 0;
+                    cur = 0;
+                    continue;
+                };
+                cur = ((cur << 2) & mask) | u128::from(v);
+                if valid + 1 >= k {
+                    valid = k;
+                    ref_kmers.insert(cur);
+                } else {
+                    valid += 1;
+                }
+            }
+        }
+        let mut t_idx: FxHashMap<u128, usize> = FxHashMap::default();
+        for i in 0..=target.len() - k {
+            if let Some(km) = enc(&target[i..i + k])
+                && !ref_kmers.contains(&km)
+            {
+                t_idx.entry(km).and_modify(|p| *p = usize::MAX).or_insert(i);
+            }
+        }
+
+        // Build k-mer -> next-base counts from local reads plus both assembled overhangs.
+        let mut next: FxHashMap<u128, [u16; 4]> = FxHashMap::default();
+        let mut add_seq = |s: &[u8], weight: u16| {
+            if s.len() <= k {
+                return;
+            }
+            let mut cur = 0u128;
+            let mut valid = 0usize;
+            for i in 0..s.len() {
+                let Some(b) = seq::base_to_2bit(s[i]) else {
+                    valid = 0;
+                    cur = 0;
+                    continue;
+                };
+                if valid == k {
+                    let e = next.entry(cur).or_insert([0; 4]);
+                    e[b as usize] = e[b as usize].saturating_add(weight);
+                    cur = ((cur << 2) & mask) | u128::from(b);
+                } else {
+                    cur = ((cur << 2) & mask) | u128::from(b);
+                    valid += 1;
+                }
+            }
+        };
+        for &rs in &locus_reads {
+            add_seq(rs, 1);
+        }
+        // Give both overhangs support 2 so their junctions are always traversable.
+        add_seq(&r_full, 2);
+        add_seq(&target, 2);
+
+        let Some(init_km) = enc(&s0[s0.len() - k..]) else {
+            continue;
+        };
+        let mut init_seen: FxHashSet<u128> = FxHashSet::default();
+        for i in 0..=s0.len() - k {
+            if let Some(km) = enc(&s0[i..i + k]) {
+                init_seen.insert(km);
+            }
+        }
+        let mut stack: Vec<(Vec<u8>, u128, FxHashSet<u128>)> = vec![(s0, init_km, init_seen)];
+        let mut resolved: Vec<CandidateEvent> = Vec::new();
+        let mut ambiguous = false;
+        let mut hit_cycle = false;
+        let mut states = 0usize;
+
+        while let Some((mut s, mut km, mut seen)) = stack.pop() {
+            loop {
+                states += 1;
+                if states > MAX_STATES {
+                    ambiguous = true;
+                    break;
+                }
+                if s.len() - seed_len > MAX_EXT {
+                    break;
+                }
+                if s.len() - seed_len >= k
+                    && let Some(&t) = t_idx.get(&km)
+                    && t != usize::MAX
+                {
+                    let body = &s[seed_len..];
+                    let x_opt: Option<Vec<u8>> = if t <= l_len {
+                        let mut x = body[..body.len() - k].to_vec();
+                        x.extend_from_slice(&target[t..l_len]);
+                        Some(x)
+                    } else {
+                        let cut = (body.len() as i64) - (k as i64) - ((t - l_len) as i64);
+                        (cut >= 0).then(|| body[..cut as usize].to_vec())
+                    };
+                    if let Some(x) = x_opt {
+                        let (start, end, ins) = if ohp.l_brk >= ohp.r_brk {
+                            (ohp.r_brk, ohp.l_brk, x)
+                        } else {
+                            let a = (ohp.l_brk - ref_start).max(0) as usize;
+                            let b = ((ohp.r_brk - ref_start).max(0) as usize).min(local_ref.len());
+                            let mut ins = local_ref[a.min(b)..b].to_vec();
+                            ins.extend_from_slice(&x);
+                            (ohp.l_brk, ohp.l_brk, ins)
+                        };
+                        let svlen = ins.len() as i64 - (end - start);
+                        if svlen >= 40
+                            && !resolved
+                                .iter()
+                                .any(|c| c.start == start && c.end == end && c.alt.as_ref() == Some(&ins))
+                        {
+                            if resolved.len() >= MAX_PATHS {
+                                ambiguous = true;
+                            } else {
+                                resolved.push(CandidateEvent {
+                                    start,
+                                    end,
+                                    alt: Some(ins),
+                                    svlen,
+                                    from_join: true,
+                                    dup_span: None,
+                                    oh_pair: None,
+                                });
+                            }
+                        }
+                    }
+                    break;
+                }
+                let Some(c) = next.get(&km) else {
+                    break;
+                };
+                let mut branches: Vec<(usize, u16)> = (0..4)
+                    .filter(|&b| c[b] >= 2)
+                    .map(|b| (b, c[b]))
+                    .collect();
+                if branches.is_empty() {
+                    break;
+                }
+                branches.sort_by_key(|&(_, cnt)| std::cmp::Reverse(cnt));
+                let top_cnt = branches[0].1;
+                // Keep only genuinely competitive branches (at least 25% of top support).
+                branches.retain(|&(_, cnt)| u32::from(cnt) * 4 >= u32::from(top_cnt));
+                if branches.len() > 2 {
+                    ambiguous = true;
+                    break;
+                }
+                let mut pushed_first = None;
+                for &(b, _) in &branches {
+                    let nkm = ((km << 2) & mask) | (b as u128);
+                    if seen.contains(&nkm) {
+                        hit_cycle = true;
+                        continue;
+                    }
+                    if pushed_first.is_none() {
+                        pushed_first = Some((b, nkm));
+                    } else {
+                        let mut alt_s = s.clone();
+                        alt_s.push(b"ACGT"[b]);
+                        let mut alt_seen = seen.clone();
+                        alt_seen.insert(nkm);
+                        stack.push((alt_s, nkm, alt_seen));
+                    }
+                }
+                let Some((b, nkm)) = pushed_first else {
+                    break;
+                };
+                s.push(b"ACGT"[b]);
+                seen.insert(nkm);
+                km = nkm;
+            }
+            if ambiguous {
+                break;
+            }
+        }
+
+        if !resolved.is_empty() && !ambiguous && !hit_cycle {
+            return resolved;
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,5 +1667,52 @@ mod tests {
 
         // 6. Rejects ambiguous 2-copy repeat unitig.
         assert_eq!(place_unitig_on_ref(&rep, &reference, &idx), None);
+    }
+
+    #[test]
+    fn resolve_oh_pair_locally_bridges_220bp_insertion_from_local_reads() {
+        let reference = pseudo_ref(2_000, 0x1111_2222);
+        let ins = pseudo_ref(220, 0x3333_4444);
+        let brk = 1_000usize;
+        let mut alt_hap = Vec::new();
+        alt_hap.extend_from_slice(&reference[..brk]);
+        alt_hap.extend_from_slice(&ins);
+        alt_hap.extend_from_slice(&reference[brk..]);
+
+        let ohp = OhPair {
+            r_brk: brk as i64,
+            l_brk: brk as i64,
+            r_seq: ins[..60].to_vec(),
+            l_seq: ins[ins.len() - 60..].to_vec(),
+            r_flank: reference[brk - 120..brk].to_vec(),
+            l_flank: reference[brk..brk + 120].to_vec(),
+        };
+        let mut reads = Vec::new();
+        let mut frag = 1u64;
+        for step in (brk - 100..brk + ins.len() - 40).step_by(12) {
+            for _ in 0..2 {
+                let s = alt_hap[step..step + 150].to_vec();
+                reads.push(crate::assemble::AsmRead {
+                    frag,
+                    qual: vec![35; s.len()],
+                    seq: s,
+                    pos: brk as i64 - 50,
+                    ref_end: brk as i64 + 50,
+                    mapq: 60,
+                    eff_mapq: 60,
+                    bwa_clean_nm: 255,
+                    has_sv_clip: true,
+                    has_cigar_del: false,
+                    tlen: 400,
+                });
+                frag += 1;
+            }
+        }
+        let got = resolve_oh_pair_locally(&ohp, &reads, &reference, 0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].start, brk as i64);
+        assert_eq!(got[0].end, brk as i64);
+        assert_eq!(got[0].svlen, 220);
+        assert_eq!(got[0].alt.as_deref(), Some(ins.as_slice()));
     }
 }

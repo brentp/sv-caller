@@ -151,3 +151,17 @@
   - **`FlatDepth` below `100 bp` (`60–99 bp` `1/1`) and `low_d / tot_d > 0.60` on germline `IMPRECISE DEL`**: dropped 3 blind TPs (`chr21:32771881 -68`, `chr21:45108716 -64` due to flank-read bleed across `<100 bp` holes; `chr18:78613663` subtelomeric low-MAPQ `PE=8` DEL) — tightened to `>= 100 bp` and `PE > 3× med || tot_d > 3.5× med`.
 - **Final overlap vs Manta (`n = 3,775`)**: Strict **`svx`-only `421`** vs **Manta-only `85`** (`4.95×` ratio); Location-aware **`svx`-only `659`** vs **Manta-only `86`** (`7.66×` ratio).
 
+## S1+S3+S2, G4 (reverted), and G2 local `<INS>` resolution on `sv-harness` (`bc7fdd2`), 2026-12-04
+
+Baseline `sv-harness` (`bc7fdd2`, SHA256 `a805e8e8…`, 10 bp location window):
+- Dev CRAM (`chr19+20`, n=1,790): strict `461 / 34` (R=25.75%, P=93.13%), loc `658 / 29` (R=36.76%, P=95.78%), Manta-only strict `37`.
+- Blind CRAM (`chr18+21+22`, n=1,985, aggregates only): strict `506 / 50` (R=25.49%, P=91.01%), loc `716 / 42` (R=36.07%, P=94.46%), Manta-only strict `51`.
+
+- **G4 (tried & reverted)**: Excluding losing `>= min_len` SV haplotypes from `non_carriers`, adding TR `repeat_extent` spanning, and scoring merged super-reads in `verify_local_cluster` (`03f89dcb…`) yielded dev CRAM strict `465 / 40` (`+4 TP / +6 FP`, P `93.1% → 91.6%`) and lost 1 `somatic100x` TP (`72 → 71`) because competing SV haplotypes in `non_carriers` guard against wrong-length TR alleles stealing reads. Reverted cleanly.
+- **S1+S3+S2 + G2 kept (`4575a12c…`)** (tumor-only precision filters + local-only `stitch_overhangs` `hub_overhangs` + bounded acyclic `k=31/45/61` `resolve_oh_pair_locally`, zero cross-contig I/O):
+  - **Dev CRAM (`chr19+20`)**: strict **`466 / 35`** (`+5 TP, +1 FP`, 0 TPs lost; Manta-only `37 → 34`), loc **`660 / 29`** (`+2 TP, 0 FP`).
+  - **Blind CRAM (`chr18+21+22`, aggregates only)**: strict **`514 / 50`** (`+8 TP, 0 FP`, P `91.01% → 91.13%`; Manta-only `51 → 48`), loc `712 / 42`; wall `186.5s → 184.4s`, max RSS `1,779 → 1,769 MB` (zero overhead).
+  - **Combined CRAM (`chr18–22`, n=3,775)**: strict **`980 / 85`** (`+13 TP, +1 FP`, P `92.02%`; Manta-only `88 → 82`).
+  - **NovaSeq BAM (`chr18–22`, n=3,775)**: Dev strict `509/49 → 508/51`, loc `767/41 → 769/42`; Blind (aggregates only) strict **`554/70 → 559/71`** (`+5 TP, +1 FP`), loc **`806/57 → 816/56`** (`+10 TP, -1 FP`); Combined strict `1,063/119 → 1,067/122` (`+4 TP, +3 FP`), loc **`1,573/98 → 1,585/98`** (`+12 TP, 0 FP`).
+  - **Somatic**: see Section 12 of `docs/somatic-benchmark.md` (`COLO829T` `19+20` Loc FP `305 → 220` [−85 FPs], Loc P `72.8% → 78.8%`, Strict P `49.7% → 54.6%`, Strict R `45.7% → 46.3%`; `COLO829` T/N `60/62 0 FP`, `somatic100x` `72/90` strict / `74/90` loc `0 FP`, null splits `4 / 2 PASS`).
+

@@ -315,3 +315,62 @@ To resolve unknown-length `<INS>` calls (`OhPair`) to exact sequence/length with
 
 - **`MEI_OhPair` & stitching on COLO829**: `27/27 (100.0%)` Loc-aware and `25/27 (92.6%)` Strict precision on `MEI_OhPair`; `Assem_gap` grew `194 -> 200` (`190/200 = 95.0%` Loc-aware, `+2` Strict TPs, `0` lost TPs across both Strict and Loc-aware).
 - **Tumor-normal somatic regression checks**: COLO829 5.70 Mb panel **`60/62 (96.8%), 0 FP (100.0% P, 98.4% F1)`**; `somatic100x` T/N **`74/90 (82.2%), 0 FP (100.0% P)`** (`21.6s`).
+
+## 11. Tumor-only re-score on one scorer (`v31`, `v32`, `v34`, Manta), 2026-11-29
+
+The script behind sections 7–10 was not kept, and their truth counts differ (980, 977, 999 events),
+so earlier rows are not comparable with each other. `scripts/eval-colo829-tumoronly.py` now fixes
+the method: recall on pbsv DEL/INS ≥ 50 bp (PASS, non-reference in tumor or normal) with a Sniffles
+call (tumor or normal) of the same type within 500 bp (1,049 events: 449 DEL, 600 INS); precision
+against the union of pbsv, both Sniffles sets and the somatic truth set (≥ 30 bp); one-to-one
+matching for recall; strict also needs sizes within 0.7. Saved `v31`/`v32` VCFs and Manta's
+`tumorSV.vcf.gz` were re-scored; `v34` (`0f1a25ee…`) was run with `--somatic`, tumor only, on
+`COLO829T_dedup.realigned.bam` chr19 and chr20.
+
+| Caller | Scope | Calls | Strict P | Strict R | Loc P | Loc R | Loc FP |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `svx v31` | DEL+INS | 1,129 | 48.4% | 44.7% | 72.0% | 64.1% | 316 |
+| `svx v32` | DEL+INS | 1,131 | 48.5% | 44.9% | 72.0% | 64.2% | 317 |
+| **`svx v34`** | **DEL+INS** | **1,123** | **50.2%** | **46.2%** | **72.8%** | **64.4%** | **305** |
+| Manta 1.6.0 `--tumorBam` | DEL+INS | 852 | 48.8% | 32.1% | 57.7% | 37.4% | 360 |
+| `svx v32` | DEL | 472 | 69.1% | 65.0% | 73.1% | 67.7% | 127 |
+| `svx v34` | DEL | 497 | 66.6% | 66.1% | 71.4% | 68.8% | 142 |
+| `svx v32` | INS | 659 | 33.8% | 29.8% | 71.2% | 61.5% | 190 |
+| `svx v34` | INS | 626 | 37.2% | 31.3% | 74.0% | 61.2% | 163 |
+
+`v32 → v34`: insertions improve (strict P +3.4 pp, R +1.5 pp; 27 fewer location FPs); deletions gain
+recall (+1.1 pp) but add 15 location FPs. Overall F1 rises 46.6% → 48.1% strict and 67.8% → 68.4%
+location-aware.
+
+Runtime: `v32` took 777 s (chr19) and 1,013 s (chr20). `v34` calling itself is now about 320 s and
+380 s, but its mate-recruitment phase adds 558 s and 607 s for only 4 and 2 fills (409 and 390 sites,
+about 2,000 region queries each), and peak RSS reaches 4.7–5.3 GB. At 87–125× in a BAM, the 20 kb
+query windows chosen for CRAM containers decode thousands of reads per query. BAM input needs
+narrow per-mate queries, or recruitment needs a depth-aware cap.
+
+## 12. Tumor-only precision (S1+S3+S2) & local `<INS>` resolution (G2) on `sv-harness` (`bc7fdd2`), 2026-12-04
+
+Baseline `sv-harness` (`bc7fdd2`, binary SHA256 `a805e8e8…`) vs final binary `4575a12c…`:
+
+- **S1 + S3 (DEL/DUP precision)**:
+  - Fixed `OverBridgedDel` (`filter.rs`) to compare `bridge` against un-inflated `gap_reads` (not `PE`-inflated `frags`) and fire for `PE < 4` (`b > 2*gap_reads` unconditionally, or `b > 1.5*gap_reads && !loss_shown`).
+  - Added unpaired `>= 500 bp` assembled `DEL` guard (`PE == 0 && !loss_shown`).
+  - Calibrated somatic `del_collapse_suspect` (`verify.rs`): `alt_tlens` cap `2000 + del_len`, `insert_sigma`-aware `tlen_unshifted` (`<= -200 bp`), indel-tolerant 11-mer `seq_kmer_sim >= 0.30` on one-sided HQ `dr_hom`, and `DEL_COLLAPSE_MIN_PAIRS` `2 -> 4`.
+  - Required 2σ positive depth gain (`gain_shown_sigma(..., 2.0)`) on somatic `PE`-only `Rearr DUP` + unconditional `DupParalog` at `dir_sim >= 0.25` + intra-`rearr` imprecise `DUP` dedup under precise SA-`DUP` (`rearr.rs`).
+  - Required 2σ depth loss (`loss_shown_sigma(..., 2.0)`) and assembly `N`-gap rejection (`call::spans_n_gap`) on `PairOnly DEL >= 1 kb`.
+- **S2 (Tumor-only `<INS>` precision)**:
+  - Added somatic VAF-invariant collapsed-paralog effective copy-depth guard on non-MEI `OhPair` (`(REFR + 0.5*SUP) >= 0.90*med` when `AF < 0.50`), TR somatic `OhPair` AF floor (`0.20` inside TR, `0.10` outside TR), `DiscMateIns` independent-PE check (`ovl/PE < 0.65`), and wired consensus `small_indels` background haplotypes into `verify_oh_pair`.
+- **G2 (Local-only `<INS>` resolution, zero cross-contig I/O)**:
+  - Included `hub_overhangs` in `stitch_overhangs` (`diff` `-65..=65`, keeping `OhPair` fallback for `>= 40 bp` stitches) and added `resolve_oh_pair_locally` (bounded acyclic `k=31/45/61` local path search over in-RAM tile reads with non-reference target k-mer guard).
+
+| Caller (`COLO829T` `19+20`, n=1,049) | Scope | Calls | Strict P | Strict R | Strict F1 | Loc P | Loc R | Loc F1 | Loc FP |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sv-harness` (`a805e8e8`) | DEL+INS | 1,123 | 49.7% | 45.7% | 47.6% | 72.8% | 64.4% | 68.4% | 305 |
+| **`sv-harness` + S1+S3+S2+G2 (`4575a12c`)** | **DEL+INS** | **1,039** | **54.6%** | **46.3%** | **50.1%** | **78.8%** | **64.5%** | **71.0%** | **220** |
+| `sv-harness` (`a805e8e8`) | DEL | 497 | 66.6% | 66.1% | 66.4% | 71.4% | 68.8% | 70.1% | 142 |
+| **`4575a12c`** | **DEL** | **454** | **72.7%** | **65.9%** | **69.1%** | **78.0%** | **68.6%** | **73.0%** | **100** |
+| `sv-harness` (`a805e8e8`) | INS | 626 | 36.3% | 30.3% | 33.0% | 74.0% | 61.2% | 67.0% | 163 |
+| **`4575a12c`** | **INS** | **585** | **40.5%** | **31.7%** | **35.5%** | **79.5%** | **61.5%** | **69.3%** | **120** |
+
+- **Somatic T/N & null splits (unchanged)**: COLO829 T/N panel **`60/62 (96.8% R), 0 FP (100.0% P, 98.4% F1)`** (vs GRIDSS `58/62`); `somatic100x` T+100×N and T+30×N **`72/90` strict / `74/90` loc, `0 FP`**; HG002 null splits **`4 PASS` (`chr19`) / `2 PASS` (`chr20`)**.
+- **Runtime & RSS (SSD)**: `COLO829T` `19` `288.6s → 311.7s` (`4.46 → 4.41 GB` RSS), `20` `354.3s → 374.3s` (`5.09 → 5.08 GB` RSS).

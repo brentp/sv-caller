@@ -60,7 +60,9 @@ const MIN_QUAL_FOR_LOW_GQ: f64 = 30.0;
 const BRIDGE_RELAX_MIN_SUPPORT: usize = 4;
 /// Minimum assembled DEL length (bp) for the over-bridged repeat-shift check (`bridge > 2 * alt`).
 const OVER_BRIDGED_DEL_MIN_LEN: i64 = 250;
-/// Minimum TR DEL/DUP length (bp) requiring discordant-pair support.
+/// Minimum assembled DEL length (bp) requiring discordant-pair or depth-loss confirmation.
+const UNPAIRED_DEL_MIN_LEN: i64 = 500;
+/// Minimum TR DUP length (bp) requiring discordant-pair support.
 const UNPAIRED_TR_SV_MIN_LEN: i64 = 1_500;
 /// Minimum `min(alt.len(), ref_len)` (bp) in a tandem repeat flagged as `TrComplexSub`.
 const TR_COMPLEX_SUB_MIN_LEN: usize = 40;
@@ -74,12 +76,17 @@ const LOW_MQ_DEPTH_MIN_MEDIAN: f64 = 4.0;
 const LOW_MQ_TOTAL_DEPTH_FACTOR: f64 = 3.5;
 const LOW_MQ_FRAC_LIMIT: f64 = 0.60;
 const PAIR_DEL_PE_DEPTH_FACTOR: f64 = 3.0;
-/// Minimum AF for somatic non-MEI `OhPair` insertions.
+/// Minimum AF for somatic non-MEI `OhPair` insertions (non-TR and TR).
 const SOMATIC_OH_MIN_AF: f64 = 0.10;
+const SOMATIC_TR_OH_MIN_AF: f64 = 0.20;
+/// VAF-invariant effective copy-depth ceiling `(REFR + 0.5*SUP) / med` for low/moderate-AF
+/// (`< 0.50`) non-MEI `OhPair` insertions, catching collapsed 2x paralogs.
+const OH_PARALOG_EFF_DEPTH_FACTOR: f64 = 0.90;
+const OH_PARALOG_MAX_AF: f64 = 0.50;
 /// Minimum length (bp) for large DEL depth-loss `LowGq` exemption and SA-DEL / pair-DEL checks.
 const LARGE_DEL_MIN_LEN: i64 = 1_000;
 /// Minimum discordant-pair support to override somatic `DelCollapse`.
-const DEL_COLLAPSE_MIN_PAIRS: u32 = 2;
+const DEL_COLLAPSE_MIN_PAIRS: u32 = 4;
 /// Inward discordant/unmapped mate anchor depth fraction and search radius for `Mei` calls.
 const MEI_PE_DEPTH_FRAC: f64 = 0.06;
 const MEI_PE_WINDOW: i64 = 500;
@@ -251,17 +258,24 @@ fn apply_single_call_filters(
         if c.flank_hom_one_sided {
             push_unique(&mut c.filters, FLT_FLANK_HOMOLOGY);
         }
+        let alt_gap = if c.gap_reads > 0 { c.gap_reads } else { c.frags.len() as u32 };
         if c.kind == Kind::Del
             && -c.svlen >= OVER_BRIDGED_DEL_MIN_LEN
-            && c.pairs == 0
-            && c.bridge.is_some_and(|b| b > 2 * c.frags.len() as u32)
+            && c.pairs < DEL_PE_RESCUE_MIN_PAIRS
+            && c.bridge.is_some_and(|b| {
+                b > 2 * alt_gap || (!loss_shown && 2 * b > 3 * alt_gap)
+            })
         {
             push_unique(&mut c.filters, FLT_OVER_BRIDGED_DEL);
         }
-        if matches!(c.kind, Kind::Del | Kind::Dup)
+        if (matches!(c.kind, Kind::Del | Kind::Dup)
             && c.tr
             && abs_len >= UNPAIRED_TR_SV_MIN_LEN
-            && c.pairs == 0
+            && c.pairs == 0)
+            || (c.kind == Kind::Del
+                && -c.svlen >= UNPAIRED_DEL_MIN_LEN
+                && c.pairs == 0
+                && !loss_shown)
         {
             push_unique(&mut c.filters, FLT_UNPAIRED_TR_SV);
         }
@@ -287,8 +301,11 @@ fn apply_single_call_filters(
         }
     }
 
-    if p.somatic && c.origin == CallOrigin::OhPair && c.family.is_none() && af < SOMATIC_OH_MIN_AF {
-        push_unique(&mut c.filters, FLT_LOW_OH_AF);
+    if p.somatic && c.origin == CallOrigin::OhPair && c.family.is_none() {
+        let min_oh_af = if c.tr { SOMATIC_TR_OH_MIN_AF } else { SOMATIC_OH_MIN_AF };
+        if af < min_oh_af {
+            push_unique(&mut c.filters, FLT_LOW_OH_AF);
+        }
     }
 
     // 4. Breakend coverage / mappability (`MaxDepth`, `LowMqMaxDepth`).
@@ -311,8 +328,15 @@ fn apply_single_call_filters(
             let mq20_d = seq::mean_depth(&ev.depth, c.start - BIN, c.start + BIN);
             let low_d = seq::mean_depth(ctx.low_mq_depth, c.start - BIN, c.start + BIN);
             let tot_d = mq20_d + low_d;
+            let oh_paralog_depth = p.somatic
+                && c.origin == CallOrigin::OhPair
+                && c.family.is_none()
+                && af < OH_PARALOG_MAX_AF
+                && (f64::from(c.ref_reads) + 0.5 * c.frags.len() as f64)
+                    >= OH_PARALOG_EFF_DEPTH_FACTOR * med;
             if tot_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
                 || (tot_d > 0.0 && low_d / tot_d > LOW_MQ_FRAC_LIMIT)
+                || oh_paralog_depth
             {
                 push_unique(&mut c.filters, FLT_LOW_MQ_MAX_DEPTH);
             }
@@ -368,6 +392,12 @@ fn apply_single_call_filters(
                     push_unique(&mut c.filters, FLT_PAIR_DEL_NO_LOSS);
                 }
             } else {
+                if call::spans_n_gap(ctx.fasta, ctx.chrom, c.start, c.end)
+                    || c.depth_ratio
+                        .is_some_and(|r| !noise.loss_shown_sigma(abs_len, fl, r, 2.0))
+                {
+                    push_unique(&mut c.filters, FLT_PAIR_DEL_NO_LOSS);
+                }
                 let (dir_sim, _) = call::breakend_kmer_sim(ctx.fasta, ctx.chrom, c.start, c.end);
                 if dir_sim >= PARALOG_PAIR_DEL_DIR_SIM && !loss_shown {
                     push_unique(&mut c.filters, FLT_PAIR_DEL_PARALOG);
@@ -429,15 +459,15 @@ fn apply_single_call_filters(
                 }
             }
         } else if c.sa_reads == 0 {
-            if !gain_shown
-                && c.depth_ratio.is_some_and(|dr| {
-                    noise.loss_shown(abs_len, fl, dr) || noise.dup_contradicted(abs_len, fl, dr, frac)
-                })
+            if c.depth_ratio
+                .is_some_and(|dr| !noise.gain_shown_sigma(abs_len, fl, dr, 2.0))
             {
                 push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
             }
             let (dir_sim, _) = call::breakend_kmer_sim(ctx.fasta, ctx.chrom, c.start, c.end);
-            if dir_sim >= PARALOG_SOMATIC_DUP_DIR_SIM && !gain_shown {
+            if dir_sim >= PARALOG_GERMLINE_DUP_DIR_SIM
+                || (dir_sim >= PARALOG_SOMATIC_DUP_DIR_SIM && !gain_shown)
+            {
                 push_unique(&mut c.filters, FLT_DUP_PARALOG);
             }
         }
@@ -816,14 +846,33 @@ mod tests {
         let mut c_oh = mk_call(CallOrigin::OhPair, Kind::Ins, 4_000, 4_000, 0, 5);
         c_oh.alt = None;
         c_oh.joined = true;
-        c_oh.ref_reads = 95; // 5% AF < 10% SOMATIC_OH_MIN_AF
+        c_oh.ref_reads = 65; // 7.1% AF < 10% SOMATIC_OH_MIN_AF, below 0.90x paralog depth
 
-        let mut calls = vec![c_col, c_oh];
+        let mut c_oh_tr = mk_call(CallOrigin::OhPair, Kind::Ins, 4_500, 4_500, 0, 10);
+        c_oh_tr.alt = None;
+        c_oh_tr.joined = true;
+        c_oh_tr.tr = true;
+        c_oh_tr.ref_reads = 55; // 15.4% AF: >= 10% non-TR but < 20% SOMATIC_TR_OH_MIN_AF
+
+        let mut c_oh_paralog = mk_call(CallOrigin::OhPair, Kind::Ins, 5_000, 5_000, 0, 20);
+        c_oh_paralog.alt = None;
+        c_oh_paralog.joined = true;
+        c_oh_paralog.ref_reads = 85; // 19% AF >= 10%, effective depth 85+10=95 >= 0.90*100
+
+        let mut c_dup_flat = mk_call(CallOrigin::Rearr, Kind::Dup, 6_000, 8_000, 2_000, 10);
+        c_dup_flat.alt = None;
+        c_dup_flat.pairs = 10;
+        c_dup_flat.depth_ratio = Some(1.05); // below 2-sigma gain
+
+        let mut calls = vec![c_col, c_oh, c_oh_tr, c_oh_paralog, c_dup_flat];
         apply_contig_filters(&mut calls, &ctx);
 
         let get = |pos: i64| calls.iter().find(|c| c.start == pos).unwrap().filters.clone();
         assert_eq!(get(2_000), vec![FLT_DEL_COLLAPSE]);
         assert_eq!(get(4_000), vec![FLT_LOW_OH_AF]);
+        assert_eq!(get(4_500), vec![FLT_LOW_OH_AF]);
+        assert_eq!(get(5_000), vec![FLT_LOW_MQ_MAX_DEPTH]);
+        assert_eq!(get(6_000), vec![FLT_DUP_FLAT_DEPTH]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

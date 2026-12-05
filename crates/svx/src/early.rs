@@ -946,8 +946,19 @@ fn collect_tile_candidates(
         ctx.cfg.emit_unknown_ins,
         ctx.cfg.somatic,
     );
-    ctx.stats.join_candidates.fetch_add(joined.len() as u64, Ordering::Relaxed);
+    let mut local_resolved = Vec::new();
+    for ev in &joined {
+        if let Some(ohp) = &ev.oh_pair {
+            local_resolved.extend(contig::resolve_oh_pair_locally(
+                ohp, asm_reads, local_ref, ref_lo,
+            ));
+        }
+    }
+    ctx.stats
+        .join_candidates
+        .fetch_add((joined.len() + local_resolved.len()) as u64, Ordering::Relaxed);
     candidates.extend(joined);
+    candidates.extend(local_resolved);
 
     (aligned_contigs, candidates)
 }
@@ -2003,9 +2014,15 @@ fn disc_mate_ins_calls(
                 continue;
             }
 
-            let mut frags: FxHashSet<u64> = f_frags.union(&r_frags).copied().collect();
-            frags.extend(rf_clips);
-            frags.extend(lf_clips);
+            let pe_frags: FxHashSet<u64> = f_frags.union(&r_frags).copied().collect();
+            let clip_frags: FxHashSet<u64> =
+                rf_clips.iter().chain(lf_clips.iter()).copied().collect();
+            let ovl = pe_frags.intersection(&clip_frags).count();
+            if ovl * 100 >= (f_frags.len() + r_frags.len()) * 65 {
+                continue;
+            }
+            let mut frags = pe_frags;
+            frags.extend(clip_frags);
             let mut call = Call::new(tid, at, at, None, 0);
             call.kind = Kind::Ins;
             call.origin = CallOrigin::DiscMateIns;

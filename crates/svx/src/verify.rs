@@ -926,7 +926,8 @@ fn verify_local_cluster(
                         pos_right_hq += 1;
                     }
                     let tl = r.tlen.abs();
-                    if (50..=2000).contains(&tl) {
+                    let max_tl = 2000 + (-cand.svlen).max(0) as i32;
+                    if (50..=max_tl).contains(&tl) {
                         alt_tlens.push(tl);
                     }
                 } else {
@@ -1025,19 +1026,28 @@ fn verify_local_cluster(
                             && ref_junc_frags.len() * 2 >= alt_frags.len();
                         let no_hq_bwa = sv_bwa_hq_frags.len() < 2;
                         let mut tlen_unshifted = false;
-                        if cand.svlen <= -180 && alt_tlens.len() >= 4 && ctx.cfg.insert_median > 0.0 {
+                        if cand.svlen <= -200 && alt_tlens.len() >= 4 && ctx.cfg.insert_median > 0.0 {
                             alt_tlens.sort_unstable();
                             let med_tl = f64::from(alt_tlens[alt_tlens.len() / 2]);
                             let p75_tl = f64::from(alt_tlens[(alt_tlens.len() * 3) / 4]);
                             let del_len = (-cand.svlen) as f64;
-                            if med_tl < ctx.cfg.insert_median + 20.0
-                                && p75_tl < ctx.cfg.insert_median + 0.30 * del_len
+                            let ins_sig = ctx.cfg.insert_sigma.max(20.0);
+                            if med_tl < ctx.cfg.insert_median + 0.25 * del_len
+                                && p75_tl < ctx.cfg.insert_median + 0.674 * ins_sig + 0.35 * del_len
                             {
                                 tlen_unshifted = true;
                             }
                         }
-                        let dr_hom = (pos_left_hq == 0 || pos_right_hq == 0)
-                            && has_flank_homology(&ref_hap, *rs, *re, 50, 35);
+                        let one_sided_hq = pos_left_hq == 0 || pos_right_hq == 0;
+                        let kmer_hom = one_sided_hq
+                            && *re >= *rs + 60
+                            && call::seq_kmer_sim(
+                                &ref_hap[rs.saturating_sub(60)..(*rs + 60).min(ref_hap.len())],
+                                &ref_hap[re.saturating_sub(60)..(*re + 60).min(ref_hap.len())],
+                            )
+                            .0 >= 0.30;
+                        let dr_hom = (one_sided_hq && has_flank_homology(&ref_hap, *rs, *re, 50, 35))
+                            || kmer_hom;
                         if ref_junc_collapse || no_hq_bwa || tlen_unshifted || dr_hom {
                             call.del_collapse_suspect = true;
                         }
@@ -1131,6 +1141,11 @@ fn verify_oh_pair(
             && !bg_haps.contains(&h)
             && bg_haps.len() < 4
         {
+            bg_haps.push(h);
+        }
+    }
+    for h in small_indel_bg_seqs(ctx.small_indels, &ref_h, lo, oh_min, oh_max, 3) {
+        if h != ref_h && !bg_haps.contains(&h) && bg_haps.len() < 7 {
             bg_haps.push(h);
         }
     }
@@ -1434,17 +1449,16 @@ fn verify_junction(
     Some(call)
 }
 
-fn add_small_indel_backgrounds(
+fn small_indel_bg_seqs(
     small_indels: &[SmallIndelObs],
     ref_hap: &[u8],
     win_lo: i64,
     min_s: i64,
     max_e: i64,
-    haps: &mut Vec<Vec<u8>>,
-    hap_evs: &mut Vec<Vec<HapEvent>>,
-) {
-    if small_indels.is_empty() {
-        return;
+    max_bg: usize,
+) -> Vec<Vec<u8>> {
+    if small_indels.is_empty() || max_bg == 0 {
+        return Vec::new();
     }
     let mut by_indel: FxHashMap<(i64, u16, &[u8]), FxHashSet<u64>> = FxHashMap::default();
     for obs in small_indels {
@@ -1467,7 +1481,8 @@ fn add_small_indel_backgrounds(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(b.3))
     });
-    for &(_, pos, del_len, ins_seq) in ranked.iter().take(3) {
+    let mut out = Vec::new();
+    for &(_, pos, del_len, ins_seq) in ranked.iter().take(max_bg) {
         if pos <= win_lo + 20 {
             continue;
         }
@@ -1480,6 +1495,21 @@ fn add_small_indel_backgrounds(
         h.extend_from_slice(&ref_hap[..rel]);
         h.extend_from_slice(ins_seq);
         h.extend_from_slice(&ref_hap[rel + del..]);
+        out.push(h);
+    }
+    out
+}
+
+fn add_small_indel_backgrounds(
+    small_indels: &[SmallIndelObs],
+    ref_hap: &[u8],
+    win_lo: i64,
+    min_s: i64,
+    max_e: i64,
+    haps: &mut Vec<Vec<u8>>,
+    hap_evs: &mut Vec<Vec<HapEvent>>,
+) {
+    for h in small_indel_bg_seqs(small_indels, ref_hap, win_lo, min_s, max_e, 3) {
         if !haps.contains(&h) && haps.len() < 11 {
             haps.push(h);
             hap_evs.push(Vec::new());

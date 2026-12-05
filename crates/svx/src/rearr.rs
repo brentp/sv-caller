@@ -547,6 +547,25 @@ pub fn call_intra(
         call.frags = frags;
         out.push(call);
     }
+    // Suppress imprecise pair-only DUP clusters shadowed by a precise SA-supported DUP in the
+    // same `call_intra` pass.
+    let precise_dups: Vec<(i64, i64)> = out
+        .iter()
+        .filter(|c| c.kind == Kind::Dup && c.sa_reads >= 2)
+        .map(|c| (c.start, c.end))
+        .collect();
+    if !precise_dups.is_empty() {
+        out.retain(|c| {
+            if c.kind != Kind::Dup || c.sa_reads > 0 {
+                return true;
+            }
+            !precise_dups.iter().any(|&(ps, pe)| {
+                let ovl = (c.end.min(pe) - c.start.max(ps)).max(0);
+                let min_len = (c.end - c.start).min(pe - ps).max(1);
+                (c.start - ps).abs() <= 1_000 || ovl * 2 >= min_len
+            })
+        });
+    }
 
     // 2. Inversions (`INV`, `FF` = (true, true) and `RR` = (false, false)).
     let ff_clusters = cluster_oriented_pairs(ff_pairs, local_sa, true, true, reach);
