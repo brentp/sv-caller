@@ -58,7 +58,7 @@ pub enum CallOrigin {
     Junction,
     /// Overhang split-search tandem duplication (`verify_junction` with `dup_span`).
     SplitDup,
-    /// Direct clip-based mobile-element insertion (`mei::calls`).
+    /// Direct clip-based mobile-element insertion (`mei::calls_from_members`).
     Mei,
     /// Discordant-pair imprecise deletion (`call::candidates`).
     PairOnly,
@@ -108,6 +108,8 @@ pub struct Call {
     pub kind: Kind,
     pub origin: CallOrigin,
     pub frags: FxHashSet<u64>,
+    /// Finalized support count retained after `release_frags()` drops `frags` between contigs.
+    pub support_count: u32,
     pub gap_reads: u32,
     pub split_reads: u32,
     /// Direct `SA:Z` split-read fragments linking both breakends (excludes single-end clip piles).
@@ -161,6 +163,7 @@ impl Call {
             kind: if svlen < 0 { Kind::Del } else { Kind::Ins },
             origin: CallOrigin::LocalHap,
             frags: FxHashSet::default(),
+            support_count: 0,
             gap_reads: 0,
             split_reads: 0,
             sa_reads: 0,
@@ -188,6 +191,21 @@ impl Call {
         }
     }
 
+    /// Supporting fragment count (`frags.len()` before `release_frags()`, `support_count` after).
+    pub fn support(&self) -> u32 {
+        if !self.frags.is_empty() {
+            self.frags.len() as u32
+        } else {
+            self.support_count
+        }
+    }
+
+    /// Snapshot `support_count` and drop `frags` once per-contig calling finishes.
+    pub fn release_frags(&mut self) {
+        self.support_count = self.support();
+        self.frags = FxHashSet::default();
+    }
+
     pub fn precise(&self) -> bool {
         self.alt.is_some() || self.precise_bp
     }
@@ -197,7 +215,7 @@ impl Call {
     }
 
     pub fn allele_fraction(&self) -> f64 {
-        let alt = self.frags.len() as f64;
+        let alt = f64::from(self.support());
         let tot = alt + f64::from(self.ref_reads);
         if tot > 0.0 { alt / tot } else { 0.0 }
     }
@@ -346,7 +364,7 @@ pub fn genotype_for(alt: u32, reference: u32, somatic: bool) -> ((u8, u8), f64, 
 pub fn apply_normal_filter(c: &mut Call, nr: u32, na: u32) {
     c.normal_ad = Some((nr, na));
     let naf = f64::from(na) / f64::from((na + nr).max(1));
-    let ta = c.frags.len() as f64;
+    let ta = f64::from(c.support());
     let taf = ta / (ta + f64::from(c.ref_reads)).max(1.0);
     if na >= 4 || (na >= 2 && naf >= 0.02) || (na >= 1 && (naf >= 0.05 || naf >= 0.25 * taf)) {
         c.filters.push("Germline");

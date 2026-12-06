@@ -178,7 +178,7 @@ pub fn record(
     }
     info.push_str(&format!(
         ";SUPPORT={};GAPR={};SR={};PE={};REFR={}",
-        c.frags.len(),
+        c.support(),
         c.gap_reads,
         c.split_reads,
         c.pairs,
@@ -210,6 +210,6 @@ pub fn record(
         c.gt.1,
         c.gq,
         c.ref_reads,
-        c.frags.len()
+        c.support()
     )
 }

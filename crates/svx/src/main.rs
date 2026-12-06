@@ -29,6 +29,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Call germline or somatic SVs from a coordinate-sorted, indexed BAM or CRAM.
+    ///
+    /// Depth caps: local assembly skips tiles above `min(max(6 * contig_median_depth, 200x), MAX_TILE_DEPTH)`
+    /// (default `MAX_TILE_DEPTH = 2000x`; override at compile time with `SVX_MAX_DEPTH=<N>`).
+    /// Contigs whose sampled median depth exceeds `MAX_TILE_DEPTH` (e.g. mitochondrial or high-copy
+    /// viral contigs) are deterministically fragment-hash downsampled to ~500x before scanning so
+    /// mates stay paired and runtime stays bounded.
     Call {
         /// Coordinate-sorted, indexed BAM (.bai) or CRAM (.crai); tumor alignment in somatic mode.
         #[arg(long)]

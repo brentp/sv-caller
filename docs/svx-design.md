@@ -75,6 +75,11 @@ flat depth and no stretched pairs.
 
 See [svx-experiments.md](svx-experiments.md) for the iteration log and current numbers.
 
+## Depth caps
+
+- **Per-tile assembly ceiling (`MAX_TILE_DEPTH`, default `2,000x`; override at compile time with `SVX_MAX_DEPTH=<N>`):** Local DBG assembly skips tiles whose post-merge depth exceeds `min(max(6 * contig_median_depth, 200x), MAX_TILE_DEPTH)`. A lossless pre-merge check (`mapped MAPQ >= 10 raw depth > 2 * ceiling`) skips extreme repeat/centromeric pileups before pair-merging.
+- **Ultra-high-copy contigs (`> MAX_TILE_DEPTH`):** Any contig whose sampled median depth exceeds `MAX_TILE_DEPTH` (e.g. `MT`/`chrM` or high-copy viral/plasmid contigs) is deterministically fragment-hash downsampled by QNAME hash to `~500x` effective depth (keeping R1/R2 mates together and applying the same filter to direct-call span fetching), bounding runtime and memory without hardcoding contig names.
+
 ## Reporting misses
 
 Clip piles with enough fragments that no call explains are written as non-PASS `<BRK>`

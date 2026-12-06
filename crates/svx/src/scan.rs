@@ -27,17 +27,6 @@ pub struct Pair {
     pub frag: u64,
 }
 
-/// A soft-clipped segment of a read at an insertion junction. `pos` is the reference
-/// position where the aligned part ends (`right`) or begins; `seq` is the clipped bases in
-/// reference orientation.
-#[derive(Debug, Clone)]
-pub struct Clip {
-    pub pos: i64,
-    pub right: bool,
-    pub seq: Vec<u8>,
-    pub frag: u64,
-}
-
 /// A read's aligned reference extent, for counting reads that span a breakpoint unchanged.
 #[derive(Debug, Clone, Copy)]
 pub struct Span {
@@ -70,8 +59,6 @@ pub struct ContigEvidence {
     pub pairs: Vec<Pair>,
     /// Aligned bases per `BIN`, from reads with MAPQ at least `min_mapq`.
     pub depth: Vec<u32>,
-    /// Soft clips at read ends, with sequence, for mobile-element calling.
-    pub clips: Vec<Clip>,
 }
 
 impl ContigEvidence {

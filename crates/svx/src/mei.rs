@@ -14,7 +14,6 @@ use rustc_hash::FxHashMap;
 
 use crate::call::Call;
 use crate::fasta::Fasta;
-use crate::scan::ContigEvidence;
 use crate::seq::{encode_kmer_u32 as kmer_key, revcomp};
 
 /// Seed length for placing clipped segments on the library.
@@ -258,7 +257,7 @@ fn poly_a_end(seq: &[u8]) -> bool {
 }
 
 /// A clipped segment placed on the library, or only a poly-A/T tail that does not align.
-struct Member {
+pub struct Member {
     pos: i64,
     right: bool,
     len: i64,
@@ -269,6 +268,33 @@ struct Member {
     /// the end of an antisense insert.
     tail_rev: Option<bool>,
     hit: Option<Hit>,
+}
+
+/// Align one clipped segment against the MEI consensus library (or check for a poly-A/T tail).
+/// Returns `None` when the clip matches neither, avoiding retaining non-MEI clip sequences.
+pub fn classify_clip(
+    pos: i64,
+    right: bool,
+    seq: &[u8],
+    frag: u64,
+    lib: &Library,
+) -> Option<Member> {
+    let hit = align(seq, lib);
+    let tail_rev = tail_strand(seq, right);
+    let tail = tail_rev.is_some();
+    if hit.is_none() && tail_rev.is_none() {
+        return None;
+    }
+    Some(Member {
+        pos,
+        right,
+        len: seq.len() as i64,
+        seq: seq.to_vec(),
+        frag,
+        tail,
+        tail_rev,
+        hit,
+    })
 }
 
 fn median(mut v: Vec<i64>) -> Option<i64> {
@@ -384,38 +410,19 @@ fn extract_consensus(
     Some((a, b, seq))
 }
 
-/// Insertion calls from the clip piles of one contig. Each call is sized from the library
-/// interval its clips cover, and carries the clips' fragments as support.
-pub fn calls(
+/// Insertion calls from pre-classified MEI clip `Member`s (aligned in parallel during chunk scan).
+pub fn calls_from_members(
     tid: usize,
     contig: &str,
-    ev: &ContigEvidence,
+    mut members: Vec<Member>,
     lib: &Library,
     fasta: &Fasta,
     symbolic: bool,
     debug: Option<i64>,
 ) -> Vec<Call> {
-    let mut members: Vec<Member> = Vec::new();
-    for c in &ev.clips {
-        let hit = align(&c.seq, lib);
-        let tail_rev = tail_strand(&c.seq, c.right);
-        let tail = tail_rev.is_some();
-        if hit.is_none() && tail_rev.is_none() {
-            continue;
-        }
-        members.push(Member {
-            pos: c.pos,
-            right: c.right,
-            len: c.seq.len() as i64,
-            seq: c.seq.clone(),
-            frag: c.frag,
-            tail,
-            tail_rev,
-            hit,
-        });
-    }
+    let total_members = members.len();
     let aligned = members.iter().filter(|m| m.hit.is_some()).count();
-    members.sort_by_key(|m| m.pos);
+    members.sort_by_key(|m| (m.pos, m.right, m.frag, m.len));
     // Group clips by consecutive proximity (`CLUSTER_GAP`), then if a chain exceeds
     // `CLUSTER_SPAN` keep its densest `CLUSTER_SPAN` window so an upstream stray clip never
     // splits a real two-sided insertion pile in half.
@@ -446,8 +453,7 @@ pub fn calls(
     }
     if debug.is_some() {
         eprintln!(
-            "mei: {} clips, {aligned} aligned to the library, {} piles",
-            ev.clips.len(),
+            "mei: {total_members} members, {aligned} aligned to the library, {} piles",
             clusters.len()
         );
     }

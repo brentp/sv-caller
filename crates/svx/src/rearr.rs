@@ -46,14 +46,9 @@ pub struct SaSplit {
 pub struct ContigBndData {
     pub tid: usize,
     pub median_depth: f64,
+    pub downsample_keep: Option<u64>,
     pub inter_reads: Vec<InterRead>,
     pub inter_sa: Vec<SaSplit>,
-    /// Depth bins `(bin_idx, mq20_bases, low_mq_bases)` near candidate BND clusters.
-    pub depth_bins: FxHashMap<usize, (u32, u32)>,
-    /// Directional clip sites `(pos, is_right_clip, frag)` near candidate BND clusters.
-    pub clip_sites: Vec<(i64, bool, u64)>,
-    /// Clean spanning reads near candidate BND clusters.
-    pub spans: Vec<Span>,
 }
 
 /// Parse an ASCII CIGAR string (e.g. from `SA:Z`) into `(op, len)` pairs.
@@ -296,6 +291,175 @@ fn breakend_mappable_map_ok(bins: &FxHashMap<usize, (u32, u32)>, pos: i64, med: 
     }
     let denom = ((hi - lo) as f64) * (BIN as f64);
     mappable_depths_ok(mq20_sum as f64 / denom, low_sum as f64 / denom, med, somatic)
+}
+
+/// Per-contig cache populated in a single batched pass over merged surviving BND windows.
+#[derive(Default)]
+struct BndWindowCache {
+    depth_bins: FxHashMap<usize, (u32, u32)>,
+    clips: Vec<(i64, bool, u64)>,
+    spans: Vec<Span>,
+}
+
+/// Fetch BIN-aligned depth, directional soft clips, and spanning reads across all surviving
+/// BND windows on one contig in a single `query_each` pass per merged window.
+fn fetch_bnd_contig_windows(
+    reader: &mut AlnReader,
+    header: &noodles_sam::Header,
+    chrom: &str,
+    contig_len: i64,
+    downsample_keep: Option<u64>,
+    windows: &mut [(i64, i64)],
+) -> std::io::Result<BndWindowCache> {
+    if windows.is_empty() || contig_len <= 0 {
+        return Ok(BndWindowCache::default());
+    }
+    // Snap each window to BIN boundaries and clamp to `[0, contig_len]`.
+    let mut snapped: Vec<(i64, i64)> = windows
+        .iter()
+        .filter_map(|&(lo, hi)| {
+            let blo = (lo.max(0) / BIN) * BIN;
+            let bhi = ((hi.max(0) / BIN) + 1) * BIN;
+            let w_lo = blo.clamp(0, contig_len);
+            let w_hi = bhi.clamp(0, contig_len);
+            (w_hi > w_lo).then_some((w_lo, w_hi))
+        })
+        .collect();
+    if snapped.is_empty() {
+        return Ok(BndWindowCache::default());
+    }
+    snapped.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (w_lo, w_hi) in snapped {
+        if let Some(last) = merged.last_mut()
+            && w_lo <= last.1 + 4_000
+        {
+            last.1 = last.1.max(w_hi);
+        } else {
+            merged.push((w_lo, w_hi));
+        }
+    }
+
+    let mut cache = BndWindowCache::default();
+    let mut prev_hi = i64::MIN;
+    for (w_lo, w_hi) in merged {
+        let q_lo = w_lo + 1;
+        let q_hi = (w_hi + 1).min(contig_len).max(q_lo);
+        let region: noodles_core::Region = format!("{chrom}:{q_lo}-{q_hi}")
+            .parse()
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        reader.query_each(header, &region, |rec| {
+            let flags = u16::from(rec.flags()?);
+            if flags
+                & (scan::UNMAPPED
+                    | scan::SECONDARY
+                    | scan::SUPPLEMENTARY
+                    | scan::DUPLICATE
+                    | scan::QC_FAIL)
+                != 0
+            {
+                return Ok(());
+            }
+            let Some(start) = rec.alignment_start().transpose()? else {
+                return Ok(());
+            };
+            let mut cached_frag: Option<u64> = None;
+            if downsample_keep.is_some() {
+                let frag = rec.name().map_or_else(
+                    || scan::frag_id(&[]),
+                    |n| scan::frag_id(AsRef::<[u8]>::as_ref(n)),
+                );
+                if !crate::early::keep_downsampled_frag(frag, downsample_keep) {
+                    return Ok(());
+                }
+                cached_frag = Some(frag);
+            }
+            let pos = usize::from(start) as i64 - 1;
+            let mapq = rec.mapping_quality().transpose()?.map_or(255, u8::from);
+            let ops = aln::cigar_ops(rec)?;
+
+            let mut r = pos;
+            let mut non_h_count = 0usize;
+            let mut first_non_h: Option<(u8, u32)> = None;
+            let mut last_non_h: Option<(u8, u32)> = None;
+            for &(op, len) in &ops {
+                match op {
+                    b'M' | b'=' | b'X' => {
+                        let s = r.max(w_lo);
+                        let e = (r + i64::from(len)).min(w_hi);
+                        let mut p = s;
+                        while p < e {
+                            let b = (p / BIN) as usize;
+                            let next = ((b as i64 + 1) * BIN).min(e);
+                            let entry = cache.depth_bins.entry(b).or_default();
+                            if mapq >= 20 {
+                                entry.0 = entry.0.saturating_add((next - p) as u32);
+                            } else {
+                                entry.1 = entry.1.saturating_add((next - p) as u32);
+                            }
+                            p = next;
+                        }
+                        r += i64::from(len);
+                    }
+                    b'D' | b'N' => {
+                        r += i64::from(len);
+                    }
+                    _ => {}
+                }
+                if op != b'H' {
+                    if first_non_h.is_none() {
+                        first_non_h = Some((op, len));
+                    }
+                    last_non_h = Some((op, len));
+                    non_h_count += 1;
+                }
+            }
+            let ref_end = r;
+            if mapq < 20 {
+                return Ok(());
+            }
+            let frag = cached_frag.unwrap_or_else(|| {
+                rec.name().map_or_else(
+                    || scan::frag_id(&[]),
+                    |n| scan::frag_id(AsRef::<[u8]>::as_ref(n)),
+                )
+            });
+            if pos >= prev_hi && pos <= w_hi && ref_end >= w_lo {
+                cache.spans.push(Span { start: pos, end: ref_end, frag });
+            }
+            let l_clip_len = match first_non_h {
+                Some((b'S', l)) => l,
+                _ => 0,
+            };
+            let r_clip_len = if non_h_count > 1 {
+                match last_non_h {
+                    Some((b'S', l)) => l,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            if l_clip_len >= 12 || r_clip_len >= 12 {
+                let seq_len = rec.sequence().len();
+                if l_clip_len >= 12 && seq_len >= l_clip_len as usize && pos >= w_lo && pos <= w_hi
+                {
+                    cache.clips.push((pos, false, frag));
+                }
+                if r_clip_len >= 12
+                    && seq_len >= r_clip_len as usize
+                    && ref_end >= w_lo
+                    && ref_end <= w_hi
+                {
+                    cache.clips.push((ref_end, true, frag));
+                }
+            }
+            Ok(())
+        })?;
+        prev_hi = w_hi;
+    }
+    cache.clips.sort_unstable_by_key(|c| c.0);
+    cache.spans.sort_unstable_by_key(|s| (s.start, s.end));
+    Ok(cache)
 }
 
 /// A cluster of discordant pairs and/or `SA` split reads with a single orientation `(left1, left2)`.
@@ -734,17 +898,9 @@ pub fn call_intra(
     out
 }
 
-/// Pre-filter one contig's interchromosomal reads down to local clusters of `>= 2` reads
-/// with identical `(mate_tid, is_rev, mate_rev)` within `1_500 bp` on both ends, and extract
-/// only the depth/clip/span slices near those candidate BND regions to keep RAM tiny.
-pub fn summarize_contig_bnd(
-    tid: usize,
-    ev: &ContigEvidence,
-    low_mq_depth: &[u32],
-    clip_sites: &[(i64, bool, u64)],
-    mut inter_reads: Vec<InterRead>,
-    inter_sa: Vec<SaSplit>,
-) -> ContigBndData {
+/// Filter one contig's interchromosomal reads down to local clusters of `>= 2` reads with
+/// identical `(mate_tid, is_rev, mate_rev)` within `1_500 bp` on both ends.
+fn filter_bnd_reads(mut inter_reads: Vec<InterRead>) -> Vec<InterRead> {
     inter_reads.sort_unstable_by_key(|r| (r.mate_tid, r.is_rev, r.mate_rev, r.pos));
     let mut keep = vec![false; inter_reads.len()];
     let mut i = 0usize;
@@ -777,74 +933,30 @@ pub fn summarize_contig_bnd(
         }
         i = j;
     }
-    let kept: Vec<InterRead> = inter_reads
+    inter_reads
         .into_iter()
         .zip(keep)
         .filter_map(|(r, k)| k.then_some(r))
-        .collect();
+        .collect()
+}
 
-    // Build sorted merged intervals `[pos - 2000, pos + 2000]` around every surviving BND read / SA.
-    let mut intervals: Vec<(i64, i64)> = Vec::new();
-    for r in &kept {
-        intervals.push(((r.pos - 2_000).max(0), r.ref_end + 2_000));
-    }
-    for s in &inter_sa {
-        if s.tid1 as usize == tid {
-            intervals.push(((s.bp1 - 2_000).max(0), s.bp1 + 2_000));
-        }
-        if s.tid2 as usize == tid {
-            intervals.push(((s.bp2 - 2_000).max(0), s.bp2 + 2_000));
-        }
-    }
-    intervals.sort_unstable();
-    let mut merged: Vec<(i64, i64)> = Vec::new();
-    for (s, e) in intervals {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
-        }
-    }
-
-    let mut depth_bins: FxHashMap<usize, (u32, u32)> = FxHashMap::default();
-    let mut kept_clips: Vec<(i64, bool, u64)> = Vec::new();
-    let mut kept_spans: Vec<Span> = Vec::new();
-    for &(s, e) in &merged {
-        let blo = (s.max(0) / BIN) as usize;
-        let bhi = ((e.max(s) / BIN) as usize + 1).min(ev.depth.len());
-        for b in blo..bhi {
-            depth_bins.insert(b, (ev.depth[b], low_mq_depth.get(b).copied().unwrap_or(0)));
-        }
-        let c0 = clip_sites.partition_point(|c| c.0 < s);
-        for &cs in &clip_sites[c0..] {
-            if cs.0 > e {
-                break;
-            }
-            kept_clips.push(cs);
-        }
-        let s0 = ev.spans.partition_point(|sp| sp.start < s - 300);
-        for &sp in &ev.spans[s0..] {
-            if sp.start > e {
-                break;
-            }
-            if sp.end >= s {
-                kept_spans.push(sp);
-            }
-        }
-    }
-    kept_clips.sort_unstable_by_key(|c| c.0);
-    kept_spans.sort_unstable_by_key(|s| (s.start, s.end));
-
+/// Retain only clustered interchromosomal reads and SA splits for cross-contig BND calling.
+/// Clips, local depth bins, and spanning reference reads are fetched lazily in `call_bnd`
+/// only for the handful of clusters that pass reciprocal mate and support filters.
+pub fn summarize_contig_bnd(
+    tid: usize,
+    median_depth: f64,
+    downsample_keep: Option<u64>,
+    inter_reads: Vec<InterRead>,
+    inter_sa: Vec<SaSplit>,
+) -> ContigBndData {
+    let kept = filter_bnd_reads(inter_reads);
     ContigBndData {
         tid,
-        median_depth: ev.median_depth(),
+        median_depth,
+        downsample_keep,
         inter_reads: kept,
         inter_sa,
-        depth_bins,
-        clip_sites: kept_clips,
-        spans: kept_spans,
     }
 }
 
@@ -855,10 +967,13 @@ pub fn call_bnd(
     contig_data: &[ContigBndData],
     contigs: &[(String, u64)],
     fasta: &Fasta,
+    reader: &mut AlnReader,
+    header: &noodles_sam::Header,
+    shared_repo: Option<&aln::RefRepo>,
     p: &CallParams,
-) -> Vec<(usize, Call)> {
+) -> std::io::Result<Vec<(usize, Call)>> {
     if contig_data.len() < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let by_tid: FxHashMap<usize, &ContigBndData> = contig_data.iter().map(|d| (d.tid, d)).collect();
     // Index all kept interchromosomal reads by `(frag, tid, pos)` for reciprocal MAPQ>=20 verification.
@@ -904,9 +1019,25 @@ pub fn call_bnd(
     sorted_keys.sort_unstable();
 
     let reach = (p.insert_median + 4.0 * p.insert_sigma).max(400.0) as i64;
-    let mut out: Vec<(usize, Call)> = Vec::new();
-    let mut bnd_idx = 0usize;
+    struct BndCand {
+        t1: u32,
+        t2: u32,
+        left1: bool,
+        left2: bool,
+        med1: f64,
+        med2: f64,
+        eff_min: usize,
+        min_sr_sup: usize,
+        min_pe_only: usize,
+        sa_bp: Option<(i64, i64)>,
+        c: JuncCluster,
+    }
 
+    // Pass 1 (in-memory): cluster pairs/SAs, pre-filter below minimum support, and collect the
+    // exact windows needed per contig so each contig is queried once in a single batched pass.
+    let mut candidates: Vec<BndCand> = Vec::new();
+    let mut windows_by_tid: FxHashMap<usize, Vec<(i64, i64)>> = FxHashMap::default();
+    let pad = 150i64.max(p.anchor + 1);
     for key in sorted_keys {
         let (t1, t2, left1, left2) = key;
         let (Some(&d1), Some(&d2)) = (by_tid.get(&(t1 as usize)), by_tid.get(&(t2 as usize))) else {
@@ -922,144 +1053,231 @@ pub fn call_bnd(
         let min_sr_sup = if p.somatic { p.min_support.max(4) } else { eff_min.max(4) };
         let min_pe_only = if p.somatic { p.min_support.max(5) } else { eff_min.max(6) };
 
+        let chrom1_str = &contigs[t1 as usize].0;
+        let chrom2_str = &contigs[t2 as usize].0;
         let pairs = by_key.remove(&key).unwrap_or_default();
         let sas = sa_by_key.get(&key).map_or(&[][..], |v| v.as_slice());
         let clusters = cluster_oriented_pairs(pairs, sas, left1, left2, reach);
 
         for c in clusters {
-            let (bp1, bp2, precise, sr, clip_frags) = if let Some((&(b1, b2), _)) =
-                c.sa_coords.iter().max_by_key(|&(_, &n)| n)
-            {
-                (b1, b2, true, c.sa_frags.len() as u32, Vec::new())
+            let n_pe = c.pe_frags.len();
+            let n_sa = c.sa_frags.len();
+            if n_sa >= 2 {
+                if n_pe == 0 || (n_pe < 2 && n_sa < min_sr_sup) {
+                    continue;
+                }
+            } else if n_pe < min_sr_sup.max(4) {
+                continue;
+            }
+            let sa_bp = c.sa_coords.iter().max_by_key(|&(_, &n)| n).map(|(&bp, _)| bp);
+            let (w1, w2) = if let Some((b1, b2)) = sa_bp {
+                if has_n_gap(fasta, chrom1_str, b1) || has_n_gap(fasta, chrom2_str, b2) {
+                    continue;
+                }
+                ((b1 - pad, b1 + pad), (b2 - pad, b2 + pad))
             } else {
                 let e1 = if left1 { c.p1_max } else { c.p1_min };
                 let e2 = if left2 { c.p2_max } else { c.p2_min };
                 let (lo1, hi1) = if left1 { (e1 - 25, e1 + reach) } else { (e1 - reach, e1 + 25) };
                 let (lo2, hi2) = if left2 { (e2 - 25, e2 + reach) } else { (e2 - reach, e2 + 25) };
-                let p1 = best_clip_pile(&d1.clip_sites, lo1, hi1, left1, e1, 2);
-                let p2 = best_clip_pile(&d2.clip_sites, lo2, hi2, left2, e2, 2);
-                let mut ex = Vec::new();
-                let mut sr_c = 0u32;
-                let b1 = match &p1 {
-                    Some((n, pos, fs)) => {
-                        sr_c += *n as u32;
-                        ex.extend_from_slice(fs);
-                        *pos
-                    }
-                    None => e1,
-                };
-                let b2 = match &p2 {
-                    Some((n, pos, fs)) => {
-                        sr_c += *n as u32;
-                        ex.extend_from_slice(fs);
-                        *pos
-                    }
-                    None => e2,
-                };
-                (b1, b2, p1.is_some() && p2.is_some(), sr_c, ex)
+                ((lo1 - pad, hi1 + pad), (lo2 - pad, hi2 + pad))
             };
-
-            let mut frags = c.total_frags();
-            frags.extend(clip_frags);
-            let n_pe = c.pe_frags.len();
-            let n_sa = c.sa_frags.len();
-            let n_tot = frags.len();
-            if n_sa >= 2 {
-                if n_tot < min_sr_sup || n_pe == 0 || (n_pe < 2 && n_sa < min_sr_sup) {
-                    continue;
-                }
-            } else if precise {
-                if n_pe < min_sr_sup.max(4) || n_tot < min_sr_sup {
-                    continue;
-                }
-            } else {
-                if n_pe < min_pe_only {
-                    continue;
-                }
-                if (c.p1_max - c.p1_min) > reach || (c.p2_max - c.p2_min) > reach {
-                    continue;
-                }
-            }
-            if !breakend_mappable_map_ok(&d1.depth_bins, bp1, med1, p.somatic)
-                || !breakend_mappable_map_ok(&d2.depth_bins, bp2, med2, p.somatic)
-                || has_n_gap(fasta, &contigs[t1 as usize].0, bp1)
-                || has_n_gap(fasta, &contigs[t2 as usize].0, bp2)
-            {
-                continue;
-            }
-
-            let ref1 = scan::spanning_count(&d1.spans, bp1, bp1, p.anchor, &frags);
-            let ref2 = scan::spanning_count(&d2.spans, bp2, bp2, p.anchor, &frags);
-            let ref_reads = (ref1 + ref2) / 2;
-            let (gt, gq, qual) = call::genotype_for(n_tot as u32, ref_reads, p.somatic);
-            let filters = crate::filter::bnd_filters(n_tot, ref_reads, gt, qual, eff_min, p);
-            if !filters.is_empty() {
-                continue;
-            }
-
-            let chrom1 = &contigs[t1 as usize].0;
-            let chrom2 = &contigs[t2 as usize].0;
-            let pos1 = bp1.max(1);
-            let pos2 = bp2.max(1);
-            let id1 = format!("svx_bnd_{bnd_idx}_1");
-            let id2 = format!("svx_bnd_{bnd_idx}_2");
-            let event_id = format!("svx_bnd_{bnd_idx}");
-            bnd_idx += 1;
-
-            let make_bnd = |tid: usize, pos: i64, chrom: &str, frags: FxHashSet<u64>, info: BndInfo| {
-                let mut c = Call::new(tid, pos, pos, None, 0);
-                c.kind = Kind::Bnd;
-                c.origin = CallOrigin::Rearr;
-                c.precise_bp = precise;
-                c.pairs = n_pe as u32;
-                c.split_reads = sr;
-                c.sa_reads = n_sa as u32;
-                c.ref_reads = ref_reads;
-                c.frags = frags;
-                c.gt = gt;
-                c.gq = gq;
-                c.qual = qual;
-                c.tr = call::in_repeat(fasta, chrom, pos, pos);
-                c.bnd = Some(info);
-                c
-            };
-            let c1 = make_bnd(
-                t1 as usize,
-                pos1,
-                chrom1,
-                frags.clone(),
-                BndInfo {
-                    id: id1.clone(),
-                    mate_chrom: chrom2.clone(),
-                    mate_pos: pos2,
-                    left_side: left1,
-                    mate_left: left2,
-                    mate_id: id2.clone(),
-                    event_id: event_id.clone(),
-                    inserted: Vec::new(),
-                },
-            );
-            let c2 = make_bnd(
-                t2 as usize,
-                pos2,
-                chrom2,
-                frags,
-                BndInfo {
-                    id: id2,
-                    mate_chrom: chrom1.clone(),
-                    mate_pos: pos1,
-                    left_side: left2,
-                    mate_left: left1,
-                    mate_id: id1,
-                    event_id,
-                    inserted: Vec::new(),
-                },
-            );
-            out.push((t1 as usize, c1));
-            out.push((t2 as usize, c2));
+            windows_by_tid.entry(t1 as usize).or_default().push(w1);
+            windows_by_tid.entry(t2 as usize).or_default().push(w2);
+            candidates.push(BndCand {
+                t1,
+                t2,
+                left1,
+                left2,
+                med1,
+                med2,
+                eff_min,
+                min_sr_sup,
+                min_pe_only,
+                sa_bp,
+                c,
+            });
         }
     }
-    out
+
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Pass 2: fetch depth bins, clips, and spans grouped by contig (one query pass per merged
+    // window, clearing CRAM `shared_repo` once per contig so each chromosome FASTA loads once).
+    let mut sorted_tids: Vec<usize> = windows_by_tid.keys().copied().collect();
+    sorted_tids.sort_unstable();
+    let mut cache_by_tid: FxHashMap<usize, BndWindowCache> = FxHashMap::default();
+    for tid in sorted_tids {
+        if let Some(repo) = shared_repo {
+            repo.clear();
+        }
+        let (chrom, clen) = (&contigs[tid].0, contigs[tid].1 as i64);
+        let ds_keep = by_tid.get(&tid).and_then(|d| d.downsample_keep);
+        let mut wins = windows_by_tid.remove(&tid).unwrap_or_default();
+        let cache = fetch_bnd_contig_windows(reader, header, chrom, clen, ds_keep, &mut wins)?;
+        cache_by_tid.insert(tid, cache);
+    }
+    if let Some(repo) = shared_repo {
+        repo.clear();
+    }
+
+    // Pass 3 (in-memory): refine breakpoints, check mappability/N-gaps, genotype, and emit BNDs.
+    let mut out: Vec<(usize, Call)> = Vec::new();
+    let mut bnd_idx = 0usize;
+    for cand in candidates {
+        let BndCand {
+            t1,
+            t2,
+            left1,
+            left2,
+            med1,
+            med2,
+            eff_min,
+            min_sr_sup,
+            min_pe_only,
+            sa_bp,
+            c,
+        } = cand;
+        let (Some(cache1), Some(cache2)) =
+            (cache_by_tid.get(&(t1 as usize)), cache_by_tid.get(&(t2 as usize)))
+        else {
+            continue;
+        };
+        let chrom1_str = &contigs[t1 as usize].0;
+        let chrom2_str = &contigs[t2 as usize].0;
+        let n_pe = c.pe_frags.len();
+        let n_sa = c.sa_frags.len();
+
+        let (bp1, bp2, precise, sr, clip_frags) = if let Some((b1, b2)) = sa_bp {
+            (b1, b2, true, c.sa_frags.len() as u32, Vec::new())
+        } else {
+            let e1 = if left1 { c.p1_max } else { c.p1_min };
+            let e2 = if left2 { c.p2_max } else { c.p2_min };
+            let (lo1, hi1) = if left1 { (e1 - 25, e1 + reach) } else { (e1 - reach, e1 + 25) };
+            let (lo2, hi2) = if left2 { (e2 - 25, e2 + reach) } else { (e2 - reach, e2 + 25) };
+            let p1 = best_clip_pile(&cache1.clips, lo1, hi1, left1, e1, 2);
+            let p2 = best_clip_pile(&cache2.clips, lo2, hi2, left2, e2, 2);
+            let mut ex = Vec::new();
+            let mut sr_c = 0u32;
+            let b1 = match &p1 {
+                Some((n, pos, fs)) => {
+                    sr_c += *n as u32;
+                    ex.extend_from_slice(fs);
+                    *pos
+                }
+                None => e1,
+            };
+            let b2 = match &p2 {
+                Some((n, pos, fs)) => {
+                    sr_c += *n as u32;
+                    ex.extend_from_slice(fs);
+                    *pos
+                }
+                None => e2,
+            };
+            (b1, b2, p1.is_some() && p2.is_some(), sr_c, ex)
+        };
+
+        let mut frags = c.total_frags();
+        frags.extend(clip_frags);
+        let n_tot = frags.len();
+        if n_sa >= 2 {
+            if n_tot < min_sr_sup || n_pe == 0 || (n_pe < 2 && n_sa < min_sr_sup) {
+                continue;
+            }
+        } else if precise {
+            if n_pe < min_sr_sup.max(4) || n_tot < min_sr_sup {
+                continue;
+            }
+        } else {
+            if n_pe < min_pe_only {
+                continue;
+            }
+            if (c.p1_max - c.p1_min) > reach || (c.p2_max - c.p2_min) > reach {
+                continue;
+            }
+        }
+        if has_n_gap(fasta, chrom1_str, bp1)
+            || has_n_gap(fasta, chrom2_str, bp2)
+            || !breakend_mappable_map_ok(&cache1.depth_bins, bp1, med1, p.somatic)
+            || !breakend_mappable_map_ok(&cache2.depth_bins, bp2, med2, p.somatic)
+        {
+            continue;
+        }
+
+        let ref1 = scan::spanning_count(&cache1.spans, bp1, bp1, p.anchor, &frags);
+        let ref2 = scan::spanning_count(&cache2.spans, bp2, bp2, p.anchor, &frags);
+        let ref_reads = (ref1 + ref2) / 2;
+        let (gt, gq, qual) = call::genotype_for(n_tot as u32, ref_reads, p.somatic);
+        let filters = crate::filter::bnd_filters(n_tot, ref_reads, gt, qual, eff_min, p);
+        if !filters.is_empty() {
+            continue;
+        }
+
+        let chrom1 = &contigs[t1 as usize].0;
+        let chrom2 = &contigs[t2 as usize].0;
+        let pos1 = bp1.max(1);
+        let pos2 = bp2.max(1);
+        let id1 = format!("svx_bnd_{bnd_idx}_1");
+        let id2 = format!("svx_bnd_{bnd_idx}_2");
+        let event_id = format!("svx_bnd_{bnd_idx}");
+        bnd_idx += 1;
+
+        let make_bnd = |tid: usize, pos: i64, chrom: &str, frags: FxHashSet<u64>, info: BndInfo| {
+            let mut c = Call::new(tid, pos, pos, None, 0);
+            c.kind = Kind::Bnd;
+            c.origin = CallOrigin::Rearr;
+            c.precise_bp = precise;
+            c.pairs = n_pe as u32;
+            c.split_reads = sr;
+            c.sa_reads = n_sa as u32;
+            c.ref_reads = ref_reads;
+            c.frags = frags;
+            c.gt = gt;
+            c.gq = gq;
+            c.qual = qual;
+            c.tr = call::in_repeat(fasta, chrom, pos, pos);
+            c.bnd = Some(info);
+            c
+        };
+        let c1 = make_bnd(
+            t1 as usize,
+            pos1,
+            chrom1,
+            frags.clone(),
+            BndInfo {
+                id: id1.clone(),
+                mate_chrom: chrom2.clone(),
+                mate_pos: pos2,
+                left_side: left1,
+                mate_left: left2,
+                mate_id: id2.clone(),
+                event_id: event_id.clone(),
+                inserted: Vec::new(),
+            },
+        );
+        let c2 = make_bnd(
+            t2 as usize,
+            pos2,
+            chrom2,
+            frags,
+            BndInfo {
+                id: id2,
+                mate_chrom: chrom1.clone(),
+                mate_pos: pos1,
+                left_side: left2,
+                mate_left: left1,
+                mate_id: id1,
+                event_id,
+                inserted: Vec::new(),
+            },
+        );
+        out.push((t1 as usize, c1));
+        out.push((t2 as usize, c2));
+    }
+    Ok(out)
 }
 
 /// Check matched-normal support for a passing `INV`, `DUP`, or `BND` call across both breakends
