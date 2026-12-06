@@ -148,6 +148,7 @@ fn main() -> std::io::Result<()> {
                 threads,
                 insert_median,
                 insert_sigma,
+                insert_cdf: Vec::new(),
                 read_length,
                 min_len,
                 min_support: min_support.unwrap_or(if somatic { 4 } else { 3 }),

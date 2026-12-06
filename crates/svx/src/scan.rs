@@ -25,6 +25,8 @@ pub struct Pair {
     pub right_start: i64,
     pub tlen: i64,
     pub frag: u64,
+    /// True if either mate carried excessive substitution divergence (paralog misalignment).
+    pub hi_mm: bool,
 }
 
 /// A read's aligned reference extent, for counting reads that span a breakpoint unchanged.

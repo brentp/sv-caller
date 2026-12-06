@@ -214,6 +214,9 @@ pub fn filter_calls_with_normal(
                 has_sv_clip,
                 has_cigar_del: false,
                 tlen: dec.tlen,
+                mate_pos: -1,
+                mate_same_chr: false,
+                clip_len: max_clip.min(u32::from(u16::MAX)) as u16,
             });
             Ok(())
         })?;

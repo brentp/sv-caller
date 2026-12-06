@@ -119,6 +119,8 @@ pub struct Call {
     /// Inversion pair/SA orientation bitmask (`1` = FF, `2` = RR, `3` = both).
     pub inv_orient: u8,
     pub pairs: u32,
+    /// Subset of `pairs` whose mates showed excessive substitution divergence (`hi_mm`).
+    pub hi_mm_pairs: u32,
     pub ref_reads: u32,
     /// Fewest closely fitting reads over any base of an assembled event.
     pub bridge: Option<u32>,
@@ -128,6 +130,9 @@ pub struct Call {
     pub gt: (u8, u8),
     pub gq: f64,
     pub qual: f64,
+    /// Unclamped haplotype log-likelihood ratio in Phred (`f64::INFINITY` when not computed by
+    /// `LocalHap`), used for monotonic per-read evidence checks without VCF `999.0` clamping.
+    pub raw_qual: f64,
     pub filters: Vec<&'static str>,
     /// Allele, genotype and support come from local assembly.
     pub assembled: bool,
@@ -150,6 +155,13 @@ pub struct Call {
     /// Assembled somatic deletion flagged as a direct-repeat / homology collapse unless rescued by
     /// discordant-pair support (`PE >= 2`) or a real depth drop.
     pub del_collapse_suspect: bool,
+    /// Assembled deletion (`>= max(1.5*sigma, read_len)`) whose supporting pairs violate physical
+    /// fragment-length conservation (collapsed post-shearing fragment length or absent spanning
+    /// deletion pairs).
+    pub del_phys_collapsed: bool,
+    /// `OhPair` insertion (unknown-length or MEI-upgraded) whose flanking-pair crossing survival
+    /// and censored verified-ALT paired-end likelihoods favor `S = 0` over `S = min_len`.
+    pub ins_no_contract: bool,
 }
 
 impl Call {
@@ -170,6 +182,7 @@ impl Call {
             sv_bwa_reads: 0,
             inv_orient: 0,
             pairs: 0,
+            hi_mm_pairs: 0,
             ref_reads: 0,
             bridge: None,
             depth_ratio: None,
@@ -177,6 +190,7 @@ impl Call {
             gt: (0, 0),
             gq: 0.0,
             qual: 0.0,
+            raw_qual: f64::INFINITY,
             filters: Vec::new(),
             assembled: false,
             precise_bp: false,
@@ -188,6 +202,8 @@ impl Call {
             hap_delta_conflict: false,
             flank_hom_one_sided: false,
             del_collapse_suspect: false,
+            del_phys_collapsed: false,
+            ins_no_contract: false,
         }
     }
 
@@ -267,6 +283,8 @@ pub fn candidates(ev: &ContigEvidence, p: &CallParams) -> Vec<Call> {
             let mut call = Call::new(ev.tid, start, start + size, None, -size);
             call.origin = CallOrigin::PairOnly;
             call.pairs = frags.len() as u32;
+            let hi_mm_frags: FxHashSet<u64> = c.iter().filter(|q| q.hi_mm).map(|q| q.frag).collect();
+            call.hi_mm_pairs = hi_mm_frags.len() as u32;
             call.frags = frags;
             Some(call)
         })
@@ -810,7 +828,7 @@ mod tests {
             (1_000_269, 1_067_942, 67_923, 8),
         ];
         for (left_end, right_start, tlen, frag) in pairs {
-            ev.pairs.push(Pair { left_end, right_start, tlen, frag });
+            ev.pairs.push(Pair { left_end, right_start, tlen, frag, hi_mm: false });
         }
         let calls = candidates(&ev, &p);
         assert_eq!(calls.len(), 1, "expected 1 merged PE deletion cluster, got {}", calls.len());

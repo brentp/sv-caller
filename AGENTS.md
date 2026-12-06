@@ -24,6 +24,10 @@ config, defaults, filters or thresholds:
 - Do not branch on, list or exclude coordinates, contigs, site IDs or read names.
 - Do not pick a threshold because it flips particular cases. Inspect failures to find
   a *class* of problem; the fix must address the class.
+- Do not hard-code parameters tied to a particular library prep, insert-size
+  distribution, read length, or sequencing depth. Express such thresholds relative to
+  empirical sample statistics (e.g., multiples of median/sigma/p95 insert size, read
+  length, or median depth) so the caller generalizes across depths and libraries.
 - Production code must not read truth, side tables or case IDs. Do not work around the
   `Caller` trait.
 - Do not drop or relabel hard cases, or loosen match rules, to raise a score, unless

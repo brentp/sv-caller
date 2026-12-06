@@ -8,6 +8,281 @@ use crate::contig::{AlignedContig, CandidateEvent, OhPair};
 use crate::early::EarlyConfig;
 use crate::fasta::Fasta;
 use crate::mei;
+use crate::scan;
+use crate::seq;
+
+#[inline]
+fn norm_cdf(z: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 approximation to 0.5 * (1 + erf(z / sqrt(2))); max |err| < 1.5e-7.
+    let x = z.abs() * std::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erfc_x = poly * (-x * x).exp();
+    if z >= 0.0 {
+        1.0 - 0.5 * erfc_x
+    } else {
+        0.5 * erfc_x
+    }
+}
+
+/// Find the contiguous tandem-repeat interval `[tr_lo, tr_hi]` surrounding `[lo_pos, hi_pos]`
+/// using 11-mer self-repetition (period up to 250 bp). Always returns `tr_lo <= lo_pos` and
+/// `tr_hi >= hi_pos`.
+fn tr_span_wide(fasta: &Fasta, contig: &str, lo_pos: i64, hi_pos: i64) -> (i64, i64) {
+    const K: usize = 11;
+    const MAX_PERIOD: usize = 250;
+    const WIN_PAD: i64 = 500;
+    let win_s = (lo_pos - WIN_PAD).max(0);
+    let win_e = hi_pos + WIN_PAD;
+    let seq_b = fasta.fetch(contig, win_s, win_e);
+    let n = seq_b.len();
+    if n < K * 2 {
+        return (lo_pos, hi_pos);
+    }
+    let mask: u32 = (1u32 << (2 * K)) - 1;
+    let mut last_pos: FxHashMap<u32, usize> = FxHashMap::default();
+    let mut marks = vec![false; n];
+    let mut km = 0u32;
+    let mut valid = 0usize;
+    for (i, &b) in seq_b.iter().enumerate() {
+        let Some(v) = seq::base_to_2bit(b) else {
+            km = 0;
+            valid = 0;
+            continue;
+        };
+        km = ((km << 2) & mask) | (v as u32);
+        valid += 1;
+        if valid >= K {
+            let start = i + 1 - K;
+            if let Some(&prev) = last_pos.get(&km)
+                && start - prev <= MAX_PERIOD
+            {
+                let end = (start + K).min(n);
+                for m in &mut marks[prev..end] {
+                    *m = true;
+                }
+            }
+            last_pos.insert(km, start);
+        }
+    }
+    let rel_lo = (lo_pos - win_s).clamp(0, (n - 1) as i64) as usize;
+    let rel_hi = (hi_pos - win_s).clamp(0, (n - 1) as i64) as usize;
+    let seed = (rel_lo.saturating_sub(25)..=(rel_hi + 25).min(n - 1)).find(|&i| marks[i]);
+    let Some(seed) = seed else {
+        return (lo_pos, hi_pos);
+    };
+    let mut l = seed;
+    while l > 0 && marks[l - 1] {
+        l -= 1;
+    }
+    let mut r = seed;
+    while r + 1 < n && marks[r + 1] {
+        r += 1;
+    }
+    if r - l >= 20 {
+        ((win_s + l as i64).min(lo_pos), (win_s + r as i64 + 1).max(hi_pos))
+    } else {
+        (lo_pos, hi_pos)
+    }
+}
+
+/// Implied physical fragment length of a verified deletion-supporting read pair.
+///
+/// - When the read lies on one side of `[del_start, del_end)` and its inward mate lies on the
+///   opposite side, reference `|TLEN|` includes the deleted span, so `phys = |TLEN| - del_len`.
+/// - When the read is soft-clipped at a breakpoint with its mate on the *same* flank (outside
+///   the deletion), reference `|TLEN|` ends at the clip point, so `phys = |TLEN| + clip_len`.
+fn del_alt_phys_len(
+    r: &AsmRead,
+    del_start: i64,
+    del_end: i64,
+    del_len: i32,
+    rlen: f64,
+    mu: f64,
+    sig: f64,
+) -> Option<i32> {
+    if !r.mate_same_chr
+        || r.flags & scan::PAIRED == 0
+        || r.flags & scan::MATE_UNMAPPED != 0
+        || r.mate_pos < 0
+    {
+        return None;
+    }
+    let tl = r.tlen.abs();
+    let del_len_f = f64::from(del_len);
+    let min_tl_ok = (0.15 * rlen) as i32;
+    let max_tl_ok = (mu + del_len_f + 6.0 * sig).max(mu * 3.0) as i32;
+    if tl <= min_tl_ok || tl >= max_tl_ok {
+        return None;
+    }
+    let rev = r.flags & scan::REVERSE != 0;
+    let mrev = r.flags & scan::MATE_REVERSE != 0;
+    let mate_slack = (rlen / 3.0).round() as i64;
+    let flank_slack = (rlen / 4.0).round() as i64;
+    if (!rev && mrev && r.tlen > 0 && r.pos < del_start && r.mate_pos >= del_end - mate_slack)
+        || (rev && !mrev && r.tlen < 0 && r.ref_end > del_end && r.mate_pos <= del_start + mate_slack)
+    {
+        Some(tl - del_len)
+    } else if (rev && !mrev && r.tlen < 0 && r.pos < del_start + flank_slack)
+        || (!rev && mrev && r.tlen > 0 && r.ref_end > del_end - flank_slack)
+    {
+        Some(tl + i32::from(r.clip_len))
+    } else {
+        None
+    }
+}
+
+/// Empirical insert-size CDF `P(F <= x)` from sorted sampled concordant FR template lengths
+/// (linearly interpolated with Laplace smoothing), falling back to `norm_cdf((x - mu) / sig)`
+/// when fewer than 100 empirical samples are available (e.g. unit tests).
+fn insert_cdf_le(cdf: &[i32], x: f64, mu: f64, sig: f64) -> f64 {
+    let n = cdf.len();
+    if n < 100 {
+        return norm_cdf((x - mu) / sig);
+    }
+    let nf = n as f64;
+    if x <= f64::from(cdf[0]) {
+        return 0.5 / (nf + 1.0);
+    }
+    if x >= f64::from(cdf[n - 1]) {
+        return (nf + 0.5) / (nf + 1.0);
+    }
+    let lo_key = x.floor() as i32;
+    let hi_idx = cdf.partition_point(|&v| v <= lo_key);
+    let frac = if hi_idx == 0 {
+        0.0
+    } else if hi_idx >= n {
+        nf
+    } else {
+        let a = f64::from(cdf[hi_idx - 1]);
+        let b = f64::from(cdf[hi_idx]);
+        let t = if b > a { ((x - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        (hi_idx as f64) + t
+    };
+    ((frac + 0.5) / (nf + 1.0)).clamp(1e-6, 1.0 - 1e-6)
+}
+
+/// Collect flanking-pair crossing-survival observations `(x, crossed)` around `[tr_lo, tr_hi]`,
+/// emitting at most one observation per fragment (`frag`) without left/right or crossing bias:
+/// - Even `frag`s are evaluated from the left flank (`!rev`, facing right); odd `frag`s from the
+///   right flank (`rev`, facing left), so crossing pairs are never counted twice and non-crossing
+///   pairs are not over-represented 2:1.
+/// - `x` is capped so `f_reach = x + rlen - 20 <= mu + sig`, keeping conditioning inside the
+///   well-sampled core of the insert-size distribution rather than the far right tail.
+fn collect_ins_surv_obs(
+    reads: &[AsmRead],
+    tr_lo: i64,
+    tr_hi: i64,
+    rlen_i: i64,
+    mu: f64,
+    sig: f64,
+) -> Vec<(f64, bool)> {
+    let mut obs = Vec::new();
+    if mu <= 0.0 {
+        return obs;
+    }
+    let rlen_f = rlen_i as f64;
+    // Cap x so `f_reach = x + rlen - 20 <= mu + sig`.
+    let max_x = (mu + sig - rlen_f + 20.0).max(rlen_f - 20.0);
+    let max_x_i = max_x.floor() as i64;
+    let surv_max_tl = (mu + 4.0 * sig) as i32;
+    let mut seen: FxHashSet<u64> = FxHashSet::default();
+    for r in reads {
+        if r.mapq < HQ_ANCHOR_MAPQ || r.flags & scan::PAIRED == 0 || r.ref_end <= r.pos {
+            continue;
+        }
+        let rev = r.flags & scan::REVERSE != 0;
+        let use_left = (r.frag & 1) == 0;
+        if use_left && !rev && r.ref_end <= tr_lo + 15 && r.pos >= tr_lo - max_x_i {
+            let x = (tr_lo - r.pos) as f64;
+            if x >= rlen_f - 20.0 && x <= max_x {
+                let mrev = r.flags & scan::MATE_REVERSE != 0;
+                let mate_unm = r.flags & scan::MATE_UNMAPPED != 0;
+                if !mate_unm
+                    && r.mate_same_chr
+                    && mrev
+                    && r.mate_pos >= tr_hi - 10
+                    && r.tlen > 0
+                    && r.tlen < surv_max_tl
+                {
+                    if seen.insert(r.frag) {
+                        obs.push((x, true));
+                    }
+                } else if (mate_unm
+                    || !r.mate_same_chr
+                    || r.mate_pos >= tr_lo - 20
+                    || r.tlen.abs() > surv_max_tl)
+                    && seen.insert(r.frag)
+                {
+                    obs.push((x, false));
+                }
+            }
+        } else if !use_left && rev && r.pos >= tr_hi - 15 && r.ref_end <= tr_hi + max_x_i {
+            let x = (r.ref_end - tr_hi) as f64;
+            if x >= rlen_f - 20.0 && x <= max_x {
+                let mrev = r.flags & scan::MATE_REVERSE != 0;
+                let mate_unm = r.flags & scan::MATE_UNMAPPED != 0;
+                if !mate_unm
+                    && r.mate_same_chr
+                    && !mrev
+                    && r.mate_pos >= 0
+                    && r.mate_pos + rlen_i <= tr_lo + 10
+                    && r.tlen < 0
+                    && -r.tlen < surv_max_tl
+                {
+                    if seen.insert(r.frag) {
+                        obs.push((x, true));
+                    }
+                } else if (mate_unm
+                    || !r.mate_same_chr
+                    || (r.mate_pos >= 0 && r.mate_pos + rlen_i <= tr_hi + 20)
+                    || r.tlen.abs() > surv_max_tl)
+                    && seen.insert(r.frag)
+                {
+                    obs.push((x, false));
+                }
+            }
+        }
+    }
+    obs
+}
+
+/// Flanking-pair crossing-survival Evidence-of-Absence log Bayes factor
+/// `ln P(surv_obs | S = 0) - ln P(surv_obs | S = min_s)` evaluated with the empirical insert-size
+/// CDF (`insert_cdf_le`).
+///
+/// Exact conditioning matches `collect_ins_surv_obs`:
+/// - Included iff mate reaches at least `tr_lo - 20` (resp. `tr_hi + 20`): `F >= x + rlen - 20`.
+/// - Crossed iff mate lands past `tr_hi - 10` (resp. `tr_lo + 10`): `F >= x + tr_w + S + rlen - 10`.
+fn ins_surv_eoa(
+    surv_obs: &[(f64, bool)],
+    cdf: &[i32],
+    tr_w: f64,
+    rlen_f: f64,
+    mu: f64,
+    sig: f64,
+    eff_af: f64,
+    min_s: f64,
+) -> f64 {
+    let ll = |s: f64| -> f64 {
+        let mut tot = 0.0f64;
+        for &(x, crossed) in surv_obs {
+            let f_reach = x + rlen_f - 20.0;
+            let f_cross_ref = x + tr_w + rlen_f - 10.0;
+            let f_cross_alt = x + tr_w + s + rlen_f - 10.0;
+            let p_reach = (1.0 - insert_cdf_le(cdf, f_reach, mu, sig)).max(1e-6);
+            let p_ref = ((1.0 - insert_cdf_le(cdf, f_cross_ref, mu, sig)).max(0.0) / p_reach).min(1.0);
+            let p_alt = ((1.0 - insert_cdf_le(cdf, f_cross_alt, mu, sig)).max(0.0) / p_reach).min(1.0);
+            let p_c = ((1.0 - eff_af) * p_ref + eff_af * p_alt).clamp(1e-6, 1.0 - 1e-6);
+            tot += if crossed { p_c.ln() } else { (1.0 - p_c).ln() };
+        }
+        tot
+    };
+    ll(0.0) - ll(min_s)
+}
 
 pub const PLACE_SEED: usize = 16;
 pub const MAX_MISMATCHES: u32 = 8;
@@ -627,9 +902,9 @@ fn verify_local_cluster(
         }
     }
 
-    // Also offer consensus BWA-aligned small-indel (4..=28 bp) background haplotypes supported by
-    // >= 3 distinct clean fragments so ungapped placement scores real small indels accurately
-    // instead of letting a frame-shifted tandem-repeat SV candidate hijack them.
+    // Also offer consensus BWA-aligned sub-SV small-indel (`4..=(min_len - 5)` bp) background
+    // haplotypes supported by >= 3 distinct clean fragments so ungapped placement scores real small
+    // indels accurately instead of letting a frame-shifted tandem-repeat SV candidate hijack them.
     add_small_indel_backgrounds(
         ctx.small_indels,
         &ref_hap,
@@ -906,6 +1181,7 @@ fn verify_local_cluster(
             let mut pos_left_hq = 0usize;
             let mut pos_right_hq = 0usize;
             let mut alt_tlens: Vec<i32> = Vec::new();
+            let mut alt_phys: Vec<i32> = Vec::new();
             for (ri, l) in ll.iter().enumerate() {
                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
                 let without = non_carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
@@ -929,6 +1205,25 @@ fn verify_local_cluster(
                     let max_tl = 2000 + (-cand.svlen).max(0) as i32;
                     if (50..=max_tl).contains(&tl) {
                         alt_tlens.push(tl);
+                    }
+                    let mu = ctx.cfg.insert_median;
+                    let sig = ctx.cfg.insert_sigma.max(20.0);
+                    let rlen = ctx.cfg.read_length.max(50) as f64;
+                    let min_phys_del = (1.5 * sig).max(rlen);
+                    let del_len_f = (-cand.svlen) as f64;
+                    if mu > 0.0
+                        && del_len_f >= min_phys_del
+                        && let Some(phys) = del_alt_phys_len(
+                            r,
+                            cand.start,
+                            cand.end,
+                            (-cand.svlen) as i32,
+                            rlen,
+                            mu,
+                            sig,
+                        )
+                    {
+                        alt_phys.push(phys);
                     }
                 } else {
                     if cand.svlen <= -150 {
@@ -1052,6 +1347,103 @@ fn verify_local_cluster(
                             call.del_collapse_suspect = true;
                         }
                     }
+                    let del_len = (-cand.svlen) as f64;
+                    let mu = ctx.cfg.insert_median;
+                    let sig = ctx.cfg.insert_sigma.max(20.0);
+                    let rlen = ctx.cfg.read_length.max(50) as f64;
+                    let min_phys_del = (1.5 * sig).max(rlen);
+                    let min_span_del = (2.0 * sig).max(rlen);
+                    if mu > 0.0
+                        && del_len >= min_phys_del
+                        && local_reads.iter().any(|r| r.flags & scan::PAIRED != 0)
+                    {
+                        let min_tl = (mu + (0.5 * del_len).max(1.5 * sig)) as i32;
+                        let max_tl = (mu + del_len + 4.0 * sig) as i32;
+                        let min_tl_ok = (0.15 * rlen) as i32;
+                        let mate_slack = (rlen / 3.0).round() as i64;
+                        let mut span_all_frags: FxHashSet<u64> = FxHashSet::default();
+                        let mut span_del_frags: FxHashSet<u64> = FxHashSet::default();
+                        for r in ctx.reads {
+                            if r.eff_mapq < 10
+                                || !r.mate_same_chr
+                                || r.flags & scan::PAIRED == 0
+                                || r.flags & scan::MATE_UNMAPPED != 0
+                                || r.mate_pos < 0
+                            {
+                                continue;
+                            }
+                            let rev = r.flags & scan::REVERSE != 0;
+                            let mrev = r.flags & scan::MATE_REVERSE != 0;
+                            let span_tl = if !rev
+                                && mrev
+                                && r.pos < cand.start - 10
+                                && r.mate_pos > cand.end - mate_slack
+                                && r.tlen > min_tl_ok
+                                && r.tlen <= max_tl
+                            {
+                                Some(r.tlen)
+                            } else if rev
+                                && !mrev
+                                && r.pos > cand.end - mate_slack
+                                && r.mate_pos < cand.start - 10
+                                && -r.tlen > min_tl_ok
+                                && -r.tlen <= max_tl
+                            {
+                                Some(-r.tlen)
+                            } else {
+                                None
+                            };
+                            if let Some(tl) = span_tl {
+                                span_all_frags.insert(r.frag);
+                                if tl >= min_tl {
+                                    span_del_frags.insert(r.frag);
+                                }
+                            }
+                        }
+                        let span_all_pe = span_all_frags.len();
+                        let span_del_pe = span_del_frags.len();
+                        // A normal REF pair spanning [cand.start - 10, cand.end - mate_slack] is
+                        // conditioned on TLEN >= del_len + rlen - mate_slack + 10. Subtract the
+                        // expected conditional REF right-tail so high-depth REF background does
+                        // not mask `phys_short` on hairpin/loop-out artifacts.
+                        let min_span_tl = del_len + rlen - (mate_slack as f64) + 10.0;
+                        let p_reach =
+                            (1.0 - insert_cdf_le(&ctx.cfg.insert_cdf, min_span_tl, mu, sig))
+                                .max(1e-4);
+                        let p_hi = (1.0
+                            - insert_cdf_le(&ctx.cfg.insert_cdf, f64::from(min_tl), mu, sig))
+                        .max(0.0);
+                        let exp_bg = (span_all_pe as f64) * (p_hi / p_reach).min(1.0);
+                        let excess_span_pe = (span_del_pe as f64 - exp_bg).max(0.0);
+                        let span_gap = mu - 2.0 * rlen;
+                        let eff_junc_span = (2.0 * (rlen - 2.0 * JUNCTION_ANCHOR as f64)).max(1.0);
+                        let exp_pe = if span_gap > 0.0 {
+                            (alt_frags.len() as f64) * (span_gap / eff_junc_span).min(2.0)
+                        } else {
+                            0.0
+                        };
+                        let phys_short = if alt_phys.len() >= 3 {
+                            alt_phys.sort_unstable();
+                            let p75 = f64::from(alt_phys[(alt_phys.len() * 3) / 4]);
+                            let thresh = if alt_phys.len() >= 4 {
+                                mu - sig
+                            } else {
+                                mu - 1.2 * sig
+                            };
+                            p75 < thresh
+                                && (span_gap <= 0.0
+                                    || excess_span_pe < (0.60 * exp_pe).max(4.0))
+                        } else {
+                            false
+                        };
+                        let missing_span_pe = span_gap > 0.0
+                            && del_len >= min_span_del
+                            && (span_del_pe as f64) < 0.25 * exp_pe
+                            && span_del_pe <= 3;
+                        if phys_short || missing_span_pe {
+                            call.del_phys_collapsed = true;
+                        }
+                    }
                 }
             }
             call.assembled = true;
@@ -1067,7 +1459,9 @@ fn verify_local_cluster(
                 let (gt_som, gq_som, _) =
                     call::genotype_somatic(call.frags.len() as u32, call.ref_reads);
                 call.gt = gt_som;
-                call.qual = ((h_ll - best_no_sv) * 10.0 / std::f64::consts::LN_10).clamp(0.0, 999.0);
+                let raw_q = ((h_ll - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0);
+                call.raw_qual = raw_q;
+                call.qual = raw_q.min(999.0);
                 call.gq = call.qual.min(99.0).max(gq_som);
             } else {
                 let (_, gq_bin, _) = call::genotype(call.frags.len() as u32, call.ref_reads);
@@ -1075,7 +1469,9 @@ fn verify_local_cluster(
                 call.gq = ((best - other) * 10.0 / std::f64::consts::LN_10)
                     .min(99.0)
                     .max(gq_bin);
-                call.qual = ((best - best_no_sv) * 10.0 / std::f64::consts::LN_10).clamp(0.0, 999.0);
+                let raw_q = ((best - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0);
+                call.raw_qual = raw_q;
+                call.qual = raw_q.min(999.0);
             }
             call.gap_reads = call.frags.len() as u32;
             if ctx.cfg.normal_bam.is_some()
@@ -1161,6 +1557,9 @@ fn verify_oh_pair(
     let mut right_ext_n = 0usize;
     let mut left_alt_n = 0usize;
     let mut right_alt_n = 0usize;
+    let mut alt_sp_tr: Vec<f64> = Vec::new();
+    let mut alt_cens_d: Vec<f64> = Vec::new();
+    let mut alt_clip_seen: FxHashSet<u64> = FxHashSet::default();
     let mut ref_frags = FxHashSet::default();
     let mut ref_l_frags = FxHashSet::default();
     let mut ref_r_frags = FxHashSet::default();
@@ -1170,6 +1569,19 @@ fn verify_oh_pair(
     let wide_pair = (ohp.r_brk - ohp.l_brk).abs() >= 120;
     let brk_lo = oh_min - 50;
     let brk_hi = oh_max + 50;
+
+    let mu = ctx.cfg.insert_median;
+    let sig = ctx.cfg.insert_sigma.max(20.0);
+    let rlen_f = ctx.cfg.read_length.max(50) as f64;
+    let rlen_i = ctx.cfg.read_length.max(50);
+    let (tr_lo, tr_hi) = if mu > 0.0 {
+        tr_span_wide(ctx.fasta, ctx.contig_name, oh_min, oh_max)
+    } else {
+        (oh_min, oh_max)
+    };
+    let surv_max_tl = (mu + 4.0 * sig) as i32;
+    let min_conc_tl = (rlen_f / 3.0).max(20.0) as i32;
+    let surv_obs = collect_ins_surv_obs(ctx.reads, tr_lo, tr_hi, rlen_i, mu, sig);
 
     for r in ctx.reads {
         if r.pos + (r.seq.len() as i64) < lo - 100 || r.pos > hi + 100 {
@@ -1238,6 +1650,7 @@ fn verify_oh_pair(
         let right_ok =
             right_cand && rhit.is_some_and(|(_, _, crr, _, _)| !(bg_m <= 3 && bg_c <= crr + 2.0));
         let mut is_alt = false;
+        let mut is_left_alt = false;
         let hq = r.eff_mapq >= HQ_ANCHOR_MAPQ && r.has_sv_clip;
         if left_ok && (!right_ok || lhit.unwrap().2 <= rhit.unwrap().2) {
             left_frags.insert(r.frag);
@@ -1249,6 +1662,7 @@ fn verify_oh_pair(
                 left_ext_n += 1;
             }
             is_alt = true;
+            is_left_alt = true;
         } else if right_ok {
             right_frags.insert(r.frag);
             if hq {
@@ -1259,6 +1673,44 @@ fn verify_oh_pair(
                 right_ext_n += 1;
             }
             is_alt = true;
+        }
+        if is_alt && r.flags & scan::PAIRED != 0 {
+            let mate_unm = r.flags & scan::MATE_UNMAPPED != 0;
+            let rev = r.flags & scan::REVERSE != 0;
+            let mrev = r.flags & scan::MATE_REVERSE != 0;
+            let atl = r.tlen.abs();
+            let is_merged = r.seq.len() as i64 > ctx.cfg.read_length + 4;
+            let facing_ins = (is_left_alt && !rev) || (!is_left_alt && rev);
+            // Exact partition of all facing paired ALT fragments (deduplicated per fragment):
+            // either the mate crossed past `[tr_lo, tr_hi]` (contributes exact spanning `|TLEN|`
+            // to `alt_sp_tr`) or it did not (contributes censoring threshold `c_i` to `alt_cens_d`,
+            // with `F < c_i + S`).
+            if (facing_ins || is_merged) && alt_clip_seen.insert(r.frag) {
+                let crossed = if is_merged {
+                    atl > min_conc_tl && atl < surv_max_tl
+                } else {
+                    !mate_unm
+                        && r.mate_same_chr
+                        && r.mate_pos >= 0
+                        && atl > min_conc_tl
+                        && atl < surv_max_tl
+                        && ((is_left_alt && mrev && r.tlen > 0 && r.mate_pos >= tr_hi - 10)
+                            || (!is_left_alt
+                                && !mrev
+                                && r.tlen < 0
+                                && r.mate_pos + rlen_i <= tr_lo + 10))
+                };
+                if crossed {
+                    alt_sp_tr.push(f64::from(atl));
+                } else if facing_ins {
+                    let cens_c = if is_left_alt {
+                        ((tr_hi - 10 - r.pos).max(0) as f64 + rlen_f).max(rlen_f)
+                    } else {
+                        ((r.ref_end - (tr_lo + 10)).max(0) as f64 + rlen_f).max(rlen_f)
+                    };
+                    alt_cens_d.push(cens_c);
+                }
+            }
         }
         if !is_alt {
             let alt_best = lhit
@@ -1351,6 +1803,54 @@ fn verify_oh_pair(
     } else {
         ref_frags.len() as u32
     };
+    // Evidence-of-Absence paired-end Bayes factor (`ln P(data | S=0) - ln P(data | S=min_len)`):
+    // tests H0 (S=0) directly against H1 (S=min_len) on all `OhPair` insertions (including
+    // MEI-upgraded calls, where genuine MEIs have unmapped/interchromosomal censored mates
+    // pushing strongly toward S > 0) using fragment-deduplicated flanking-pair crossing survival
+    // (capped at `f_reach <= mu + sig`) and a matched-distribution censored likelihood on facing
+    // verified ALT fragments, both evaluated from the same empirical insert-size CDF.
+    if mu > 0.0 && alt_sp_tr.len() + alt_cens_d.len() >= 4 {
+        let min_s = ctx.cfg.min_len.max(50) as f64;
+        let tr_w = (tr_hi - tr_lo).max(0) as f64;
+        let tot_ad = call.frags.len() + call.ref_reads as usize;
+        let af = if tot_ad > 0 {
+            call.frags.len() as f64 / tot_ad as f64
+        } else {
+            0.5
+        };
+        let eff_af = af.clamp(0.03, 1.0);
+        let cdf = &ctx.cfg.insert_cdf;
+        let bin_h = (0.25 * sig).max(15.0);
+        // Match `insert_cdf_le`'s Laplace tail smoothing (`0.5 / (n + 1)`) so a fragment crossing
+        // past `cdf[n - 1]` under `S = min_s` cannot create a ~4.8-nat artificial floor cliff.
+        let bin_floor = if cdf.len() >= 100 {
+            0.5 / (cdf.len() as f64 + 1.0)
+        } else {
+            1e-6
+        };
+        let ll_clip = |s: f64| -> f64 {
+            let mut tot = 0.0f64;
+            for &t in &alt_sp_tr {
+                let x = t + s;
+                let p_hi = insert_cdf_le(cdf, x + bin_h, mu, sig);
+                let p_lo = insert_cdf_le(cdf, x - bin_h, mu, sig);
+                tot += (p_hi - p_lo).max(bin_floor).ln();
+            }
+            for &c_i in &alt_cens_d {
+                let p = insert_cdf_le(cdf, c_i + s, mu, sig).max(bin_floor);
+                tot += p.ln();
+            }
+            tot
+        };
+        let eoa_c = ll_clip(0.0) - ll_clip(min_s);
+        let eoa_s = (surv_obs.len() >= 10)
+            .then(|| ins_surv_eoa(&surv_obs, cdf, tr_w, rlen_f, mu, sig, eff_af, min_s));
+        if eoa_s.is_some_and(|es| es > 0.0 && eoa_c > 0.0 && es + eoa_c > 2.5)
+            || (eoa_c > 4.0 && eoa_s.unwrap_or(0.0) >= -0.5)
+        {
+            call.ins_no_contract = true;
+        }
+    }
     (call.gt, call.gq, call.qual) =
         call::genotype_for(call.frags.len() as u32, call.ref_reads, ctx.cfg.somatic);
     if ctx.cfg.normal_bam.is_some() {
@@ -1573,5 +2073,173 @@ mod tests {
             m_ref >= MAX_MISMATCHES,
             "expected ungapped placement on ref_hap to saturate MAX_MISMATCHES ({MAX_MISMATCHES}), got {m_ref}"
         );
+    }
+
+    #[test]
+    fn norm_cdf_matches_standard_quantiles() {
+        assert!((norm_cdf(0.0) - 0.5).abs() < 1e-6);
+        assert!((norm_cdf(1.959_964) - 0.975).abs() < 1e-5);
+        assert!((norm_cdf(-1.959_964) - 0.025).abs() < 1e-5);
+        assert!((norm_cdf(3.0) - 0.998_650_1).abs() < 1e-5);
+        assert!((norm_cdf(-3.0) - 0.001_349_9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn del_alt_phys_len_routes_all_four_split_geometries_correctly() {
+        let mk = |pos: i64, ref_end: i64, flags: u16, tlen: i32, mate_pos: i64, clip_len: u16| AsmRead {
+            seq: vec![b'A'; 150],
+            qual: vec![30; 150],
+            frag: 1,
+            pos,
+            ref_end,
+            mapq: 60,
+            eff_mapq: 60,
+            flags,
+            bwa_clean_nm: 255,
+            has_sv_clip: true,
+            has_cigar_del: false,
+            tlen,
+            mate_pos,
+            mate_same_chr: true,
+            clip_len,
+        };
+        // Real 400 bp deletion at [10_000, 10_400), true physical fragment length = 520 bp.
+        let (ds, de, dl) = (10_000, 10_400, 400);
+        // 1. Forward read left of DEL, mate right of DEL (TLEN = 520 + 400 = 920) -> 920 - 400 = 520.
+        let fwd_across = mk(9_900, 10_000, scan::PAIRED | scan::MATE_REVERSE, 920, 10_670, 50);
+        assert_eq!(del_alt_phys_len(&fwd_across, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
+        // 2. Reverse read left of DEL, right-clipped at del_start (clip=50), mate upstream (TLEN = -470):
+        //    must NOT subtract del_len! Physical length = 470 + 50 = 520.
+        let rev_same_left = mk(9_900, 10_000, scan::PAIRED | scan::REVERSE, -470, 9_530, 50);
+        assert_eq!(del_alt_phys_len(&rev_same_left, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
+        // 3. Reverse read right of DEL, mate left of DEL (TLEN = -920) -> 920 - 400 = 520.
+        let rev_across = mk(10_400, 10_500, scan::PAIRED | scan::REVERSE, -920, 9_580, 50);
+        assert_eq!(del_alt_phys_len(&rev_across, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
+        // 4. Forward read right of DEL, left-clipped at del_end (clip=50), mate downstream (TLEN = +470):
+        //    must NOT subtract del_len! Physical length = 470 + 50 = 520.
+        let fwd_same_right = mk(10_400, 10_500, scan::PAIRED | scan::MATE_REVERSE, 470, 10_720, 50);
+        assert_eq!(del_alt_phys_len(&fwd_same_right, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
+    }
+
+    #[test]
+    fn ins_surv_eoa_paired_end_simulation_deduplicates_and_uses_empirical_cdf() {
+        // Simulate full paired-end fragments (both fwd and rev AsmReads) from a right-skewed
+        // log-normal-like empirical fragment distribution around a repeat [10_000, 10_040),
+        // exercising `collect_ins_surv_obs` + `ins_surv_eoa` end-to-end.
+        let (tr_lo, tr_hi, rlen) = (10_000i64, 10_040i64, 150i64);
+        let tr_w = (tr_hi - tr_lo) as f64;
+        // Generate 2,000 right-skewed empirical fragment lengths (shifted Erlang-4).
+        fn next_u01(rng: &mut u64) -> f64 {
+            *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        }
+        fn sample_frag_len(rng: &mut u64) -> i32 {
+            let mut s = 0.0;
+            for _ in 0..4 {
+                s -= next_u01(rng).clamp(1e-9, 1.0 - 1e-9).ln();
+            }
+            (220.0 + 75.0 * s).round().clamp(160.0, 1800.0) as i32
+        }
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut cdf: Vec<i32> = (0..2_000).map(|_| sample_frag_len(&mut rng)).collect();
+        cdf.sort_unstable();
+        let mu = f64::from(cdf[cdf.len() / 2]);
+        let mut devs: Vec<f64> = cdf.iter().map(|&v| (f64::from(v) - mu).abs()).collect();
+        devs.sort_by(f64::total_cmp);
+        let sig = 1.4826 * devs[devs.len() / 2];
+
+        let mut sim_reads = |true_s: i64, af: f64| -> Vec<AsmRead> {
+            let mut reads = Vec::new();
+            let mut frag = 1u64;
+            // Uniformly tile fragment start positions across [tr_lo - 900, tr_hi + 200).
+            for start in (tr_lo - 900..tr_hi + 200).step_by(2) {
+                let fl = i64::from(sample_frag_len(&mut rng));
+                let is_alt = next_u01(&mut rng) < af;
+                let s = if is_alt { true_s } else { 0 };
+                // Map haplotype coordinates `[start, start + rlen)` and `[start + fl - rlen, start + fl)`
+                // back to reference coordinates around an insertion of length `s` at `tr_lo`.
+                let map_to_ref = |hap_pos: i64| -> Option<i64> {
+                    if hap_pos < tr_lo {
+                        Some(hap_pos)
+                    } else if hap_pos >= tr_lo + s {
+                        Some(hap_pos - s)
+                    } else {
+                        None // falls inside inserted sequence -> unmapped
+                    }
+                };
+                let ref_r1_start = map_to_ref(start);
+                let ref_r2_start = map_to_ref(start + fl - rlen);
+                if let Some(lp) = ref_r1_start
+                    && lp + rlen <= tr_lo
+                {
+                    let (mflags, mpos, tl) = match ref_r2_start {
+                        Some(mp) => (
+                            scan::PAIRED | scan::MATE_REVERSE,
+                            mp,
+                            (mp + rlen - lp) as i32,
+                        ),
+                        None => (scan::PAIRED | scan::MATE_UNMAPPED, -1, 0),
+                    };
+                    reads.push(AsmRead {
+                        seq: vec![b'A'; rlen as usize],
+                        qual: vec![30; rlen as usize],
+                        frag,
+                        pos: lp,
+                        ref_end: lp + rlen,
+                        mapq: 60,
+                        eff_mapq: 60,
+                        flags: mflags,
+                        bwa_clean_nm: 0,
+                        has_sv_clip: false,
+                        has_cigar_del: false,
+                        tlen: tl,
+                        mate_pos: mpos,
+                        mate_same_chr: ref_r2_start.is_some(),
+                        clip_len: 0,
+                    });
+                }
+                if let Some(mp) = ref_r2_start
+                    && mp >= tr_hi
+                {
+                    let (mflags, lpos, tl) = match ref_r1_start {
+                        Some(lp) => (scan::PAIRED | scan::REVERSE, lp, -((mp + rlen - lp) as i32)),
+                        None => (scan::PAIRED | scan::REVERSE | scan::MATE_UNMAPPED, -1, 0),
+                    };
+                    reads.push(AsmRead {
+                        seq: vec![b'A'; rlen as usize],
+                        qual: vec![30; rlen as usize],
+                        frag,
+                        pos: mp,
+                        ref_end: mp + rlen,
+                        mapq: 60,
+                        eff_mapq: 60,
+                        flags: mflags,
+                        bwa_clean_nm: 0,
+                        has_sv_clip: false,
+                        has_cigar_del: false,
+                        tlen: tl,
+                        mate_pos: lpos,
+                        mate_same_chr: ref_r1_start.is_some(),
+                        clip_len: 0,
+                    });
+                }
+                frag += 1;
+            }
+            reads
+        };
+
+        let r_null = sim_reads(0, 0.5);
+        let obs_null = collect_ins_surv_obs(&r_null, tr_lo, tr_hi, rlen, mu, sig);
+        let r_ins50 = sim_reads(50, 0.5);
+        let obs_ins50 = collect_ins_surv_obs(&r_ins50, tr_lo, tr_hi, rlen, mu, sig);
+        let r_ins150 = sim_reads(150, 0.5);
+        let obs_ins150 = collect_ins_surv_obs(&r_ins150, tr_lo, tr_hi, rlen, mu, sig);
+
+        assert!(obs_null.len() >= 50);
+        // Verify x cap: every observation satisfies `x + rlen - 20 <= mu + sig`.
+        assert!(obs_null.iter().all(|&(x, _)| x + (rlen as f64) - 20.0 <= mu + sig + 1e-6));
+        assert!(ins_surv_eoa(&obs_null, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) > 0.5);
+        assert!(ins_surv_eoa(&obs_ins50, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) < -0.5);
+        assert!(ins_surv_eoa(&obs_ins150, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) < -3.0);
     }
 }

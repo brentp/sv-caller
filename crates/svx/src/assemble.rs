@@ -36,6 +36,9 @@ pub struct RawRead {
     pub has_sv_clip: bool,
     pub has_cigar_del: bool,
     pub tlen: i32,
+    pub mate_pos: i64,
+    pub mate_same_chr: bool,
+    pub clip_len: u16,
 }
 
 impl RawRead {
@@ -48,10 +51,14 @@ impl RawRead {
             ref_end: self.ref_end,
             mapq: if self.unmapped { 0 } else { self.mapq },
             eff_mapq,
+            flags: self.flags,
             bwa_clean_nm: self.bwa_clean_nm,
             has_sv_clip: self.has_sv_clip,
             has_cigar_del: self.has_cigar_del,
             tlen: self.tlen,
+            mate_pos: self.mate_pos,
+            mate_same_chr: self.mate_same_chr,
+            clip_len: self.clip_len,
         }
     }
 }
@@ -67,16 +74,20 @@ pub struct AsmRead {
     pub mapq: u8,
     /// Effective MAPQ after local mate-MAPQ rescue (used for read-likelihood scoring).
     pub eff_mapq: u8,
+    pub flags: u16,
     pub bwa_clean_nm: u8,
     pub has_sv_clip: bool,
     pub has_cigar_del: bool,
     pub tlen: i32,
+    pub mate_pos: i64,
+    pub mate_same_chr: bool,
+    pub clip_len: u16,
 }
 
-/// A balanced small CIGAR indel (4..=28 bp) observed on a clean high-MAPQ unclipped alignment.
-/// Offered as a non-SV consensus background haplotype in `verify_local_cluster` so ungapped read
-/// placement cannot penalize real small indels against `ref_hap` and let frame-shifted tandem-repeat
-/// SV candidates hijack those reads.
+/// A balanced sub-SV small CIGAR indel (`4..=(min_len - 5)` bp) observed on a clean high-MAPQ
+/// unclipped alignment. Offered as a non-SV consensus background haplotype in
+/// `verify_local_cluster` so ungapped read placement cannot penalize real small indels against
+/// `ref_hap` and let frame-shifted tandem-repeat SV candidates hijack those reads.
 #[derive(Clone, Debug)]
 pub struct SmallIndelObs {
     pub pos: i64,
@@ -398,10 +409,14 @@ pub fn prepare_tile_reads(
                             ref_end: fwd.ref_end.max(rev.ref_end),
                             mapq: pair_mapq,
                             eff_mapq: pair_mapq,
+                            flags: fwd.flags,
                             bwa_clean_nm: 255,
                             has_sv_clip: fwd.has_sv_clip || rev.has_sv_clip,
                             has_cigar_del: fwd.has_cigar_del || rev.has_cigar_del,
                             tlen: fwd.tlen,
+                            mate_pos: rev.pos,
+                            mate_same_chr: fwd.mate_same_chr,
+                            clip_len: fwd.clip_len.max(rev.clip_len),
                         });
                         continue;
                     }

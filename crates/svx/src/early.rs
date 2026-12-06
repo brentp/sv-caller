@@ -84,6 +84,9 @@ pub struct EarlyConfig {
     pub threads: usize,
     pub insert_median: f64,
     pub insert_sigma: f64,
+    /// Sorted empirical concordant FR template lengths sampled from the BAM/CRAM (up to 4,096
+    /// values) for non-parametric tail CDF evaluation in paired-end verification.
+    pub insert_cdf: Vec<i32>,
     pub read_length: i64,
     pub min_len: i64,
     pub min_support: usize,
@@ -293,10 +296,10 @@ impl InsSignals {
 #[derive(Default)]
 struct ChunkRearrSignals {
     clip_sites: Vec<(i64, bool, u64)>,
-    /// Potential discordant inward-left reads (left_end, mate_pos, tlen, frag) to verify mate MAPQ >= 20.
-    disc_left: Vec<(i64, i64, i64, u64)>,
-    /// All MAPQ >= 20 reverse reads with |tlen| > discordant_lim: (frag, pos) for mate verification without MQ tags.
-    disc_right_ok: Vec<(u64, i64)>,
+    /// Potential discordant inward-left reads (left_end, mate_pos, tlen, frag, hi_mm) to verify mate MAPQ >= 20.
+    disc_left: Vec<(i64, i64, i64, u64, bool)>,
+    /// All MAPQ >= 20 reverse reads with |tlen| > discordant_lim: (frag, pos, hi_mm) for mate verification without MQ tags.
+    disc_right_ok: Vec<(u64, i64, bool)>,
     /// Outward-facing RF reads (pos, mate_pos, frag) and right-mate verification (frag, pos, ref_end).
     rf_left: Vec<(i64, i64, u64)>,
     rf_right_ok: Vec<(u64, i64, i64)>,
@@ -318,8 +321,8 @@ struct ChunkRearrSignals {
 #[derive(Default)]
 struct ContigRearrAccum {
     clip_sites: Vec<(i64, bool, u64)>,
-    disc_left: Vec<(i64, i64, i64, u64)>,
-    disc_right_set: FxHashSet<(u64, i64)>,
+    disc_left: Vec<(i64, i64, i64, u64, bool)>,
+    disc_right_map: FxHashMap<(u64, i64), bool>,
     rf_left: Vec<(i64, i64, u64)>,
     rf_right_map: FxHashMap<(u64, i64), i64>,
     inv_ff_left: Vec<(i64, i64, u64)>,
@@ -345,7 +348,9 @@ impl ContigRearrAccum {
     fn merge(&mut self, chunk: ChunkRearrSignals) {
         self.clip_sites.extend(chunk.clip_sites);
         self.disc_left.extend(chunk.disc_left);
-        self.disc_right_set.extend(chunk.disc_right_ok);
+        for (f, p, hi_mm) in chunk.disc_right_ok {
+            self.disc_right_map.insert((f, p), hi_mm);
+        }
         self.rf_left.extend(chunk.rf_left);
         for (f, p, re) in chunk.rf_right_ok {
             self.rf_right_map.insert((f, p), re);
@@ -362,12 +367,18 @@ impl ContigRearrAccum {
     }
 
     fn finalize(mut self, ev: &mut ContigEvidence) -> FinalizedRearr {
-        for (left_end, right_start, tlen, frag) in self.disc_left {
-            if self.disc_right_set.contains(&(frag, right_start)) {
-                ev.pairs.push(ScanPair { left_end, right_start, tlen, frag });
+        for (left_end, right_start, tlen, frag, l_hi_mm) in self.disc_left {
+            if let Some(&r_hi_mm) = self.disc_right_map.get(&(frag, right_start)) {
+                ev.pairs.push(ScanPair {
+                    left_end,
+                    right_start,
+                    tlen,
+                    frag,
+                    hi_mm: l_hi_mm || r_hi_mm,
+                });
             }
         }
-        drop(self.disc_right_set);
+        drop(self.disc_right_map);
         let rf_pairs: Vec<(i64, i64, u64)> = self
             .rf_left
             .into_iter()
@@ -441,6 +452,7 @@ fn record_owned_mapped_signals(
     mate_tid_opt: Option<usize>,
     same_chr: bool,
     discordant_lim: i64,
+    disc_hi_mm: bool,
     mei_members: &mut Vec<mei::Member>,
     ins: &mut InsSignals,
     rearr: &mut ChunkRearrSignals,
@@ -541,9 +553,9 @@ fn record_owned_mapped_signals(
             let mpos = usize::from(mstart) as i64 - 1;
             if same_chr {
                 if !rev && mate_rev && tlen > discordant_lim && tlen <= MAX_INTRA_SPAN {
-                    rearr.disc_left.push((ref_end, mpos, tlen, dec.frag));
+                    rearr.disc_left.push((ref_end, mpos, tlen, dec.frag, disc_hi_mm));
                 } else if rev && !mate_rev && (-tlen) > discordant_lim && (-tlen) <= MAX_INTRA_SPAN {
-                    rearr.disc_right_ok.push((dec.frag, dec.pos));
+                    rearr.disc_right_ok.push((dec.frag, dec.pos, disc_hi_mm));
                 }
                 if rev && !mate_rev && mpos > dec.pos + MIN_RF_SEP && mpos - dec.pos <= MAX_INTRA_SPAN {
                     rearr.rf_left.push((dec.pos, mpos, dec.frag));
@@ -725,6 +737,9 @@ fn process_chunk(
         let mut bwa_clean_nm: u8 = 255;
         let mut has_sv_clip = dec.unmapped;
         let mut has_cigar_del = false;
+        let mut read_clip_len: u16 = 0;
+        let mut mate_pos: i64 = -1;
+        let mut mate_same_chr = false;
         let owned = dec.pos >= chunk_start && dec.pos < chunk_end;
 
         if !dec.unmapped {
@@ -733,6 +748,8 @@ fn process_chunk(
             let mut max_clip = 0u32;
             let mut max_indel = 0u32;
             let mut ind_sum = 0u32;
+            let mut aligned_bases = 0u32;
+            let max_small_indel = ctx.cfg.min_len.saturating_sub(5).max(4) as u32;
             let mut small_cand: Option<(i64, u16, usize, usize)> = None;
             let mut small_cand_many = false;
             let ops = aln::cigar_ops(rec)?;
@@ -741,6 +758,7 @@ fn process_chunk(
                 match op {
                     b'M' | b'=' | b'X' => {
                         depth.add_span(r, r + i64::from(len), dec.mapq, chunk_start, chunk_end);
+                        aligned_bases = aligned_bases.saturating_add(len);
                         r += i64::from(len);
                         q += len as usize;
                     }
@@ -748,7 +766,7 @@ fn process_chunk(
                         if op == b'D' {
                             max_indel = max_indel.max(len);
                             ind_sum = ind_sum.saturating_add(len);
-                            if (4..=28).contains(&len)
+                            if (4..=max_small_indel).contains(&len)
                                 && q >= 20
                                 && dec.seq.len().saturating_sub(q) >= 20
                             {
@@ -772,7 +790,7 @@ fn process_chunk(
                         max_indel = max_indel.max(len);
                         ind_sum = ind_sum.saturating_add(len);
                         let q_end = q + len as usize;
-                        if (4..=28).contains(&len)
+                        if (4..=max_small_indel).contains(&len)
                             && q >= 20
                             && dec.seq.len().saturating_sub(q_end) >= 20
                             && q_end <= dec.seq.len()
@@ -814,11 +832,31 @@ fn process_chunk(
                 }
             }
             ref_end = r;
+            read_clip_len = max_clip.min(u32::from(u16::MAX)) as u16;
             if max_clip >= 12 || max_indel >= 30 {
                 has_sv_clip = true;
             }
+            let tlen = i64::from(dec.tlen);
+            let mate_tid_opt = rec.mate_reference_sequence_id(header).transpose()?;
+            let same_chr = mate_tid_opt == rec.reference_sequence_id(header).transpose()?;
+            mate_same_chr = same_chr;
+            if dec.flags & scan::PAIRED != 0 && dec.flags & scan::MATE_UNMAPPED == 0 {
+                mate_pos = rec
+                    .mate_alignment_start()
+                    .transpose()?
+                    .map_or(-1, |s| usize::from(s) as i64 - 1);
+            }
             let need_small = small_cand.is_some() && !small_cand_many;
-            if dec.mapq >= 20 && max_clip < 8 && (max_indel < 12 || need_small) {
+            let need_clean_nm = dec.mapq >= 20 && max_clip < 8 && (max_indel < 12 || need_small);
+            let need_disc_nm = owned
+                && dec.mapq >= 20
+                && dec.flags & scan::PAIRED != 0
+                && dec.flags & scan::MATE_UNMAPPED == 0
+                && same_chr
+                && tlen.abs() > discordant_lim
+                && tlen.abs() <= MAX_INTRA_SPAN;
+            let mut disc_hi_mm = false;
+            if need_clean_nm || need_disc_nm {
                 let nm = match aln::edit_distance(rec)? {
                     Some(n) => Some(n),
                     None if is_cram => {
@@ -853,25 +891,28 @@ fn process_chunk(
                     None => None,
                 };
                 if let Some(n) = nm {
-                    if max_indel < 12 {
-                        bwa_clean_nm = n.clamp(0, 254) as u8;
+                    if need_clean_nm {
+                        if max_indel < 12 {
+                            bwa_clean_nm = n.clamp(0, 254) as u8;
+                        }
+                        if need_small
+                            && n <= i64::from(ind_sum) + 2
+                            && let Some((ipos, del_len, q_lo, q_hi)) = small_cand
+                        {
+                            win_small_indels.push(SmallIndelObs {
+                                pos: ipos,
+                                del_len,
+                                ins_seq: dec.seq[q_lo..q_hi].to_vec(),
+                                frag: dec.frag,
+                            });
+                        }
                     }
-                    if need_small
-                        && n <= i64::from(ind_sum) + 2
-                        && let Some((ipos, del_len, q_lo, q_hi)) = small_cand
-                    {
-                        win_small_indels.push(SmallIndelObs {
-                            pos: ipos,
-                            del_len,
-                            ins_seq: dec.seq[q_lo..q_hi].to_vec(),
-                            frag: dec.frag,
-                        });
+                    if need_disc_nm {
+                        let mm = (n - i64::from(ind_sum)).max(0);
+                        disc_hi_mm = mm >= 6 && mm * 20 >= i64::from(aligned_bases.max(1));
                     }
                 }
             }
-            let tlen = i64::from(dec.tlen);
-            let mate_tid_opt = rec.mate_reference_sequence_id(header).transpose()?;
-            let same_chr = mate_tid_opt == rec.reference_sequence_id(header).transpose()?;
             if owned && dec.mapq >= 20 {
                 record_owned_mapped_signals(
                     rec,
@@ -883,6 +924,7 @@ fn process_chunk(
                     mate_tid_opt,
                     same_chr,
                     discordant_lim,
+                    disc_hi_mm,
                     &mut mei_members,
                     &mut ins,
                     &mut rearr,
@@ -911,6 +953,9 @@ fn process_chunk(
                 has_sv_clip,
                 has_cigar_del,
                 tlen: dec.tlen,
+                mate_pos,
+                mate_same_chr,
+                clip_len: read_clip_len,
             });
         }
         Ok(())
@@ -1190,7 +1235,7 @@ fn parse_region(spec: &str, contig_len: i64) -> (String, i64, i64) {
     (spec.to_owned(), 0, contig_len)
 }
 
-type SampledBamStats = (f64, Option<(f64, f64)>, Option<i64>);
+type SampledBamStats = (f64, Option<(f64, f64)>, Option<i64>, Vec<i32>);
 
 /// Quickly sample up to 24 evenly-spaced 4 kb windows across `[reg_start, reg_end)` to estimate
 /// chromosome/region median depth, insert-size distribution, and read length before assembly,
@@ -1276,15 +1321,16 @@ fn sample_bam_stats(
     }
     depths.sort_by(f64::total_cmp);
     let est_depth = if depths.is_empty() { 30.0 } else { depths[depths.len() / 2] };
-    let est_insert = if tlens.len() >= 100 {
+    let (est_insert, est_cdf) = if tlens.len() >= 100 {
         tlens.sort_unstable();
         let med = tlens[tlens.len() / 2] as f64;
         let mut devs: Vec<f64> = tlens.iter().map(|&t| (t as f64 - med).abs()).collect();
         devs.sort_by(f64::total_cmp);
         let sigma = (1.4826 * devs[devs.len() / 2]).max(25.0);
-        Some((med, sigma))
+        let cdf: Vec<i32> = tlens.iter().map(|&t| t as i32).collect();
+        (Some((med, sigma)), cdf)
     } else {
-        None
+        (None, Vec::new())
     };
     let est_rlen = if !rlens.is_empty() {
         rlens.sort_unstable();
@@ -1292,7 +1338,7 @@ fn sample_bam_stats(
     } else {
         None
     };
-    Ok((est_depth, est_insert, est_rlen))
+    Ok((est_depth, est_insert, est_rlen, est_cdf))
 }
 
 pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
@@ -1362,6 +1408,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
 
     let mut fallback_insert: Option<(f64, f64)> = None;
     let mut fallback_rlen: Option<i64> = None;
+    let mut fallback_cdf: Vec<i32> = Vec::new();
     let mut calls_by_tid: FxHashMap<usize, Vec<Call>> = FxHashMap::default();
     let mut bnd_data_all: Vec<ContigBndData> = Vec::new();
 
@@ -1381,6 +1428,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             *contig_len,
             &mut fallback_insert,
             &mut fallback_rlen,
+            &mut fallback_cdf,
         )?;
         calls_by_tid.entry(*tid).or_default().extend(calls);
         if targets.len() >= 2 {
@@ -1705,11 +1753,12 @@ fn run_region(
     contig_len: i64,
     fallback_insert: &mut Option<(f64, f64)>,
     fallback_rlen: &mut Option<i64>,
+    fallback_cdf: &mut Vec<i32>,
 ) -> std::io::Result<(Vec<Call>, ContigBndData)> {
     let started = Instant::now();
     let prof = std::env::var_os("SVX_PROFILE").is_some();
     let mut cfg = base_cfg.clone();
-    let (raw_est_median_depth, est_insert, est_rlen) =
+    let (raw_est_median_depth, est_insert, est_rlen, est_cdf) =
         sample_bam_stats(reader, header, &cfg.bam, tid, chrom, reg_start, reg_end)?;
     let (est_median_depth, downsample_keep) = if raw_est_median_depth > MAX_TILE_DEPTH {
         let thresh = ((DOWNSAMPLE_TARGET_DEPTH / raw_est_median_depth) * DOWNSAMPLE_MOD as f64)
@@ -1726,10 +1775,14 @@ fn run_region(
     if let Some(rl) = est_rlen {
         *fallback_rlen = Some(rl);
     }
+    if !est_cdf.is_empty() {
+        *fallback_cdf = est_cdf.clone();
+    }
     let (ins_med, ins_sig, rlen) =
         cfg.resolved_library(est_insert.or(*fallback_insert), est_rlen.or(*fallback_rlen));
     cfg.insert_median = ins_med;
     cfg.insert_sigma = ins_sig;
+    cfg.insert_cdf = if !est_cdf.is_empty() { est_cdf } else { fallback_cdf.clone() };
     cfg.read_length = rlen;
 
     let chunks: Vec<(i64, i64)> = if let Some(cram_chunks) =
@@ -2425,6 +2478,9 @@ mod tests {
             has_sv_clip: true,
             has_cigar_del: false,
             tlen: 0,
+            mate_pos: -1,
+            mate_same_chr: false,
+            clip_len: 0,
         }
     }
 
@@ -2477,10 +2533,14 @@ mod tests {
                         ref_end: p as i64 + slen,
                         mapq: 60,
                         eff_mapq: 60,
+                        flags: 0,
                         bwa_clean_nm: 255,
                         has_sv_clip: true,
                         has_cigar_del: false,
                         tlen: 0,
+                        mate_pos: -1,
+                        mate_same_chr: false,
+                        clip_len: 0,
                     }
                 })
                 .collect()
@@ -2553,10 +2613,14 @@ mod tests {
                         ref_end: p as i64 + slen,
                         mapq: 60,
                         eff_mapq: 60,
+                        flags: 0,
                         bwa_clean_nm: 255,
                         has_sv_clip: true,
                         has_cigar_del: false,
                         tlen: 0,
+                        mate_pos: -1,
+                        mate_same_chr: false,
+                        clip_len: 0,
                     }
                 })
                 .collect()
@@ -2634,6 +2698,7 @@ mod tests {
             threads: 1,
             insert_median: 400.0,
             insert_sigma: 80.0,
+            insert_cdf: Vec::new(),
             read_length: 151,
             min_len: 50,
             min_support: 3,

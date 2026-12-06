@@ -374,3 +374,48 @@ Baseline `sv-harness` (`bc7fdd2`, binary SHA256 `a805e8e8…`) vs final binary `
 
 - **Somatic T/N & null splits (unchanged)**: COLO829 T/N panel **`60/62 (96.8% R), 0 FP (100.0% P, 98.4% F1)`** (vs GRIDSS `58/62`); `somatic100x` T+100×N and T+30×N **`72/90` strict / `74/90` loc, `0 FP`**; HG002 null splits **`4 PASS` (`chr19`) / `2 PASS` (`chr20`)**.
 - **Runtime & RSS (SSD)**: `COLO829T` `19` `288.6s → 311.7s` (`4.46 → 4.41 GB` RSS), `20` `354.3s → 374.3s` (`5.09 → 5.08 GB` RSS).
+
+## 13. Paired-End Physical Fragment Conservation, Per-Read Junction Likelihood & Empirical-CDF Insertion EoA (`phys8b`), 2026-12-06
+
+Baseline `2e77a88` (`sv-harness`) vs `phys8b` (`target/release/svx`, SHA256 `28b96e60bfa22396f2798d5c2501999ef5df5cb528b256fab92b9c6f224b4479`):
+
+### Structural Changes (`crates/svx/src/verify.rs`, `filter.rs`, `early.rs`, `call.rs`, `assemble.rs`, `vcf.rs`)
+1. **Empirical insert-size CDF (`EarlyConfig::insert_cdf`, `verify::insert_cdf_le`)**: Retains up to 4,096 sorted concordant FR template lengths sampled per contig by `sample_bam_stats` for non-parametric right-tail CDF evaluation (with Laplace smoothing `0.5/(n+1)` and Gaussian fallback when `< 100` samples).
+2. **Physical fragment-length conservation for assembled deletions (`DelPhysLen`)**: For assembled deletions `>= max(1.5*sigma, read_len)`, computes implied physical fragment length `del_alt_phys_len` across all four split-read geometries (`|TLEN| - del_len` when read and mate straddle the deletion; `|TLEN| + clip_len` for same-flank clipped reads) and subtracts the conditional REF right-tail background (`insert_cdf_le`) from spanning deletion pairs, using geometric expected spanning ratio `(mu - 2*rlen) / (2*(rlen - 2*JUNCTION_ANCHOR))`. Not bypassed by `loss_shown` (since inverted-Alu hairpins also dip coverage), exempting homozygous low-mappability deletions (`ref_reads == 0 && depth_ratio < 0.25`) and `PE >= 4`.
+3. **Monotonic per-read junction likelihood advantage (`LowReadQual`)**: Stores unclamped haplotype log-likelihood ratio `Call::raw_qual` in `verify_local_cluster` and filters unpaired (`PE == 0`) `LocalHap` deletions `>= read_len` with `raw_qual / alt_gap < 13.0` (`< 3.0` nats = `< 20:1` average Bayes factor per ALT fragment over the best no-SV background).
+4. **Empirical-CDF Evidence-of-Absence for `OhPair` insertions (`InsNoContract`)**: Replaces ad-hoc median contraction tests with a unified Bayes factor `ln P(data | S=0) - ln P(data | S=min_len)` over (a) fragment-deduplicated flanking-pair crossing survival (`frag & 1` left/right partitioning, `f_reach = x + rlen - 20 <= mu + sig`, crossing `F >= x + tr_w + S + rlen - 10`) around the 11-mer local repeat extent `[tr_lo, tr_hi]`, and (b) the complete censored likelihood of facing verified ALT fragments (`alt_sp_tr` empirical-CDF bin density with matching Laplace floor `0.5/(n+1)` + `alt_cens_d` censored CDF).
+5. **General `filter.rs` / `early.rs` cleanups**: Extended `LowMeiPe` (`MEI_PE_DEPTH_FRAC = 0.06`, unchanged) to all `c.family.is_some()` calls (`OhPair`-upgraded MEIs); extended `PairOnly DEL` `LowMqMaxDepth` (`pairs > 3*med`, `tot_d > 3.5*med`, `low_d/tot_d > 0.60`) to somatic mode; added `PairDelHighMm` (`>= 2/3` diverged pairs with `!loss_shown` rescue); tightened somatic `Rearr DUP` (`sa_reads < 2` for `DupFlatDepth`/`DupParalog`) and added `DepthNoise`-based `loss_shown_sigma(..., 1.5)` guard when `pairs <= 1` on non-TR somatic `SplitDup` and `Rearr` `Kind::Dup`; scaled `SmallIndelObs` upper bound to `min_len.saturating_sub(5).max(4)`.
+
+### Results: COLO829T Tumor-Only (Dev `chr19+20` & Blind Aggregates `chr18,21,22`)
+
+| Slice & Caller | Scope | Calls | Strict P | Strict R | Strict F1 | Loc P | Loc R | Loc F1 | Loc FP |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Dev `19+20` (`2e77a88`) | DEL+INS | 1,039 | 54.6% | 46.3% | 50.1% | 78.8% | 64.5% | 71.0% | 220 |
+| **Dev `19+20` (`phys8b`)** | **DEL+INS** | **982** | **57.5%** | **46.2%** | **51.3%** | **82.4%** | **64.3%** | **72.2%** | **173** |
+| Dev `19+20` (`2e77a88`) | DEL | 454 | 72.7% | 65.9% | 69.1% | 78.0% | 68.6% | 73.0% | 100 |
+| **Dev `19+20` (`phys8b`)** | **DEL** | **412** | **79.6%** | **65.7%** | **72.0%** | **84.5%** | **68.2%** | **75.4%** | **64** |
+| Dev `19+20` (`2e77a88`) | INS | 585 | 40.5% | 31.7% | 35.5% | 79.5% | 61.5% | 69.3% | 120 |
+| **Dev `19+20` (`phys8b`)** | **INS** | **570** | **41.6%** | **31.7%** | **36.0%** | **80.9%** | **61.3%** | **69.8%** | **109** |
+| Dev `19+20` (`2e77a88`) | Resolved (`SVLEN!=None`) | 771 | 73.5% | 46.3% | — | 82.4% | — | — | 136 |
+| **Dev `19+20` (`phys8b`)** | **Resolved (`SVLEN!=None`)** | **727** | **77.7%** | **46.2%** | — | **86.5%** | — | — | **98** |
+| Blind `18,21,22` (`2e77a88`) | DEL+INS | 1,186 | 57.9% | 46.5% | 51.6% | 79.3% | 59.7% | 68.1% | 245 |
+| **Blind `18,21,22` (`phys8b`)** | **DEL+INS** | **1,133** | **60.5%** | **46.5%** | **52.6%** | **82.3%** | **59.3%** | **68.9%** | **200** |
+| Blind `18,21,22` (`2e77a88`) | DEL | 546 | 72.2% | 63.0% | 67.3% | 79.5% | 66.5% | 72.4% | 112 |
+| **Blind `18,21,22` (`phys8b`)** | **DEL** | **513** | **76.6%** | **63.0%** | **69.2%** | **83.6%** | **65.8%** | **73.7%** | **84** |
+| Blind `18,21,22` (`2e77a88`) | INS | 640 | 45.8% | 33.8% | 38.9% | 79.2% | 54.4% | 64.5% | 133 |
+| **Blind `18,21,22` (`phys8b`)** | **INS** | **620** | **47.3%** | **33.8%** | **39.4%** | **81.3%** | **54.2%** | **65.1%** | **116** |
+| Blind `18,21,22` (`2e77a88`) | Resolved (`SVLEN!=None`) | 924 | 74.4% | 46.5% | — | 84.0% | — | — | 148 |
+| **Blind `18,21,22` (`phys8b`)** | **Resolved (`SVLEN!=None`)** | **891** | **77.0%** | **46.5%** | — | **86.5%** | — | — | **120** |
+
+### Cross-Dataset Validation (Somatic T/N, Null Splits & HG002 Germline)
+- **COLO829 T/N panel**: **`60/62 (96.8% R), 0 FP (100.0% P, 98.4% F1)`** (unchanged vs `2e77a88`).
+- **`somatic100x` (`tn100` & `tn30`)**: **`72/90` strict (`80.0%`), `74/90` loc (`82.2%`), `0 FP`** (unchanged).
+- **HG002 null splits**: **`chr19: 4 PASS`, `chr20: 2 PASS`** (unchanged).
+- **HG002 germline 30× NovaSeq (`chr18–22`)**: **`1,067/1,067` (100%) strict TP and `1,585/1,585` (100%) loc TP preserved**, with `-5` strict FPs and `-5` loc FPs across blind `chr18, 21, 22` (`chr18`: `87.5% → 88.5%` strict P / `91.5% → 92.4%` loc P; `chr21`: `88.3% → 88.8%` / `92.5% → 93.0%`; `chr22`: `88.8% → 89.3%` / `92.9% → 93.4%`).
+- **HG002 germline 30× BWA-MEM2 CRAM (`chr18–22`)**: `chr19` unchanged (`92.1%`/`94.1%`), `chr20` `93.1% → 93.9%` strict P / `96.1% → 96.9%` loc P (`-2` FPs, `0` TP loss), `chr21` `87.6% → 88.1%` / `92.0% → 92.5%` (`-1` FP, `0` TP loss), `chr22` `93.0% → 93.6%` / `95.5% → 96.0%` (`-1` FP, `0` TP loss), `chr18` `229 → 226` strict TP at `20` FP (`91.3% → 91.2%`).
+
+### Prototyped & Rejected Ideas (Recorded to Avoid Re-testing)
+- **Estimating `SVLEN` on symbolic `<INS>` via paired-end censored-normal/Tobit MLE, semi-supervised spanning-pair EM, flanking-pair survival curve, or wide-TR read-mass conservation**: Tested on dev `chr19+20`; because `71/175` real unknown-length `<INS>` are `>= 600 bp` (exceeding fragment length) and `140/175` lie in tandem repeats, no paired-end or depth estimator exceeded `35–40%` `0.7×` strict size accuracy (and Truvari scores symbolic `<INS>` once `SVLEN` is populated, so noisy `SVLEN` would degrade HG002 strict precision).
+- **Extending `OverBridgedDel` (`bridge > 2*gap_reads`) to `50–179 bp` deletions**: Rejected — hit `37/178` TPs vs `4/29` FPs on COLO829T dev and `15/153` TPs vs `0/22` FPs on HG002 dev.
+- **Adding `in_reference` to `mei::place_overhang_pair`**: Rejected — dev `INS_MEI_assem` FPs had `0.00–0.29` local-ref clip similarity while real TP `20:6424649` had `1.00`.
+- **Evidence-of-Absence on `SplitDup < 1 kb`**: Rejected — hit `1/29` TPs vs `1/11` FPs on dev.

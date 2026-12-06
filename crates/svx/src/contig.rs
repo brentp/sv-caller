@@ -1700,10 +1700,14 @@ mod tests {
                     ref_end: brk as i64 + 50,
                     mapq: 60,
                     eff_mapq: 60,
+                    flags: 0,
                     bwa_clean_nm: 255,
                     has_sv_clip: true,
                     has_cigar_del: false,
                     tlen: 400,
+                    mate_pos: -1,
+                    mate_same_chr: false,
+                    clip_len: 0,
                 });
                 frag += 1;
             }

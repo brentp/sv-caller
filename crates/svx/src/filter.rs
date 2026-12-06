@@ -34,6 +34,7 @@ pub const FLT_DUP_FLAT_DEPTH: &str = "DupFlatDepth";
 pub const FLT_DUP_PARALOG: &str = "DupParalog";
 pub const FLT_INV_PARALOG: &str = "InvParalog";
 pub const FLT_PAIR_DEL_PARALOG: &str = "PairDelParalog";
+pub const FLT_PAIR_DEL_HIGH_MM: &str = "PairDelHighMm";
 pub const FLT_PAIRS_ONLY: &str = "PairsOnly";
 pub const FLT_MAX_DEPTH: &str = "MaxDepth";
 pub const FLT_LOW_MQ_MAX_DEPTH: &str = "LowMqMaxDepth";
@@ -44,6 +45,9 @@ pub const FLT_OVER_BRIDGED_DEL: &str = "OverBridgedDel";
 pub const FLT_UNPAIRED_TR_SV: &str = "UnpairedTrSv";
 pub const FLT_TR_COMPLEX_SUB: &str = "TrComplexSub";
 pub const FLT_DEL_COLLAPSE: &str = "DelCollapse";
+pub const FLT_DEL_PHYS_LEN: &str = "DelPhysLen";
+pub const FLT_LOW_READ_QUAL: &str = "LowReadQual";
+pub const FLT_INS_NO_CONTRACT: &str = "InsNoContract";
 
 // --- Named filter thresholds ---
 
@@ -87,7 +91,11 @@ const OH_PARALOG_MAX_AF: f64 = 0.50;
 const LARGE_DEL_MIN_LEN: i64 = 1_000;
 /// Minimum discordant-pair support to override somatic `DelCollapse`.
 const DEL_COLLAPSE_MIN_PAIRS: u32 = 4;
-/// Inward discordant/unmapped mate anchor depth fraction and search radius for `Mei` calls.
+/// Minimum per-read Phred likelihood advantage (`3.0 nats ≈ 13.0 Phred`, i.e. 20:1 average Bayes
+/// factor per ALT fragment over the best no-SV background) for unpaired assembled deletions at
+/// least one read length long.
+const MIN_DEL_QUAL_PER_READ: f64 = 13.0;
+/// Inward discordant/unmapped mate anchor depth fraction and search radius for MEI calls.
 const MEI_PE_DEPTH_FRAC: f64 = 0.06;
 const MEI_PE_WINDOW: i64 = 500;
 const MEI_PE_SIDE_SLOP: i64 = 80;
@@ -289,16 +297,34 @@ fn apply_single_call_filters(
         if c.del_collapse_suspect && c.pairs < DEL_COLLAPSE_MIN_PAIRS && !loss_shown {
             push_unique(&mut c.filters, FLT_DEL_COLLAPSE);
         }
+        if c.del_phys_collapsed
+            && c.pairs < DEL_COLLAPSE_MIN_PAIRS
+            && !(c.ref_reads == 0 && c.depth_ratio.is_some_and(|r| r < 0.25))
+        {
+            push_unique(&mut c.filters, FLT_DEL_PHYS_LEN);
+        }
+        if c.origin == CallOrigin::LocalHap
+            && c.kind == Kind::Del
+            && -c.svlen >= p.read_len.max(50)
+            && c.pairs == 0
+            && c.raw_qual / f64::from(alt_gap.max(1)) < MIN_DEL_QUAL_PER_READ
+        {
+            push_unique(&mut c.filters, FLT_LOW_READ_QUAL);
+        }
+        if c.ins_no_contract {
+            push_unique(&mut c.filters, FLT_INS_NO_CONTRACT);
+        }
     }
 
     // 3. Origin-specific quality / anchor / AF checks (`Mei`, `OhPair`, `SplitDup`).
-    if c.origin == CallOrigin::Mei {
-        if c.gq < MIN_GQ && c.qual < MIN_QUAL_FOR_LOW_GQ {
-            push_unique(&mut c.filters, FLT_LOW_GQ);
-        }
-        if med >= LOW_MQ_DEPTH_MIN_MEDIAN && count_mei_pe_anchors(ctx.iu_anchors, c.start) < min_mei_pe {
-            push_unique(&mut c.filters, FLT_LOW_MEI_PE);
-        }
+    if c.origin == CallOrigin::Mei && c.gq < MIN_GQ && c.qual < MIN_QUAL_FOR_LOW_GQ {
+        push_unique(&mut c.filters, FLT_LOW_GQ);
+    }
+    if c.family.is_some()
+        && med >= LOW_MQ_DEPTH_MIN_MEDIAN
+        && count_mei_pe_anchors(ctx.iu_anchors, c.start) < min_mei_pe
+    {
+        push_unique(&mut c.filters, FLT_LOW_MEI_PE);
     }
 
     if p.somatic && c.origin == CallOrigin::OhPair && c.family.is_none() {
@@ -341,12 +367,14 @@ fn apply_single_call_filters(
                 push_unique(&mut c.filters, FLT_LOW_MQ_MAX_DEPTH);
             }
         }
-        if !p.somatic && c.origin == CallOrigin::PairOnly && c.kind == Kind::Del {
+        if c.origin == CallOrigin::PairOnly && c.kind == Kind::Del {
             let bad_be = f64::from(c.pairs) > PAIR_DEL_PE_DEPTH_FACTOR * med
                 || [c.start, c.end].iter().any(|&bp| {
                     let mq20_d = seq::mean_depth(&ev.depth, bp - BIN, bp + BIN);
                     let low_d = seq::mean_depth(ctx.low_mq_depth, bp - BIN, bp + BIN);
-                    mq20_d + low_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
+                    let tot_d = mq20_d + low_d;
+                    tot_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
+                        || (tot_d > 0.0 && low_d / tot_d > LOW_MQ_FRAC_LIMIT)
                 });
             if bad_be {
                 push_unique(&mut c.filters, FLT_LOW_MQ_MAX_DEPTH);
@@ -378,6 +406,9 @@ fn apply_single_call_filters(
         }
 
         if c.origin == CallOrigin::PairOnly {
+            if c.pairs > 0 && 3 * c.hi_mm_pairs >= 2 * c.pairs && !loss_shown {
+                push_unique(&mut c.filters, FLT_PAIR_DEL_HIGH_MM);
+            }
             let long = -c.svlen >= p.depth_min_len;
             if (long && c.depth_ratio.is_none())
                 || (!long && c.pairs < (2 * p.min_pair_only) as u32)
@@ -419,6 +450,17 @@ fn apply_single_call_filters(
         }
     }
 
+    if p.somatic
+        && c.origin == CallOrigin::SplitDup
+        && c.kind == Kind::Dup
+        && !c.tr
+        && c.pairs <= 1
+        && c.depth_ratio
+            .is_some_and(|dr| noise.loss_shown_sigma(abs_len, fl, dr, 1.5))
+    {
+        push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
+    }
+
     if c.origin == CallOrigin::SplitDup
         && (!p.somatic || !c.tr)
         && af >= SPLIT_DUP_DEPTH_MIN_AF
@@ -458,7 +500,7 @@ fn apply_single_call_filters(
                     push_unique(&mut c.filters, FLT_DUP_PARALOG);
                 }
             }
-        } else if c.sa_reads == 0 {
+        } else if c.sa_reads < 2 {
             if c.depth_ratio
                 .is_some_and(|dr| !noise.gain_shown_sigma(abs_len, fl, dr, 2.0))
             {
@@ -470,6 +512,11 @@ fn apply_single_call_filters(
             {
                 push_unique(&mut c.filters, FLT_DUP_PARALOG);
             }
+        } else if c.pairs <= 1
+            && c.depth_ratio
+                .is_some_and(|dr| noise.loss_shown_sigma(abs_len, fl, dr, 1.5))
+        {
+            push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
         }
     }
 
@@ -585,6 +632,7 @@ mod tests {
             threads: 1,
             insert_median: 420.0,
             insert_sigma: 95.0,
+            insert_cdf: Vec::new(),
             read_length: 159,
             min_len: 50,
             min_support: 3,
@@ -612,7 +660,8 @@ mod tests {
         c.ref_reads = n_frags as u32;
         c.gt = (0, 1);
         c.gq = 60.0;
-        c.qual = 90.0;
+        c.qual = (n_frags as f64 * 25.0).max(90.0);
+        c.raw_qual = c.qual;
         c.bridge = origin.is_assembled().then_some(n_frags as u32);
         c
     }
@@ -864,7 +913,54 @@ mod tests {
         c_dup_flat.pairs = 10;
         c_dup_flat.depth_ratio = Some(1.05); // below 2-sigma gain
 
-        let mut calls = vec![c_col, c_oh, c_oh_tr, c_oh_paralog, c_dup_flat];
+        let mut c_phys = mk_call(CallOrigin::LocalHap, Kind::Del, 6_500, 6_900, -400, 8);
+        c_phys.ref_reads = 40;
+        c_phys.del_phys_collapsed = true;
+        c_phys.depth_ratio = Some(0.65); // hairpin coverage dip must NOT bypass DelPhysLen
+
+        let mut c_nocontr = mk_call(CallOrigin::OhPair, Kind::Ins, 7_000, 7_000, 0, 12);
+        c_nocontr.alt = None;
+        c_nocontr.joined = true;
+        c_nocontr.ref_reads = 20;
+        c_nocontr.ins_no_contract = true;
+
+        let mut c_mei_oh = mk_call(CallOrigin::OhPair, Kind::Ins, 7_500, 7_500, 300, 10);
+        c_mei_oh.joined = true;
+        c_mei_oh.family = Some("AluY".into());
+        c_mei_oh.ref_reads = 30;
+
+        let mut c_pair_mm = mk_call(CallOrigin::PairOnly, Kind::Del, 8_000, 8_400, -400, 10);
+        c_pair_mm.alt = None;
+        c_pair_mm.pairs = 10;
+        c_pair_mm.hi_mm_pairs = 7;
+        c_pair_mm.depth_ratio = Some(0.92); // no copy-loss rescue -> PairDelHighMm fires
+
+        let mut c_pair_mm_rescued = mk_call(CallOrigin::PairOnly, Kind::Del, 8_200, 8_600, -400, 10);
+        c_pair_mm_rescued.alt = None;
+        c_pair_mm_rescued.pairs = 10;
+        c_pair_mm_rescued.hi_mm_pairs = 7;
+        c_pair_mm_rescued.depth_ratio = Some(0.45); // strong loss_shown rescues PairDelHighMm
+
+        let mut c_sdup_drop = mk_call(CallOrigin::SplitDup, Kind::Dup, 8_500, 9_700, 1_200, 8);
+        c_sdup_drop.alt = None;
+        c_sdup_drop.pairs = 0;
+        c_sdup_drop.depth_ratio = Some(0.75); // >1.5 sigma below 1.0 in DepthNoise
+
+        let mut c_sdup_tr = mk_call(CallOrigin::SplitDup, Kind::Dup, 8_700, 9_900, 1_200, 8);
+        c_sdup_tr.alt = None;
+        c_sdup_tr.tr = true; // somatic SplitDup inside TR is exempted
+        c_sdup_tr.pairs = 0;
+        c_sdup_tr.depth_ratio = Some(0.75);
+
+        let mut c_low_qpr = mk_call(CallOrigin::LocalHap, Kind::Del, 9_000, 9_300, -300, 100);
+        c_low_qpr.ref_reads = 40;
+        c_low_qpr.qual = 999.0; // VCF display clamped, but raw_qual/100 = 11.5 < 13.0 -> still fires
+        c_low_qpr.raw_qual = 1_150.0;
+
+        let mut calls = vec![
+            c_col, c_oh, c_oh_tr, c_oh_paralog, c_dup_flat, c_phys, c_nocontr, c_mei_oh,
+            c_pair_mm, c_pair_mm_rescued, c_sdup_drop, c_sdup_tr, c_low_qpr,
+        ];
         apply_contig_filters(&mut calls, &ctx);
 
         let get = |pos: i64| calls.iter().find(|c| c.start == pos).unwrap().filters.clone();
@@ -873,6 +969,14 @@ mod tests {
         assert_eq!(get(4_500), vec![FLT_LOW_OH_AF]);
         assert_eq!(get(5_000), vec![FLT_LOW_MQ_MAX_DEPTH]);
         assert_eq!(get(6_000), vec![FLT_DUP_FLAT_DEPTH]);
+        assert_eq!(get(6_500), vec![FLT_DEL_PHYS_LEN]);
+        assert_eq!(get(7_000), vec![FLT_INS_NO_CONTRACT]);
+        assert_eq!(get(7_500), vec![FLT_LOW_MEI_PE]);
+        assert!(get(8_000).contains(&FLT_PAIR_DEL_HIGH_MM));
+        assert!(get(8_200).is_empty());
+        assert_eq!(get(8_500), vec![FLT_DUP_FLAT_DEPTH]);
+        assert!(get(8_700).is_empty());
+        assert_eq!(get(9_000), vec![FLT_LOW_READ_QUAL]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
