@@ -65,7 +65,7 @@ chrX and chrY are in no tier (HG002 is male; germline calling assumes diploidy).
 
 ## Data, truth sets and baselines
 
-`$E` is `/media/brentp/elements`.
+`$E` is `/media/brentp/external4tb`.
 
 **HG002 germline (GRCh38).**
 - Reads: `$E/genomic-data/hg002-60x-cram/HG002_Illumina_30x_BWA-MEM2.cram` (30×,
@@ -121,7 +121,7 @@ add the `uv` `truvari` bin to `PATH` if needed). Then run
 `scripts/sv-funnel.py --bench OUT/bench --truth OUT/truth.no-star.vcf.gz --bed OUT/confident.bed --calls CALLS`
 for the location-aware score and the miss funnel. Earlier runs, under the same naming,
 are in `$E/workspace/hg002-bwamem2-eval/`. `scripts/real-panel.py` (the fast core-window
-loop) expects `/media/brentp/transcend`, which is not mounted. Set `SVX_PANEL_REFERENCE`
+loop) expects `/media/brentp/external4tb`. Set `SVX_PANEL_REFERENCE`
 and fix its `DATA` path before using it.
 
 **Somatic.** Run in `--somatic` mode; `--normal-bam` implies it.
@@ -183,6 +183,41 @@ Commit each verified improvement once the committed code reproduces the logged
 numbers. The message gives the recall and precision change, the Manta comparison and
 the Manta-only count. Otherwise commit only when asked. Never push without asking.
 Keep the untracked `notes.md` out of commits.
+
+After every commit that changes `crates/svx`, add it to the version history chart.
+
+## Version history chart
+
+The chart tracks every svx commit against Manta. It contains:
+
+- Strict and location-aware recall and precision for v1 onward, on four slices: chr20,
+  dev (chr19+20), and blind (chr21+22 and chr18+21+22).
+- Precision–recall paths.
+- Somatic bars.
+- A panel for the BWA-MEM2 CRAM library.
+
+The tools are in `scripts/history-chart/`. Results are written under `.sv-harness/`
+and `$E/workspace/hg002-bwamem2-eval/`. To add a commit:
+
+1. Run `scripts/history-chart/run-commit.sh SHA` (about 25 minutes; sequential to fit in
+   RAM). It builds `SHA` in its own worktree and target directory, prints the binary's
+   SHA256, and runs and scores:
+   - germline chr18–22 on the 30× NovaSeq BAM (hs38DH) into `.sv-harness/early/{chr}_{TAG}.*`;
+     the line charts use these runs;
+   - germline chr18–22 on the BWA-MEM2 CRAM into `svx.{chr}.{TAG}.*`;
+   - the somatic100x checks (T+100×N, T+30×N and 100× germline) and the COLO829 T+N
+     panel into `.sv-harness/generalize/{TAG}_*`.
+2. Append a line to `scripts/history-chart/versions.tsv`: the chart label (short SHA),
+   the tag, the CRAM tag (the same tag) and a one-line note on what the commit changed.
+3. Run `uv run --no-project scripts/history-chart/make_chart.py`. It writes
+   `.sv-harness/early/plots/svx_pr_chart.html`. Show the chart, and report the
+   TP and FP change against the previous version on dev and blind separately.
+
+The chart plots location-aware scores at `sv-funnel.py --window 100`, so they stay
+comparable with v1–v25, which were scored before the window became 10 bp.
+`run-commit.sh` also writes the 10 bp scores (`*.funnel10.json` and
+`*.10bp.funnel.json`). The chart shows blind slices as aggregates only, as the blind
+tier allows.
 
 ## Building
 

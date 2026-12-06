@@ -1,0 +1,19 @@
+# label	tag	cram_tag	note
+# label: x-axis label. tag: run tag in .sv-harness/early/{chr}_{tag}.*. cram_tag: tag of
+# $E/workspace/hg002-bwamem2-eval/svx.{chr}.{cram_tag}.* ('-' if not run). Append one line per commit.
+v26	v26b	-	Discordant-mate <INS> + MEI updates (tightened v26b, scored on all 5 chromosomes)
+v27	v27	-	INV, large DUP & interchromosomal BND calling; INV/DUP/BND clustering + Alu-collapse guard. GIAB v5.0q truth is DEL/INS only, so germline INV/DUP add FPs
+v28	v28b	-	Somatic precision: phased-haplotype matched-normal model, transitive BND shadow filter; PE>=1 on kb-scale rearrangements + DUP depth gate
+v29	v29	-	Tumor-only precision: assembled DEL homology-collapse guard, no clip inflation of pair-only INV/DUP, MEI aligned-length guard
+v30	v30	-	Insertion precision: PE inward anchors for >=250 bp MEI, sym_PE foreign-island & anchor coherence, collapsed-depth satellite guard
+v31	v31	-	Breakend 11-mer paralog homology on pair-only INV/DUP/DEL + somatic copy-number guards
+v32	v32	-	Overhang-pair MEI resolution, 1-mismatch overhang stitching, lazy bg_haps
+e266b	HEAD	exp6	e266bd5: hom/depth LowSupport DEL rescue (#3), MEI poly-A core_end (#4), homopolymer OhPair guard (#5), 2.23x lossless speedup
+53b0e	53b0e22	-	53b0e22: CRAM performance, unbiased DEL REFR at all lengths, mean-based PE deletion clustering
+39899	398996c	-	398996c: collinear internal/3'-truncated MEI overhang pairs, OhPair TSD
+060dc	060dc71	-	060dc71: base-resolution DEL FlatDepth (100-249 bp), germline IMPRECISE DEL MaxDepth, paralogous pair-only DUP guard
+7854e	7854e0d	exp10	7854e0d: consensus BWA small-indel background haplotypes stop TR SV candidates hijacking reads
+26780	26780d9	no_ost	2d3d7ed..26780d9: unified filter stage + DepthNoise refactor, asymmetric one_sided_tr filter removed, header cleanup. Location still scored at the 100 bp window for comparability
+adce9	v34	v34	adce98a: fill unknown-length insertions from recruited remote mates (deferred, sparse-reference CRAM fetch)
+d0a98	d0a9889	d0a9889	d0a9889: tumor-only DEL/DUP/INS precision guards (S1+S3+S2) and local-only <INS> resolution (G2, on sv-harness without adce9)
+2e77a	2e77a88	2e77a88	2e77a88: streaming tiles, parallel MEI/spans, 3-pass batched call_bnd, compile-time 2000x depth cap (byte-identical accuracy; WGS CRAM 1.73 GiB / 55m, BAM 1.57 GiB / 52m, COLO829T 3h21m)

@@ -4,3 +4,4 @@
 .codex
 .claude
 __pycache__
+*.bai

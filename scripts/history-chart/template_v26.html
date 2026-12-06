@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>svx v1–v26 Precision &amp; Recall</title>
+<style>
+  /* Standalone theme. A host that defines these variables (unlayered) overrides this layer. */
+  @layer fallback {
+    :root {
+      --background: #ffffff; --foreground: #1f2328; --muted: #f3f4f6; --muted-foreground: #5f6670;
+      --card: #ffffff; --popover: #ffffff; --popover-foreground: #1f2328; --secondary: #eef0f3;
+      --border: #d8dce1; --ring: #8c96a3; --success: #1a7f37;
+      --chart-1: #2563eb; --chart-2: #e8590c; --chart-3: #0d9488; --chart-4: #a21caf; --chart-5: #ca8a04;
+      --radius: 8px;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0f1115; --foreground: #e6e8eb; --muted: #1b1e24; --muted-foreground: #9aa3ad;
+        --card: #161920; --popover: #161920; --popover-foreground: #e6e8eb; --secondary: #232731;
+        --border: #2c313b; --ring: #5b6470; --success: #3fb950;
+        --chart-1: #5b9cff; --chart-2: #ff8a3d; --chart-3: #2dd4bf; --chart-4: #e879f9; --chart-5: #facc15;
+      }
+    }
+    html { background: var(--background); }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+  .root {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pill-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .pill {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted-foreground);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: calc(var(--radius) - 2px);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+  }
+  .pill:hover {
+    color: var(--foreground);
+    border-color: var(--ring);
+  }
+  .pill.active {
+    background: var(--secondary);
+    color: var(--foreground);
+    border-color: var(--ring);
+    font-weight: 600;
+  }
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    flex: 0 0 auto;
+  }
+  .note-inline {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .legend-sym {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    position: relative;
+  }
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--foreground);
+    letter-spacing: -0.01em;
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .chart-wrap {
+    width: 100%;
+    position: relative;
+  }
+  .chart-wrap svg {
+    display: block;
+    width: 100%;
+    overflow: visible;
+  }
+  .grid-line {
+    stroke: var(--border);
+    stroke-width: 1;
+    stroke-dasharray: 2 3;
+    opacity: 0.7;
+  }
+  .axis-line {
+    stroke: var(--border);
+    stroke-width: 1;
+  }
+  .tick-label {
+    fill: var(--muted-foreground);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+  }
+  .axis-title {
+    fill: var(--muted-foreground);
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .manta-line {
+    stroke-width: 1.25;
+    stroke-dasharray: 5 4;
+    opacity: 0.72;
+  }
+  .manta-tag {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+  }
+  .series-path {
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .crosshair {
+    stroke: var(--muted-foreground);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .pr-label {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    paint-order: stroke;
+    stroke: var(--card);
+    stroke-width: 3.5px;
+    stroke-linejoin: round;
+  }
+  .tooltip {
+    position: fixed;
+    z-index: 50;
+    pointer-events: none;
+    background: var(--popover);
+    color: var(--popover-foreground);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) - 2px);
+    padding: 9px 11px;
+    font-size: 11.5px;
+    min-width: 220px;
+    max-width: 330px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    opacity: 0;
+    transition: opacity 90ms ease;
+  }
+  .tt-ver {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    font-size: 12px;
+    color: var(--foreground);
+    margin-bottom: 2px;
+  }
+  .tt-desc {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-bottom: 7px;
+    line-height: 1.3;
+  }
+  .tt-row {
+    display: grid;
+    grid-template-columns: 10px 1fr auto;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .tt-name { color: var(--muted-foreground); font-family: var(--font-sans); font-size: 11px; }
+  .tt-val { color: var(--foreground); text-align: right; white-space: nowrap; }
+  .pr-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 560px) {
+    .pr-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  @media (max-width: 560px) {
+    .kpi-row {
+      grid-template-columns: repeat(2, 1fr);
+    }
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 11px 13px;
+  }
+  .kpi-label {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    margin-bottom: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--foreground);
+    letter-spacing: -0.02em;
+  }
+  .kpi-delta {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    margin-top: 2px;
+  }
+  .kpi-delta .pos { color: var(--success); font-weight: 600; }
+  .somatic-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-bottom: 6px;
+  }
+  .somatic-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .bar-sq {
+    width: 10px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+</style>
+</head>
+<body>
+<div class="root">
+  <div class="kpi-row" id="kpiRow"></div>
+
+  <div class="controls">
+    <div class="pill-group" id="slicePills"></div>
+    <div class="note-inline">
+      <span class="legend-sym">
+        <svg width="16" height="8"><line x1="0" y1="4" x2="16" y2="4" stroke="currentColor" stroke-width="1.3" stroke-dasharray="4 3"/></svg>
+        Manta 1.6.0
+      </span>
+      <span class="legend-sym">
+        <svg width="10" height="10"><circle cx="5" cy="5" r="3.2" fill="var(--card)" stroke="currentColor" stroke-width="1.6"/></svg>
+        Reverted (v17*, v23*)
+      </span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Strict Accuracy (GIAB Truvari — size, sequence &amp; position)</span>
+      <span class="panel-sub">v1–v4 on chr20:1–5M · v25 = 100×/somatic (30× unchanged) · v26 on dev chr19+20</span>
+    </div>
+    <div class="chart-wrap" id="strictChart" style="height: 282px;"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Location-Aware Accuracy (INS by repeat/locus ±100 bp, DEL strict)</span>
+      <span class="panel-sub">Includes verified symbolic &lt;INS&gt; (overhangs, SVA, and v26 discordant-mate INS)</span>
+    </div>
+    <div class="chart-wrap" id="locChart" style="height: 282px;"></div>
+  </div>
+
+  <div class="pr-grid">
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Precision–Recall Path (Strict)</span>
+        <span class="panel-sub" id="prStrictSub"></span>
+      </div>
+      <div class="chart-wrap" id="prStrictChart" style="height: 205px;"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Precision–Recall Path (Location-Aware)</span>
+        <span class="panel-sub" id="prLocSub"></span>
+      </div>
+      <div class="chart-wrap" id="prLocChart" style="height: 205px;"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">v25 100× Germline &amp; Somatic Benchmark (chr20:30M–35M vs Manta 1.6.0)</span>
+      <span class="panel-sub">Bars = Recall % (Strict / Location) · labels show Precision %</span>
+    </div>
+    <div class="somatic-legend">
+      <span><i class="bar-sq" style="background:var(--chart-1)"></i>svx v25 Location</span>
+      <span><i class="bar-sq" style="background:var(--chart-2)"></i>svx v25 Strict</span>
+      <span><i class="bar-sq" style="background:var(--muted-foreground);opacity:0.45"></i>Manta 1.6.0 Location</span>
+      <span><i class="bar-sq" style="background:var(--muted-foreground);opacity:0.8"></i>Manta 1.6.0 Strict</span>
+    </div>
+    <div class="chart-wrap" id="v25Chart" style="height: 170px;"></div>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const VERSIONS = [
+  "v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12",
+  "v13","v14","v15","v16","v17*","v18","v19","v20","v21","v22","v23*","v24","v25","v26"
+];
+
+const REVERTED = new Set(["v17*","v23*"]);
+
+const NOTES = {
+  "v1": "First prototype on chr20:1–5M (bare ref splice, no DUP split)",
+  "v2": "Phased contigs, read-threaded repeat hubs, split-contig DUP",
+  "v3": "Tarjan SCC hubs, SV-reverted h_nosv, opposite-sign cancel",
+  "v4": "Unique-flank TR span invariant; first whole-chr20 run",
+  "v5": "Exact anchor embed, MEI + PE long DEL (dropped k=61)",
+  "v6": "Clean-mapped ref_ovl merge guard, safe bubbles, restored k=61",
+  "v7": "Raw unmerged read verify, clipped merge check, GQ>=18",
+  "v8": "BWA clean-NM >= 2, unlabeled-delta, two-sided TR origin (beats Manta prec)",
+  "v9": "Full-span <20bp bg guard; first held-out chr19 run",
+  "v10": "Opposing-overhang <INS> prototype + same_sign_close 45bp",
+  "v11": "Verified <INS> + MEI dedup fix + junction_cands guards",
+  "v12": "Rolling 2-bit DBG (1.86x faster) + diploid gt_hap",
+  "v13": "Fixed Unbridged bridge>=1 & REFR==0 FlatDepth",
+  "v14": "Flank-preserving truncated overhang <INS> prototype (v14b)",
+  "v15": "Overhang verify + 2x ref-junction avg + left-norm DUP + PE attach",
+  "v16": "Copy-number & zero-clip guards; first blind chr21+22 run",
+  "v17*": "Reverted prototype: unisolated hub overhangs",
+  "v18": "Symmetric ±4bp banded overhang verify + small-indel re-entry guard",
+  "v19": "MEI per-clip reach, family voting, SVA <INS>, wide-TR overhang pairing",
+  "v20": "k=95 extraction + isolated hub overhangs; first blind chr18 run",
+  "v21": "chain_contig large-anchor lookback across dense TR anchor clouds",
+  "v22": "SCC hub-cycle tandem-DUP back-edges + floating-island guard",
+  "v23*": "Reverted prototype: RepeatShift relaxation (v23c)",
+  "v24": "Auto BAM stats, depth-invariant thresholds, simplified LowQual",
+  "v25": "Somatic mode (--somatic, --normal-bam) & 100× depth scaling; 30× germline unchanged vs v24 (see 100× panel below)",
+  "v26": "Discordant-mate <INS> + MEI updates (dev chr19+20 scored; tightened v26b 5-chr validation running)"
+};
+
+const SLICES = [
+  {
+    id: "m5",
+    label: "chr20:1–5M",
+    shortLabel: "1–5M",
+    color: "var(--chart-5)",
+    dashed: true,
+    manta: { stR: 19.40, stP: 100.00, lcR: 22.39, lcP: null, stTP: "13/67", stFP: 0, lcTP: "15/67", lcFP: null },
+    data: {
+      "v1": { stR: 16.42, stP: 84.62, lcR: 16.42, lcP: null, stTP: "11/67", stFP: 2, lcTP: "11/67", lcFP: null },
+      "v2": { stR: 20.90, stP: 68.42, lcR: 22.39, lcP: null, stTP: "14/67", stFP: 6, lcTP: "15/67", lcFP: null },
+      "v3": { stR: 20.90, stP: 65.00, lcR: 22.39, lcP: null, stTP: "14/67", stFP: 7, lcTP: "15/67", lcFP: null },
+      "v4": { stR: 22.39, stP: 75.00, lcR: 23.88, lcP: null, stTP: "15/67", stFP: 5, lcTP: "16/67", lcFP: null }
+    }
+  },
+  {
+    id: "chr20",
+    label: "Whole chr20",
+    shortLabel: "chr20",
+    color: "var(--chart-1)",
+    dashed: false,
+    manta: { stR: 16.96, stP: 93.18, lcR: 21.14, lcP: 97.95, stTP: "136/802", stFP: 9, lcTP: "170/804", lcFP: 3 },
+    data: {
+      "v4":   { stR: 25.06, stP: 79.83, lcR: 27.49, lcP: 83.61, stTP: "201/802", stFP: 48, lcTP: "221/804", lcFP: 39 },
+      "v5":   { stR: 25.31, stP: 85.53, lcR: 27.74, lcP: 89.47, stTP: "203/802", stFP: 33, lcTP: "223/804", lcFP: 24 },
+      "v6":   { stR: 26.93, stP: 85.29, lcR: 29.98, lcP: 89.92, stTP: "216/802", stFP: 35, lcTP: "241/804", lcFP: 24 },
+      "v7":   { stR: 26.93, stP: 89.04, lcR: 29.48, lcP: 92.54, stTP: "216/802", stFP: 25, lcTP: "237/804", lcFP: 17 },
+      "v8":   { stR: 25.94, stP: 95.15, lcR: 27.49, lcP: 98.06, stTP: "208/802", stFP: 10, lcTP: "221/804", lcFP: 4 },
+      "v9":   { stR: 27.06, stP: 95.31, lcR: 28.98, lcP: 99.06, stTP: "217/802", stFP: 10, lcTP: "233/804", lcFP: 2 },
+      "v10":  { stR: 26.56, stP: 95.22, lcR: 32.84, lcP: 99.15, stTP: "213/802", stFP: 10, lcTP: "264/804", lcFP: 2 },
+      "v11":  { stR: 26.93, stP: 95.28, lcR: 32.84, lcP: 99.15, stTP: "216/802", stFP: 10, lcTP: "264/804", lcFP: 2 },
+      "v12":  { stR: 26.81, stP: 94.84, lcR: 32.71, lcP: 98.72, stTP: "215/802", stFP: 11, lcTP: "263/804", lcFP: 3 },
+      "v13":  { stR: 27.56, stP: 95.39, lcR: 33.46, lcP: 99.16, stTP: "221/802", stFP: 10, lcTP: "269/804", lcFP: 2 },
+      "v14":  { stR: 27.43, stP: 95.39, lcR: 35.70, lcP: 98.02, stTP: "220/802", stFP: 10, lcTP: "287/804", lcFP: 5 },
+      "v15":  { stR: 27.93, stP: 95.43, lcR: 36.32, lcP: 99.21, stTP: "224/802", stFP: 10, lcTP: "292/804", lcFP: 2 },
+      "v16":  { stR: 27.56, stP: 95.81, lcR: 35.95, lcP: 99.60, stTP: "221/802", stFP: 9,  lcTP: "289/804", lcFP: 1 },
+      "v17*": { stR: 27.43, stP: 92.34, lcR: 36.44, lcP: 98.06, stTP: "220/802", stFP: 17, lcTP: "293/804", lcFP: 5 },
+      "v18":  { stR: 27.56, stP: 95.81, lcR: 36.69, lcP: 99.61, stTP: "221/802", stFP: 9,  lcTP: "295/804", lcFP: 1 },
+      "v19":  { stR: 28.18, stP: 95.48, lcR: 38.18, lcP: 99.24, stTP: "226/802", stFP: 10, lcTP: "307/804", lcFP: 2 },
+      "v20":  { stR: 28.43, stP: 93.81, lcR: 39.80, lcP: 99.26, stTP: "228/802", stFP: 14, lcTP: "320/804", lcFP: 2 },
+      "v21":  { stR: 29.05, stP: 94.74, lcR: 40.42, lcP: 99.26, stTP: "233/802", stFP: 12, lcTP: "325/804", lcFP: 2 },
+      "v22":  { stR: 29.43, stP: 93.99, lcR: 41.04, lcP: 98.91, stTP: "236/802", stFP: 14, lcTP: "330/804", lcFP: 3 },
+      "v23*": { stR: 29.80, stP: 94.07, lcR: 41.29, lcP: 98.57, stTP: "239/802", stFP: 14, lcTP: "332/804", lcFP: 4 },
+      "v24":  { stR: 29.43, stP: 92.41, lcR: 43.03, lcP: 97.58, stTP: "236/802", stFP: 18, lcTP: "346/804", lcFP: 7 },
+      "v26":  { stR: 29.55, stP: 92.44, lcR: 45.27, lcP: 96.39, stTP: "237/802", stFP: 18, lcTP: "364/804", lcFP: 11 }
+    }
+  },
+  {
+    id: "dev",
+    label: "Dev chr19+20",
+    shortLabel: "chr19+20",
+    color: "var(--chart-2)",
+    dashed: false,
+    manta: { stR: 15.36, stP: 91.01, lcR: 20.17, lcP: 96.12, stTP: "274/1784", stFP: 25, lcTP: "361/1790", lcFP: 12 },
+    data: {
+      "v9":   { stR: 25.34, stP: 91.43, lcR: 27.15, lcP: 94.29, stTP: "452/1784", stFP: 39, lcTP: "486/1790", lcFP: 26 },
+      "v10":  { stR: 24.83, stP: 92.10, lcR: 32.74, lcP: 94.95, stTP: "443/1784", stFP: 35, lcTP: "586/1790", lcFP: 26 },
+      "v11":  { stR: 25.22, stP: 92.00, lcR: 32.74, lcP: 94.95, stTP: "450/1784", stFP: 36, lcTP: "586/1790", lcFP: 26 },
+      "v12":  { stR: 25.11, stP: 91.80, lcR: 32.63, lcP: 94.77, stTP: "448/1784", stFP: 37, lcTP: "584/1790", lcFP: 27 },
+      "v13":  { stR: 25.62, stP: 91.74, lcR: 33.24, lcP: 94.86, stTP: "457/1784", stFP: 38, lcTP: "595/1790", lcFP: 27 },
+      "v14":  { stR: 25.39, stP: 91.70, lcR: 34.53, lcP: 94.03, stTP: "453/1784", stFP: 38, lcTP: "618/1790", lcFP: 33 },
+      "v15":  { stR: 26.18, stP: 91.31, lcR: 35.36, lcP: 94.17, stTP: "467/1784", stFP: 41, lcTP: "633/1790", lcFP: 33 },
+      "v16":  { stR: 25.90, stP: 94.46, lcR: 34.92, lcP: 96.69, stTP: "462/1784", stFP: 25, lcTP: "625/1790", lcFP: 18 },
+      "v18":  { stR: 25.90, stP: 94.46, lcR: 36.54, lcP: 96.96, stTP: "462/1784", stFP: 25, lcTP: "654/1790", lcFP: 17 },
+      "v19":  { stR: 26.51, stP: 94.58, lcR: 37.71, lcP: 96.86, stTP: "473/1784", stFP: 25, lcTP: "675/1790", lcFP: 18 },
+      "v20":  { stR: 27.35, stP: 93.15, lcR: 39.39, lcP: 96.17, stTP: "488/1784", stFP: 33, lcTP: "705/1790", lcFP: 23 },
+      "v21":  { stR: 28.03, stP: 93.87, lcR: 40.06, lcP: 96.38, stTP: "500/1784", stFP: 30, lcTP: "717/1790", lcFP: 22 },
+      "v22":  { stR: 28.36, stP: 93.37, lcR: 40.67, lcP: 96.59, stTP: "506/1784", stFP: 33, lcTP: "728/1790", lcFP: 21 },
+      "v23*": { stR: 28.64, stP: 93.44, lcR: 40.89, lcP: 96.45, stTP: "511/1784", stFP: 33, lcTP: "732/1790", lcFP: 22 },
+      "v24":  { stR: 28.42, stP: 92.83, lcR: 42.29, lcP: 96.05, stTP: "507/1784", stFP: 36, lcTP: "757/1790", lcFP: 25 },
+      "v26":  { stR: 28.48, stP: 92.66, lcR: 44.25, lcP: 94.88, stTP: "508/1784", stFP: 37, lcTP: "792/1790", lcFP: 34 }
+    }
+  },
+  {
+    id: "blind2",
+    label: "Blind chr21+22",
+    shortLabel: "chr21+22",
+    color: "var(--chart-3)",
+    dashed: false,
+    manta: { stR: 17.49, stP: 86.73, lcR: 20.43, lcP: 92.89, stTP: "201/1149", stFP: 28, lcTP: "235/1150", lcFP: 16 },
+    data: {
+      "v16":  { stR: 25.15, stP: 90.27, lcR: 33.83, lcP: 94.25, stTP: "289/1149", stFP: 29, lcTP: "389/1150", lcFP: 20 },
+      "v18":  { stR: 25.15, stP: 90.27, lcR: 35.13, lcP: 93.89, stTP: "289/1149", stFP: 29, lcTP: "404/1150", lcFP: 22 },
+      "v19":  { stR: 25.67, stP: 90.46, lcR: 35.65, lcP: 93.99, stTP: "295/1149", stFP: 29, lcTP: "410/1150", lcFP: 22 },
+      "v20":  { stR: 26.54, stP: 89.66, lcR: 38.00, lcP: 93.38, stTP: "305/1149", stFP: 33, lcTP: "437/1150", lcFP: 26 },
+      "v21":  { stR: 26.81, stP: 91.72, lcR: 38.09, lcP: 94.33, stTP: "308/1149", stFP: 26, lcTP: "438/1150", lcFP: 22 },
+      "v22":  { stR: 26.98, stP: 91.19, lcR: 37.57, lcP: 94.07, stTP: "310/1149", stFP: 28, lcTP: "432/1150", lcFP: 23 },
+      "v23*": { stR: 27.15, stP: 90.97, lcR: 37.74, lcP: 93.86, stTP: "312/1149", stFP: 29, lcTP: "434/1150", lcFP: 24 },
+      "v24":  { stR: 27.15, stP: 91.22, lcR: 38.43, lcP: 94.15, stTP: "312/1149", stFP: 28, lcTP: "442/1150", lcFP: 23 }
+    }
+  },
+  {
+    id: "blind3",
+    label: "Blind chr18+21+22",
+    shortLabel: "chr18+21+22",
+    color: "var(--chart-4)",
+    dashed: false,
+    manta: { stR: 17.94, stP: 89.78, lcR: 21.31, lcP: 94.32, stTP: "356/1984", stFP: 37, lcTP: "423/1985", lcFP: 22 },
+    data: {
+      "v20":  { stR: 26.56, stP: 88.67, lcR: 39.24, lcP: 92.79, stTP: "527/1984", stFP: 63, lcTP: "779/1985", lcFP: 49 },
+      "v21":  { stR: 26.92, stP: 90.89, lcR: 39.50, lcP: 93.91, stTP: "534/1984", stFP: 50, lcTP: "784/1985", lcFP: 41 },
+      "v22":  { stR: 27.17, stP: 90.48, lcR: 39.35, lcP: 94.07, stTP: "539/1984", stFP: 53, lcTP: "781/1985", lcFP: 40 },
+      "v23*": { stR: 27.37, stP: 90.07, lcR: 39.55, lcP: 93.69, stTP: "543/1984", stFP: 56, lcTP: "785/1985", lcFP: 43 },
+      "v24":  { stR: 27.32, stP: 90.52, lcR: 40.15, lcP: 94.01, stTP: "542/1984", stFP: 53, lcTP: "797/1985", lcFP: 41 }
+    }
+  }
+];
+
+const V25_100X = [
+  {
+    name: "100× Germline (32 SVs)",
+    svxStR: 50.00, svxStP: 100.0, svxLcR: 78.12, svxLcP: 100.0,
+    manStR: 40.62, manStP: 100.0, manLcR: 40.62, manLcP: 100.0
+  },
+  {
+    name: "100× Tumor-Only (122 SVs)",
+    svxStR: 68.85, svxStP: 97.6, svxLcR: 73.77, svxLcP: 97.8,
+    manStR: 50.82, manStP: 96.9, manLcR: 54.92, manLcP: 98.5
+  },
+  {
+    name: "100× T + 30× N (90 somatic)",
+    svxStR: 75.56, svxStP: 98.6, svxLcR: 77.78, svxLcP: 98.6,
+    manStR: 40.00, manStP: 100.0, manLcR: 42.22, manLcP: 100.0
+  },
+  {
+    name: "100× T + 100× N (90 somatic)",
+    svxStR: 75.56, svxStP: 98.6, svxLcR: 77.78, svxLcP: 98.6,
+    manStR: 48.89, manStP: 100.0, manLcR: 52.22, manLcP: 100.0
+  }
+];
+
+let activeSlice = "all";
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function el(tag, attrs = {}, parent = null) {
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+  }
+  if (parent) parent.appendChild(n);
+  return n;
+}
+
+function visibleSlices() {
+  if (activeSlice === "all") return SLICES;
+  return SLICES.filter(s => s.id === activeSlice);
+}
+
+function focusSlice() {
+  if (activeSlice === "all" || activeSlice === "m5") return SLICES.find(s => s.id === "chr20");
+  return SLICES.find(s => s.id === activeSlice);
+}
+
+function latestForSlice(s) {
+  for (let i = VERSIONS.length - 1; i >= 0; i--) {
+    const v = VERSIONS[i];
+    if (!REVERTED.has(v) && s.data[v]) return { v, d: s.data[v] };
+  }
+  return null;
+}
+
+function renderKPIs() {
+  let shortLabel, cur, m, verTag;
+  if (activeSlice === "all") {
+    const dev = SLICES.find(x => x.id === "dev");
+    const lat = latestForSlice(dev);
+    shortLabel = dev.shortLabel;
+    cur = lat.d;
+    m = dev.manta;
+    verTag = lat.v;
+  } else {
+    const s = SLICES.find(x => x.id === activeSlice);
+    const lat = latestForSlice(s);
+    shortLabel = s.shortLabel;
+    cur = lat.d;
+    m = s.manta;
+    verTag = lat.v;
+  }
+  const fmtDelta = (a, b) => {
+    if (a === null || b === null) return "—";
+    const diff = a - b;
+    const sign = diff >= 0 ? "+" : "";
+    const cls = diff >= 0 ? ' class="pos"' : "";
+    return `<span${cls}>${sign}${diff.toFixed(2)} pp</span> vs Manta (${b.toFixed(1)}%)`;
+  };
+  const kpis = [
+    {
+      label: `Strict Recall (${shortLabel}, ${verTag})`,
+      val: `${cur.stR.toFixed(2)}%`,
+      delta: fmtDelta(cur.stR, m.stR)
+    },
+    {
+      label: `Strict Precision (${shortLabel}, ${verTag})`,
+      val: `${cur.stP.toFixed(2)}%`,
+      delta: fmtDelta(cur.stP, m.stP)
+    },
+    {
+      label: `Location Recall (${shortLabel}, ${verTag})`,
+      val: `${cur.lcR.toFixed(2)}%`,
+      delta: fmtDelta(cur.lcR, m.lcR)
+    },
+    {
+      label: `Location Precision (${shortLabel}, ${verTag})`,
+      val: cur.lcP !== null ? `${cur.lcP.toFixed(2)}%` : "—",
+      delta: fmtDelta(cur.lcP, m.lcP)
+    }
+  ];
+  document.getElementById("kpiRow").innerHTML = kpis.map(k => `
+    <div class="kpi">
+      <div class="kpi-label">${k.label}</div>
+      <div class="kpi-val">${k.val}</div>
+      <div class="kpi-delta">${k.delta}</div>
+    </div>
+  `).join("");
+}
+
+function renderPills() {
+  const wrap = document.getElementById("slicePills");
+  const opts = [{ id: "all", label: "All slices", color: null }, ...SLICES];
+  wrap.innerHTML = opts.map(o => `
+    <button class="pill ${activeSlice === o.id ? "active" : ""}" data-id="${o.id}">
+      ${o.color ? `<span class="swatch" style="background:${o.color}"></span>` : ""}
+      ${o.label}
+    </button>
+  `).join("");
+  wrap.querySelectorAll(".pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      activeSlice = btn.dataset.id;
+      renderAll();
+    });
+  });
+}
+
+function drawDualTimeline(containerId, mode) {
+  const host = document.getElementById(containerId);
+  host.innerHTML = "";
+  const W = Math.max(host.clientWidth || 680, 320);
+  const H = 282;
+  const padL = 42, padR = 54, padT = 14, padB = 26, midGap = 24;
+  const plotW = W - padL - padR;
+  const subH = (H - padT - padB - midGap) / 2;
+
+  const rTop = padT;
+  const pTop = padT + subH + midGap;
+
+  const rKey = mode === "strict" ? "stR" : "lcR";
+  const pKey = mode === "strict" ? "stP" : "lcP";
+  const slices = visibleSlices();
+
+  const rDomain = mode === "strict" ? [12, 33] : [14, 48];
+  const pDomain = mode === "strict" ? [62, 100] : [82, 100];
+
+  const xPos = i => padL + (i / (VERSIONS.length - 1)) * plotW;
+  const yR = v => rTop + subH - ((v - rDomain[0]) / (rDomain[1] - rDomain[0])) * subH;
+  const yP = v => pTop + subH - ((v - pDomain[0]) / (pDomain[1] - pDomain[0])) * subH;
+
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, host);
+
+  // Shaded v1-v4 1-5M region if m5 visible
+  if (slices.some(s => s.id === "m5")) {
+    const x0 = xPos(0) - 6;
+    const x3 = xPos(3) + 6;
+    el("rect", {
+      x: x0, y: rTop, width: x3 - x0, height: subH,
+      fill: "var(--muted)", opacity: 0.35, rx: 3
+    }, svg);
+    el("rect", {
+      x: x0, y: pTop, width: x3 - x0, height: subH,
+      fill: "var(--muted)", opacity: 0.35, rx: 3
+    }, svg);
+    el("line", {
+      x1: x3, y1: rTop, x2: x3, y2: pTop + subH,
+      stroke: "var(--border)", "stroke-dasharray": "3 3", "stroke-width": 1
+    }, svg);
+    const lbl = el("text", {
+      x: (x0 + x3) / 2, y: rTop + 11, "text-anchor": "middle",
+      class: "tick-label", opacity: 0.85
+    }, svg);
+    lbl.textContent = "1–5M";
+  }
+
+  // Subtle vertical band on v25 noting 100x/somatic release (30x unchanged)
+  const v25Idx = VERSIONS.indexOf("v25");
+  const stepW = plotW / (VERSIONS.length - 1);
+  el("rect", {
+    x: xPos(v25Idx) - stepW * 0.42, y: rTop, width: stepW * 0.84, height: subH,
+    fill: "var(--muted)", opacity: 0.28, rx: 2
+  }, svg);
+  el("rect", {
+    x: xPos(v25Idx) - stepW * 0.42, y: pTop, width: stepW * 0.84, height: subH,
+    fill: "var(--muted)", opacity: 0.28, rx: 2
+  }, svg);
+
+  // Subplot gridlines & y-axes
+  const rTicks = mode === "strict" ? [15, 20, 25, 30] : [15, 25, 35, 45];
+  const pTicks = mode === "strict" ? [65, 75, 85, 95, 100] : [85, 90, 95, 100];
+
+  rTicks.forEach(t => {
+    const y = yR(t);
+    el("line", { x1: padL, y1: y, x2: padL + plotW, y2: y, class: "grid-line" }, svg);
+    const tx = el("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", class: "tick-label" }, svg);
+    tx.textContent = `${t}%`;
+  });
+  pTicks.forEach(t => {
+    const y = yP(t);
+    el("line", { x1: padL, y1: y, x2: padL + plotW, y2: y, class: "grid-line" }, svg);
+    const tx = el("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", class: "tick-label" }, svg);
+    tx.textContent = `${t}%`;
+  });
+
+  const rt = el("text", { x: padL, y: rTop - 4, class: "axis-title" }, svg);
+  rt.textContent = "Recall (%)";
+  const pt = el("text", { x: padL, y: pTop - 4, class: "axis-title" }, svg);
+  pt.textContent = "Precision (%)";
+
+  el("line", { x1: padL, y1: rTop + subH, x2: padL + plotW, y2: rTop + subH, class: "axis-line" }, svg);
+  el("line", { x1: padL, y1: pTop + subH, x2: padL + plotW, y2: pTop + subH, class: "axis-line" }, svg);
+
+  // X tick labels (clean spacing on desktop and mobile)
+  const narrow = W < 500;
+  VERSIONS.forEach((v, i) => {
+    if (narrow) {
+      if ((i % 3 !== 0 && i !== VERSIONS.length - 1) || i === VERSIONS.length - 2) return;
+    } else if (W < 640) {
+      if ((i % 2 === 1 && i !== VERSIONS.length - 1) || i === VERSIONS.length - 2) return;
+    }
+    const tx = el("text", {
+      x: xPos(i), y: pTop + subH + 15, "text-anchor": "middle",
+      class: "tick-label",
+      opacity: (REVERTED.has(v) || v === "v25") ? 0.65 : 1,
+      "font-weight": v === "v26" ? 700 : 400
+    }, svg);
+    tx.textContent = v;
+  });
+
+  // Manta reference lines
+  const mantaSlices = activeSlice === "all"
+    ? [SLICES.find(s => s.id === "chr20"), SLICES.find(s => s.id === "blind3")]
+    : slices;
+
+  function drawMantaRefs(subKey, yFn) {
+    const usedY = [];
+    mantaSlices.forEach(s => {
+      const val = s.manta[subKey];
+      if (val === null || val === undefined) return;
+      const y = yFn(val);
+      el("line", {
+        x1: padL, y1: y, x2: padL + plotW, y2: y,
+        stroke: s.color, class: "manta-line"
+      }, svg);
+      let ly = y + 3;
+      for (const py of usedY) {
+        if (Math.abs(ly - py) < 10) ly = py + (ly >= py ? 10 : -10);
+      }
+      usedY.push(ly);
+      const lbl = el("text", {
+        x: padL + plotW + 4, y: ly, fill: s.color, class: "manta-tag"
+      }, svg);
+      lbl.textContent = `M:${val.toFixed(1)}`;
+    });
+  }
+  drawMantaRefs(rKey, yR);
+  drawMantaRefs(pKey, yP);
+
+  function drawSeries(subKey, yFn) {
+    slices.forEach(s => {
+      const committedPts = [];
+      const allPts = [];
+      VERSIONS.forEach((v, i) => {
+        const d = s.data[v];
+        if (!d || d[subKey] === null || d[subKey] === undefined) return;
+        const pt = { x: xPos(i), y: yFn(d[subKey]), v, val: d[subKey], rev: REVERTED.has(v) };
+        allPts.push(pt);
+        if (!pt.rev) committedPts.push(pt);
+      });
+      if (committedPts.length > 1) {
+        const dStr = committedPts.map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+        el("path", {
+          d: dStr,
+          stroke: s.color,
+          "stroke-width": s.id === "chr20" ? 2.2 : 1.85,
+          "stroke-dasharray": s.dashed ? "4 3" : null,
+          class: "series-path",
+          opacity: activeSlice === "all" && s.id === "m5" ? 0.85 : 0.95
+        }, svg);
+      }
+      allPts.forEach(p => {
+        const isV26 = p.v === "v26";
+        el("circle", {
+          cx: p.x, cy: p.y,
+          r: isV26 ? 3.8 : (p.rev ? 3.1 : (s.id === "chr20" ? 3.0 : 2.6)),
+          fill: p.rev ? "var(--card)" : s.color,
+          stroke: p.rev ? s.color : "var(--card)",
+          "stroke-width": isV26 ? 1.5 : (p.rev ? 1.6 : 1.05)
+        }, svg);
+      });
+    });
+  }
+  drawSeries(rKey, yR);
+  drawSeries(pKey, yP);
+
+  // Hover crosshair & hit zones
+  const cross = el("line", { x1: 0, y1: rTop, x2: 0, y2: pTop + subH, class: "crosshair" }, svg);
+
+  VERSIONS.forEach((v, i) => {
+    const cx = xPos(i);
+    const rect = el("rect", {
+      x: Math.max(padL - 8, cx - stepW / 2),
+      y: rTop,
+      width: stepW,
+      height: (pTop + subH) - rTop,
+      fill: "transparent",
+      style: "cursor: crosshair;"
+    }, svg);
+    rect.addEventListener("mouseenter", ev => {
+      cross.setAttribute("x1", cx);
+      cross.setAttribute("x2", cx);
+      cross.style.opacity = "0.75";
+      showTooltip(ev, v, mode);
+    });
+    rect.addEventListener("mousemove", ev => moveTooltip(ev));
+    rect.addEventListener("mouseleave", () => {
+      cross.style.opacity = "0";
+      hideTooltip();
+    });
+  });
+}
+
+function drawPR(containerId, subId, mode) {
+  const host = document.getElementById(containerId);
+  host.innerHTML = "";
+  const s = focusSlice();
+  document.getElementById(subId).textContent = `${s.label} vs Manta 1.6.0`;
+
+  const W = Math.max(host.clientWidth || 320, 260);
+  const H = 205;
+  const padL = 42, padR = 18, padT = 18, padB = 30;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const rKey = mode === "strict" ? "stR" : "lcR";
+  const pKey = mode === "strict" ? "stP" : "lcP";
+
+  const pts = [];
+  VERSIONS.forEach(v => {
+    const d = s.data[v];
+    if (!d || d[rKey] === null || d[pKey] === null) return;
+    pts.push({ v, r: d[rKey], p: d[pKey], rev: REVERTED.has(v), d });
+  });
+  const m = { r: s.manta[rKey], p: s.manta[pKey] };
+
+  const allR = [...pts.map(x => x.r), m.r];
+  const allP = [...pts.map(x => x.p), m.p];
+  const rMin = Math.floor((Math.min(...allR) - 2) / 2) * 2;
+  const rMax = Math.ceil((Math.max(...allR) + 2) / 2) * 2;
+  const pMin = Math.max(50, Math.floor((Math.min(...allP) - 2) / 2) * 2);
+  const pMax = 100;
+
+  const xFn = r => padL + ((r - rMin) / (rMax - rMin)) * plotW;
+  const yFn = p => padT + plotH - ((p - pMin) / (pMax - pMin)) * plotH;
+
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, host);
+
+  const rStep = (rMax - rMin) > 16 ? 5 : 4;
+  for (let r = Math.ceil(rMin / rStep) * rStep; r <= rMax; r += rStep) {
+    const x = xFn(r);
+    el("line", { x1: x, y1: padT, x2: x, y2: padT + plotH, class: "grid-line" }, svg);
+    const tx = el("text", { x, y: padT + plotH + 14, "text-anchor": "middle", class: "tick-label" }, svg);
+    tx.textContent = `${r}%`;
+  }
+  const pStep = (pMax - pMin) > 15 ? 5 : 2;
+  for (let p = Math.ceil(pMin / pStep) * pStep; p <= pMax; p += pStep) {
+    const y = yFn(p);
+    el("line", { x1: padL, y1: y, x2: padL + plotW, y2: y, class: "grid-line" }, svg);
+    const tx = el("text", { x: padL - 6, y: y + 3.5, "text-anchor": "end", class: "tick-label" }, svg);
+    tx.textContent = `${p}%`;
+  }
+
+  el("line", { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, class: "axis-line" }, svg);
+  el("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, class: "axis-line" }, svg);
+
+  const xl = el("text", { x: padL + plotW / 2, y: H - 2, "text-anchor": "middle", class: "axis-title" }, svg);
+  xl.textContent = "Recall (%)";
+
+  const mx = xFn(m.r), my = yFn(m.p);
+  el("line", { x1: mx, y1: padT, x2: mx, y2: padT + plotH, stroke: "var(--muted-foreground)", "stroke-dasharray": "4 3", opacity: 0.45 }, svg);
+  el("line", { x1: padL, y1: my, x2: padL + plotW, y2: my, stroke: "var(--muted-foreground)", "stroke-dasharray": "4 3", opacity: 0.45 }, svg);
+
+  el("rect", {
+    x: mx, y: padT, width: Math.max(0, padL + plotW - mx), height: Math.max(0, my - padT),
+    fill: "var(--success)", opacity: 0.07
+  }, svg);
+
+  const comm = pts.filter(x => !x.rev);
+  if (comm.length > 1) {
+    const dStr = comm.map((p, i) => `${i === 0 ? "M" : "L"}${xFn(p.r).toFixed(1)},${yFn(p.p).toFixed(1)}`).join(" ");
+    el("path", { d: dStr, stroke: s.color, "stroke-width": 1.8, opacity: 0.85, class: "series-path" }, svg);
+  }
+
+  el("polygon", {
+    points: `${mx},${my-5.5} ${mx+5.5},${my} ${mx},${my+5.5} ${mx-5.5},${my}`,
+    fill: "var(--foreground)", stroke: "var(--card)", "stroke-width": 1.3
+  }, svg);
+  const ml = el("text", { x: mx + 7, y: my + 3.5, class: "tick-label", fill: "var(--foreground)", "font-weight": 600 }, svg);
+  ml.textContent = "Manta";
+
+  const firstV = comm[0].v;
+  const lastV = comm[comm.length - 1].v;
+  const keyVersions = new Set(
+    s.id === "chr20"
+      ? (mode === "strict" ? [firstV, "v8", "v16", lastV] : [firstV, "v8", "v16", "v24", lastV])
+      : s.id === "dev"
+      ? [firstV, "v16", "v24", lastV]
+      : [firstV, "v21", lastV]
+  );
+
+  pts.forEach(pt => {
+    const cx = xFn(pt.r), cy = yFn(pt.p);
+    const isLast = pt.v === lastV;
+    const c = el("circle", {
+      cx, cy,
+      r: isLast ? 4.8 : (pt.rev ? 3.1 : 3.0),
+      fill: pt.rev ? "var(--card)" : s.color,
+      stroke: pt.rev ? s.color : "var(--card)",
+      "stroke-width": isLast ? 1.8 : 1.15,
+      style: "cursor: pointer;"
+    }, svg);
+    c.addEventListener("mouseenter", ev => showTooltip(ev, pt.v, mode));
+    c.addEventListener("mousemove", ev => moveTooltip(ev));
+    c.addEventListener("mouseleave", hideTooltip);
+
+    if (keyVersions.has(pt.v)) {
+      let dx = 7, dy = -6, anchor = "start";
+      if (pt.v === firstV) { dx = 7; dy = 4; }
+      else if (pt.v === "v8") { dx = -7; dy = -5; anchor = "end"; }
+      else if (pt.v === "v16") { dx = 0; dy = -8; anchor = "middle"; }
+      else if (pt.v === "v24" && !isLast) { dx = -5; dy = -9; anchor = "end"; }
+      else if (isLast) { dx = 0; dy = 15; anchor = "middle"; }
+      let lx = cx + dx, ly = cy + dy;
+      if (lx > padL + plotW - 12 && anchor === "start") { lx = cx - 7; anchor = "end"; }
+      if (lx > padL + plotW - 10 && anchor === "middle") { lx = padL + plotW - 12; }
+      if (ly < 9) ly = cy + 13;
+      if (ly > padT + plotH - 4) ly = cy - 9;
+      const tl = el("text", {
+        x: lx, y: ly, "text-anchor": anchor,
+        class: "pr-label",
+        fill: isLast ? s.color : "var(--muted-foreground)",
+        "font-weight": isLast ? 700 : 500
+      }, svg);
+      tl.textContent = pt.v;
+    }
+  });
+}
+
+function drawV25Chart() {
+  const host = document.getElementById("v25Chart");
+  host.innerHTML = "";
+  const W = Math.max(host.clientWidth || 680, 320);
+  const H = 170;
+  const padL = W < 480 ? 108 : 168;
+  const padR = W < 480 ? 96 : 112;
+  const padT = 8;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H }, host);
+  const xFn = v => padL + (v / 100) * plotW;
+
+  [0, 25, 50, 75, 100].forEach(t => {
+    const x = xFn(t);
+    el("line", { x1: x, y1: padT, x2: x, y2: padT + plotH, class: "grid-line" }, svg);
+    const tx = el("text", { x, y: padT + plotH + 14, "text-anchor": "middle", class: "tick-label" }, svg);
+    tx.textContent = `${t}%`;
+  });
+  el("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, class: "axis-line" }, svg);
+  el("line", { x1: padL, y1: padT + plotH, x2: padL + plotW, y2: padT + plotH, class: "axis-line" }, svg);
+
+  const rowH = plotH / V25_100X.length;
+  V25_100X.forEach((row, i) => {
+    const y0 = padT + i * rowH;
+    const midY = y0 + rowH / 2;
+    const lbl = el("text", {
+      x: padL - 8, y: midY + 3.5, "text-anchor": "end",
+      class: "tick-label", fill: "var(--foreground)"
+    }, svg);
+    lbl.textContent = W < 480 ? row.name.replace(" (32 SVs)","").replace(" (122 SVs)","").replace(" (90 somatic)","") : row.name;
+
+    const bh = 8;
+    // svx row (top): Location background + Strict foreground overlay
+    const ySvx = midY - bh - 1.5;
+    el("rect", {
+      x: padL, y: ySvx, width: xFn(row.svxLcR) - padL, height: bh,
+      fill: "var(--chart-1)", rx: 2
+    }, svg);
+    el("rect", {
+      x: padL, y: ySvx, width: xFn(row.svxStR) - padL, height: bh,
+      fill: "var(--chart-2)", rx: 2
+    }, svg);
+    const svxTxt = el("text", {
+      x: xFn(row.svxLcR) + 5, y: ySvx + bh - 0.5,
+      class: "tick-label", fill: "var(--foreground)", "font-weight": 600
+    }, svg);
+    svxTxt.textContent = `${row.svxStR.toFixed(0)}/${row.svxLcR.toFixed(0)}% (P ${row.svxLcP.toFixed(1)}%)`;
+
+    // Manta row (bottom)
+    const yMan = midY + 1.5;
+    el("rect", {
+      x: padL, y: yMan, width: xFn(row.manLcR) - padL, height: bh,
+      fill: "var(--muted-foreground)", opacity: 0.42, rx: 2
+    }, svg);
+    el("rect", {
+      x: padL, y: yMan, width: xFn(row.manStR) - padL, height: bh,
+      fill: "var(--muted-foreground)", opacity: 0.8, rx: 2
+    }, svg);
+    const manTxt = el("text", {
+      x: xFn(row.manLcR) + 5, y: yMan + bh - 0.5,
+      class: "tick-label", fill: "var(--muted-foreground)"
+    }, svg);
+    manTxt.textContent = `${row.manStR.toFixed(0)}/${row.manLcR.toFixed(0)}% (P ${row.manLcP.toFixed(1)}%)`;
+  });
+}
+
+const tt = document.getElementById("tooltip");
+function showTooltip(ev, v, mode) {
+  const rKey = mode === "strict" ? "stR" : "lcR";
+  const pKey = mode === "strict" ? "stP" : "lcP";
+  const tpKey = mode === "strict" ? "stTP" : "lcTP";
+  const fpKey = mode === "strict" ? "stFP" : "lcFP";
+
+  let rows = visibleSlices()
+    .filter(s => s.data[v] && s.data[v][rKey] !== null)
+    .map(s => {
+      const d = s.data[v];
+      const pTxt = d[pKey] !== null ? `P ${d[pKey].toFixed(2)}%` : "P —";
+      const fpTxt = d[fpKey] !== null ? ` · ${d[fpKey]} FP` : "";
+      return `
+        <div class="tt-row">
+          <span class="swatch" style="background:${s.color}"></span>
+          <span class="tt-name">${s.shortLabel}</span>
+          <span class="tt-val">R ${d[rKey].toFixed(2)}% · ${pTxt} (${d[tpKey]}${fpTxt})</span>
+        </div>
+      `;
+    }).join("");
+
+  if (v === "v25") {
+    rows = V25_100X.map(r => `
+      <div class="tt-row">
+        <span class="swatch" style="background:var(--chart-1)"></span>
+        <span class="tt-name">${r.name.split(" (")[0]}</span>
+        <span class="tt-val">R ${mode === "strict" ? r.svxStR.toFixed(1) : r.svxLcR.toFixed(1)}% · P ${mode === "strict" ? r.svxStP.toFixed(1) : r.svxLcP.toFixed(1)}%</span>
+      </div>
+    `).join("");
+  }
+
+  tt.innerHTML = `
+    <div class="tt-ver">${v}${REVERTED.has(v) ? " (reverted prototype)" : ""}</div>
+    <div class="tt-desc">${NOTES[v] || ""}</div>
+    ${rows || `<div class="tt-desc">No ${mode} data for selected slice at ${v}</div>`}
+  `;
+  tt.style.opacity = "1";
+  moveTooltip(ev);
+}
+
+function moveTooltip(ev) {
+  const pad = 12;
+  const w = tt.offsetWidth || 240;
+  const h = tt.offsetHeight || 100;
+  let left = ev.clientX + pad;
+  let top = ev.clientY - h / 2;
+  if (left + w > window.innerWidth - 8) left = ev.clientX - w - pad;
+  if (top < 8) top = 8;
+  if (top + h > window.innerHeight - 8) top = window.innerHeight - h - 8;
+  tt.style.left = `${left}px`;
+  tt.style.top = `${top}px`;
+}
+
+function hideTooltip() {
+  tt.style.opacity = "0";
+}
+
+function renderAll() {
+  renderPills();
+  renderKPIs();
+  drawDualTimeline("strictChart", "strict");
+  drawDualTimeline("locChart", "loc");
+  drawPR("prStrictChart", "prStrictSub", "strict");
+  drawPR("prLocChart", "prLocSub", "loc");
+  drawV25Chart();
+}
+
+renderAll();
+window.addEventListener("resize", () => {
+  drawDualTimeline("strictChart", "strict");
+  drawDualTimeline("locChart", "loc");
+  drawPR("prStrictChart", "prStrictSub", "strict");
+  drawPR("prLocChart", "prLocSub", "loc");
+  drawV25Chart();
+});
+</script>
+</body>
+</html>

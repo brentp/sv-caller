@@ -7,7 +7,7 @@ FILTER, including svx's `<BRK>` breakpoint records).
 
 Each truth event of at least 50 bp is put in the first category that applies, looking
 for caller records near it: within the truth's tandem repeat (TRFstart..TRFend) plus
-10 bp if it is in one, otherwise within 10 bp of its reference span.
+--window bp (default 10) if it is in one, otherwise within that of its reference span.
 
   strict          matched by Truvari (size, sequence and position)
   ins-location    an insertion called at the right place, length wrong or unknown
@@ -83,7 +83,7 @@ def truth_class(t, n, d):
     return f"{t} {b:>7} {tr:>5}"
 
 
-def funnel(bench, truth_vcf, bed_path, calls_vcf):
+def funnel(bench, truth_vcf, bed_path, calls_vcf, window=10):
     bed = bed_intervals(bed_path)
     strict = keys(Path(bench) / "tp-base.vcf.gz")
     fp_keys = keys(Path(bench) / "fp.vcf.gz")
@@ -99,7 +99,7 @@ def funnel(bench, truth_vcf, bed_path, calls_vcf):
         else:
             lo, hi = pos, end
         truth.append(dict(key=(f[0], pos, f[3], f[4]), chrom=f[0], pos=pos, type=t, size=n,
-                          lo=lo - 10, hi=hi + 10, cls=truth_class(t, n, d)))
+                          lo=lo - window, hi=hi + window, cls=truth_class(t, n, d)))
     calls = collections.defaultdict(list)
     for f in lines(calls_vcf):
         t, n, d = size_of(f)
@@ -209,8 +209,10 @@ def main():
     ap.add_argument("--calls", required=True, help="caller VCF with all records")
     ap.add_argument("--json", help="write the summary here")
     ap.add_argument("--rows", help="write one line per truth event here")
+    ap.add_argument("--window", type=int, default=10,
+                    help="bp added around the repeat or reference span (100 before 877e9b8)")
     a = ap.parse_args()
-    rows, summary = funnel(a.bench, a.truth, a.bed, a.calls)
+    rows, summary = funnel(a.bench, a.truth, a.bed, a.calls, a.window)
     report(rows, summary)
     if a.json:
         Path(a.json).write_text(json.dumps(summary, indent=2) + "\n")
