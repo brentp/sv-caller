@@ -235,3 +235,11 @@ Binary SHA256 `f7bb1bc0628513a50431a5a6476033999dc7612460c63fcce08cc96ddc691e5e`
 | CRAM blind strict / loc100 / loc10 | 511/48 · 730/39 · 719/42 | 513/48 · 732/39 · 721/42 |
 
 CRAM Manta-only strict unchanged (34 dev, 49 blind). Somatic: somatic100x `tn100`/`tn30` 74/90 loc, 0 FP (unchanged; 3 filtered calls differ); `germ100` 22/1 → 21/1 (a 60 bp deletion in a repeat is now assembled as a 35 bp `Small` call); COLO829 T/N panel 60/62, 0 FP; COLO829T tumor-only 19+20 calls 1037 → 1041, loc R 66.5% → 66.6%, P 81.7% (unchanged); null splits chr19 4 / chr20 2 PASS (unchanged). Kept: a bug fix with small gains on dev and blind and no added FPs on real data.
+
+## Chunk-boundary depth fix (`bdepth`), 2026-12-07
+
+Binary SHA256 `13021fd02daef1307b5cb88eceebc0cd18c07b0cc0108c88abe0a251fe05e985` (on `72f50eb`).
+
+`ChunkDepthMaps::add_span` (`early.rs`) counted an aligned block only in the chunk holding its start but truncated it at `chunk_end`, and the next chunk skips blocks that started before it, so bases crossing a 500 kb chunk boundary were counted by neither chunk: the first 100 bp bin of each chunk held about a third of its true depth. A block is now counted in full by the chunk that owns its start (the flat bin vector grows past `chunk_end`; chunk merge sums sparse bins).
+
+Results vs `bridge`: identical on every slice (NovaSeq and CRAM chr18–22, somatic100x, COLO829 T/N panel, null splits). COLO829T tumor-only: 2 already-filtered calls, both on 500 kb chunk boundaries of chr19, gain one filter each; PASS set unchanged. Kept as a correctness fix with no score change.

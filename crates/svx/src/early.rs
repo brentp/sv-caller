@@ -297,28 +297,31 @@ impl ChunkDepthMaps {
         }
     }
 
+    /// Add an aligned block `[start, end)` that starts in this chunk. A block is owned by the
+    /// chunk holding its start and counted in full, including bases past `chunk_end`, so depth
+    /// summed across chunks has no gap at chunk boundaries.
     fn add_span(&mut self, start: i64, end: i64, mapq: u8, chunk_start: i64, chunk_end: i64) {
         if start < chunk_start || start >= chunk_end {
             return;
         }
-        let from = start.max(chunk_start);
-        let to = end.min(chunk_end);
-        let mut p = from;
+        let mut p = start;
         if self.flat {
             let target = if mapq >= 20 { &mut self.mq20_vec } else { &mut self.low_mq_vec };
-            while p < to {
+            while p < end {
                 let b = (p / BIN) as usize;
-                let next = ((b as i64 + 1) * BIN).min(to);
-                if let Some(slot) = b.checked_sub(self.base_bin).and_then(|i| target.get_mut(i)) {
-                    *slot = slot.saturating_add((next - p) as u32);
+                let next = ((b as i64 + 1) * BIN).min(end);
+                let i = b - self.base_bin;
+                if i >= target.len() {
+                    target.resize(i + 1, 0);
                 }
+                target[i] = target[i].saturating_add((next - p) as u32);
                 p = next;
             }
         } else {
             let target = if mapq >= 20 { &mut self.mq20_map } else { &mut self.low_mq_map };
-            while p < to {
+            while p < end {
                 let b = (p / BIN) as usize;
-                let next = ((b as i64 + 1) * BIN).min(to);
+                let next = ((b as i64 + 1) * BIN).min(end);
                 *target.entry(b).or_default() += (next - p) as u32;
                 p = next;
             }
