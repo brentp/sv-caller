@@ -81,26 +81,31 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
 /// Longest REF or ALT written as sequence.
 pub const MAX_SEQUENCE: i64 = 10_000;
 
+/// Trim common suffix and prefix bases for a sequence-resolved DEL/INS allele (<= `MAX_SEQUENCE`),
+/// returning `(start_0based_trimmed, ref_seq, alt_seq)`.
+fn trim_precise_allele(c: &Call, contig: &str, fasta: &Fasta) -> Option<(i64, Vec<u8>, Vec<u8>)> {
+    let alt_raw = c.alt.as_ref().filter(|a| {
+        matches!(c.kind, Kind::Del | Kind::Ins)
+            && c.end - c.start <= MAX_SEQUENCE
+            && a.len() as i64 <= MAX_SEQUENCE
+    })?;
+    let mut ref_seq = fasta.fetch(contig, c.start, c.end);
+    let mut alt = alt_raw.clone();
+    while !ref_seq.is_empty() && !alt.is_empty() && ref_seq.last() == alt.last() {
+        ref_seq.pop();
+        alt.pop();
+    }
+    let common = ref_seq.iter().zip(&alt).take_while(|(a, b)| a == b).count();
+    ref_seq.drain(..common);
+    alt.drain(..common);
+    Some((c.start + common as i64, ref_seq, alt))
+}
+
 /// Exact 1-based VCF POS that `record` will emit for `c` (accounting for common-suffix and
 /// common-prefix trimming of sequence-resolved DEL/INS alleles).
 pub fn emitted_pos(c: &Call, contig: &str, fasta: &Fasta) -> i64 {
-    if matches!(c.kind, Kind::Del | Kind::Ins)
-        && let Some(alt) = c
-            .alt
-            .as_ref()
-            .filter(|a| c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE)
-    {
-        let mut ref_seq = fasta.fetch(contig, c.start, c.end);
-        let mut a = alt.as_slice();
-        while !ref_seq.is_empty() && !a.is_empty() && ref_seq.last() == a.last() {
-            ref_seq.pop();
-            a = &a[..a.len() - 1];
-        }
-        let common = ref_seq.iter().zip(a).take_while(|(x, y)| x == y).count();
-        c.start + common as i64
-    } else {
-        c.start.max(1)
-    }
+    trim_precise_allele(c, contig, fasta)
+        .map_or_else(|| c.start.max(1), |(start, _, _)| start)
 }
 
 pub fn record(
@@ -121,59 +126,36 @@ pub fn record(
         Some(b) if !b.id.is_empty() => b.id.clone(),
         _ => format!("svx{id}"),
     };
-    // Long replaced stretches are written symbolically: their sequence is no use to a reader
-    // and would make the file enormous.
-    let precise = c
-        .alt
-        .as_ref()
-        .filter(|a| matches!(c.kind, Kind::Del | Kind::Ins) && c.end - c.start <= MAX_SEQUENCE && a.len() as i64 <= MAX_SEQUENCE);
     let (pos, end, reference, alt) = if let Some(bnd) = &c.bnd {
         let p = c.start.max(1);
         let anchor = fasta.fetch(contig, p - 1, p);
         let ref_base = String::from_utf8_lossy(if anchor.is_empty() { b"N" } else { &anchor }).into_owned();
         let br = if bnd.mate_left { ']' } else { '[' };
-        let ins = String::from_utf8_lossy(&bnd.inserted);
         let alt = if bnd.left_side {
-            format!("{ref_base}{ins}{br}{}:{}{br}", bnd.mate_chrom, bnd.mate_pos.max(1))
+            format!("{ref_base}{br}{}:{}{br}", bnd.mate_chrom, bnd.mate_pos.max(1))
         } else {
-            format!("{br}{}:{}{br}{ins}{ref_base}", bnd.mate_chrom, bnd.mate_pos.max(1))
+            format!("{br}{}:{}{br}{ref_base}", bnd.mate_chrom, bnd.mate_pos.max(1))
         };
         (p, p, ref_base, alt)
+    } else if let Some((start, ref_seq, alt_seq)) = trim_precise_allele(c, contig, fasta) {
+        let anchor = fasta.fetch(contig, start - 1, start);
+        let anchor = anchor.first().copied().unwrap_or(b'N');
+        let mut r = vec![anchor];
+        r.extend_from_slice(&ref_seq);
+        let mut a = vec![anchor];
+        a.extend_from_slice(&alt_seq);
+        let end = start + ref_seq.len() as i64;
+        (start, end, String::from_utf8_lossy(&r).into_owned(), String::from_utf8_lossy(&a).into_owned())
     } else {
-        match precise {
-            Some(alt) => {
-                let mut start = c.start;
-                let mut ref_seq = fasta.fetch(contig, c.start, c.end);
-                let mut alt = alt.clone();
-                while !ref_seq.is_empty() && !alt.is_empty() && ref_seq.last() == alt.last() {
-                    ref_seq.pop();
-                    alt.pop();
-                }
-                let common = ref_seq.iter().zip(&alt).take_while(|(a, b)| a == b).count();
-                ref_seq.drain(..common);
-                alt.drain(..common);
-                start += common as i64;
-                let anchor = fasta.fetch(contig, start - 1, start);
-                let anchor = anchor.first().copied().unwrap_or(b'N');
-                let mut r = vec![anchor];
-                r.extend_from_slice(&ref_seq);
-                let mut a = vec![anchor];
-                a.extend_from_slice(&alt);
-                let end = start + ref_seq.len() as i64;
-                (start, end, String::from_utf8_lossy(&r).into_owned(), String::from_utf8_lossy(&a).into_owned())
-            }
-            None => {
-                let p = c.start.max(1);
-                let anchor = fasta.fetch(contig, p - 1, p);
-                let anchor = String::from_utf8_lossy(if anchor.is_empty() { b"N" } else { &anchor }).into_owned();
-                (p, c.end.max(p), anchor, format!("<{svtype}>"))
-            }
-        }
+        let p = c.start.max(1);
+        let anchor = fasta.fetch(contig, p - 1, p);
+        let anchor = String::from_utf8_lossy(if anchor.is_empty() { b"N" } else { &anchor }).into_owned();
+        (p, c.end.max(p), anchor, format!("<{svtype}>"))
     };
     let filter = if c.filters.is_empty() { "PASS".to_owned() } else { c.filters.join(";") };
     let mut info = if let Some(bnd) = &c.bnd {
         format!("SVTYPE=BND;MATEID={};EVENT={}", bnd.mate_id, bnd.event_id)
-    } else if c.kind == Kind::Ins && c.alt.is_none() && c.svlen == 0 {
+    } else if c.is_unknown_ins() {
         format!("SVTYPE={svtype};END={end}")
     } else {
         format!("SVTYPE={svtype};SVLEN={};END={end}", c.svlen)

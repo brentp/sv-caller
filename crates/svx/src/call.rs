@@ -92,8 +92,6 @@ pub struct BndInfo {
     pub mate_id: String,
     /// Shared event ID linking both breakend records.
     pub event_id: String,
-    /// Optional micro-insertion bases at the junction (oriented on this breakend's strand).
-    pub inserted: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,9 +491,9 @@ impl DepthNoise {
         Self { grid, base_spread_100 }
     }
 
-    /// Relative spread of the depth ratio of a `len`-bp block, interpolated on log length.
-    /// `_flank` is the flank length used; the grid is measured with `ratio_flank(len)`.
-    fn spread(&self, len: i64, _flank: i64) -> Option<f64> {
+    /// Relative spread of the depth ratio of a `len`-bp block, interpolated on log length
+    /// (measured with `ratio_flank(len)`).
+    fn spread(&self, len: i64) -> Option<f64> {
         let x = (len.max(1) as f64).ln();
         let (first, last) = (self.grid.first()?, self.grid.last()?);
         if x <= first.0 {
@@ -514,12 +512,12 @@ impl DepthNoise {
     /// interpolating between the 100 bp (300 bp flank) and 200 bp spreads when `len < 200`.
     fn base_spread(&self, len: i64) -> Option<f64> {
         if len >= 200 {
-            return self.spread(len, 300);
+            return self.spread(len);
         }
         let Some(s100) = self.base_spread_100 else {
-            return self.spread(len, 300);
+            return self.spread(len);
         };
-        let Some(s200) = self.spread(200, 300) else {
+        let Some(s200) = self.spread(200) else {
             return Some(s100);
         };
         let x = (len.clamp(100, 200) as f64).ln();
@@ -551,14 +549,14 @@ impl DepthNoise {
         }
     }
 
-    fn contradicted(&self, len: i64, flank: i64, ratio: f64, e: f64) -> bool {
-        self.spread(len, flank)
+    fn contradicted(&self, len: i64, ratio: f64, e: f64) -> bool {
+        self.spread(len)
             .is_some_and(|s| Self::contradicted_with_spread(s, ratio, e))
     }
 
     /// A depth ratio that contradicts a deletion carried by `frac` of the copies.
-    pub fn del_contradicted(&self, len: i64, flank: i64, ratio: f64, frac: f64) -> bool {
-        self.contradicted(len, flank, ratio, 1.0 - frac)
+    pub fn del_contradicted(&self, len: i64, ratio: f64, frac: f64) -> bool {
+        self.contradicted(len, ratio, 1.0 - frac)
     }
 
     /// Base-resolution deletion depth check for short events (`< 250 bp`, measured with 300 bp
@@ -570,28 +568,28 @@ impl DepthNoise {
 
     /// A depth ratio that contradicts a duplication carried by `frac` of the copies (germline
     /// `frac = 0.5` tests against `1.5 * (1 - k*sigma)` and the harmonic midpoint `1.2`).
-    pub fn dup_contradicted(&self, len: i64, flank: i64, ratio: f64, frac: f64) -> bool {
-        self.contradicted(len, flank, ratio, 1.0 + frac)
+    pub fn dup_contradicted(&self, len: i64, ratio: f64, frac: f64) -> bool {
+        self.contradicted(len, ratio, 1.0 + frac)
     }
 
     /// Depth below that of the flanks by at least `sigmas` standard deviations.
-    pub fn loss_shown_sigma(&self, len: i64, flank: i64, ratio: f64, sigmas: f64) -> bool {
-        self.spread(len, flank).is_some_and(|s| ratio <= 1.0 - sigmas * s)
+    pub fn loss_shown_sigma(&self, len: i64, ratio: f64, sigmas: f64) -> bool {
+        self.spread(len).is_some_and(|s| ratio <= 1.0 - sigmas * s)
     }
 
     /// Depth clearly below that of the flanks: a copy loss the noise does not explain.
-    pub fn loss_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
-        self.loss_shown_sigma(len, flank, ratio, DEPTH_SIGMAS)
+    pub fn loss_shown(&self, len: i64, ratio: f64) -> bool {
+        self.loss_shown_sigma(len, ratio, DEPTH_SIGMAS)
     }
 
     /// Depth above that of the flanks by at least `sigmas` standard deviations.
-    pub fn gain_shown_sigma(&self, len: i64, flank: i64, ratio: f64, sigmas: f64) -> bool {
-        self.spread(len, flank).is_some_and(|s| ratio >= 1.0 + sigmas * s)
+    pub fn gain_shown_sigma(&self, len: i64, ratio: f64, sigmas: f64) -> bool {
+        self.spread(len).is_some_and(|s| ratio >= 1.0 + sigmas * s)
     }
 
     /// Depth clearly above that of the flanks: a copy gain the noise does not explain.
-    pub fn gain_shown(&self, len: i64, flank: i64, ratio: f64) -> bool {
-        self.gain_shown_sigma(len, flank, ratio, DEPTH_SIGMAS)
+    pub fn gain_shown(&self, len: i64, ratio: f64) -> bool {
+        self.gain_shown_sigma(len, ratio, DEPTH_SIGMAS)
     }
 }
 
@@ -633,7 +631,7 @@ pub fn spans_n_gap(fasta: &Fasta, contig: &str, start: i64, end: i64) -> bool {
 }
 
 /// Flank length `ContigEvidence::depth_ratio` uses for an event of `len` bp.
-pub fn ratio_flank(len: i64) -> i64 {
+fn ratio_flank(len: i64) -> i64 {
     len.min(5_000)
 }
 
@@ -740,20 +738,20 @@ mod tests {
         };
         // Long, quiet events: depth separates a heterozygous change from none, and the
         // boundary is the harmonic mean of 1 and the expected ratio (2/3 and 1.2).
-        assert!(!noise.del_contradicted(20_000, 5_000, 0.55, 0.5));
-        assert!(!noise.del_contradicted(20_000, 5_000, 0.62, 0.5));
-        assert!(noise.del_contradicted(20_000, 5_000, 0.7, 0.5));
-        assert!(!noise.dup_contradicted(20_000, 5_000, 1.3, 0.5));
-        assert!(!noise.dup_contradicted(20_000, 5_000, 1.24, 0.5));
-        assert!(noise.dup_contradicted(20_000, 5_000, 1.15, 0.5));
+        assert!(!noise.del_contradicted(20_000, 0.55, 0.5));
+        assert!(!noise.del_contradicted(20_000, 0.62, 0.5));
+        assert!(noise.del_contradicted(20_000, 0.7, 0.5));
+        assert!(!noise.dup_contradicted(20_000, 1.3, 0.5));
+        assert!(!noise.dup_contradicted(20_000, 1.24, 0.5));
+        assert!(noise.dup_contradicted(20_000, 1.15, 0.5));
         // Short, noisy events: only a ratio well beyond the heterozygous one contradicts.
-        assert!(!noise.del_contradicted(200, 200, 0.8, 0.5));
-        assert!(noise.del_contradicted(200, 200, 1.0, 0.5));
+        assert!(!noise.del_contradicted(200, 0.8, 0.5));
+        assert!(noise.del_contradicted(200, 1.0, 0.5));
         // Base-resolution < 200 bp uses the 100 bp spread interpolation.
         assert!(!noise.base_del_contradicted(120, 0.85, 0.5));
         assert!(noise.base_del_contradicted(120, 0.98, 0.5));
-        assert!(noise.loss_shown(20_000, 5_000, 0.5) && !noise.loss_shown(200, 200, 0.5));
-        assert!(noise.gain_shown(20_000, 5_000, 1.5) && !noise.gain_shown(20_000, 5_000, 1.05));
+        assert!(noise.loss_shown(20_000, 0.5) && !noise.loss_shown(200, 0.5));
+        assert!(noise.gain_shown(20_000, 1.5) && !noise.gain_shown(20_000, 1.05));
     }
 
     #[test]

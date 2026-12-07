@@ -58,11 +58,9 @@ fn parse_cigar_str(s: &str) -> Vec<(u8, u32)> {
     for b in s.bytes() {
         if b.is_ascii_digit() {
             num = num.saturating_mul(10).saturating_add(u32::from(b - b'0'));
-        } else {
-            if num > 0 {
-                ops.push((b, num));
-                num = 0;
-            }
+        } else if num > 0 {
+            ops.push((b, num));
+            num = 0;
         }
     }
     ops
@@ -309,7 +307,7 @@ fn fetch_bnd_contig_windows(
     chrom: &str,
     contig_len: i64,
     downsample_keep: Option<u64>,
-    windows: &mut [(i64, i64)],
+    windows: &[(i64, i64)],
 ) -> std::io::Result<BndWindowCache> {
     if windows.is_empty() || contig_len <= 0 {
         return Ok(BndWindowCache::default());
@@ -345,9 +343,7 @@ fn fetch_bnd_contig_windows(
     for (w_lo, w_hi) in merged {
         let q_lo = w_lo + 1;
         let q_hi = (w_hi + 1).min(contig_len).max(q_lo);
-        let region: noodles_core::Region = format!("{chrom}:{q_lo}-{q_hi}")
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let region = aln::make_region(chrom, q_lo, q_hi)?;
         reader.query_each(header, &region, |rec| {
             let flags = u16::from(rec.flags()?);
             if flags
@@ -365,10 +361,7 @@ fn fetch_bnd_contig_windows(
             };
             let mut cached_frag: Option<u64> = None;
             if downsample_keep.is_some() {
-                let frag = rec.name().map_or_else(
-                    || scan::frag_id(&[]),
-                    |n| scan::frag_id(AsRef::<[u8]>::as_ref(n)),
-                );
+                let frag = scan::record_frag_id(rec);
                 if !crate::early::keep_downsampled_frag(frag, downsample_keep) {
                     return Ok(());
                 }
@@ -379,9 +372,6 @@ fn fetch_bnd_contig_windows(
             let ops = aln::cigar_ops(rec)?;
 
             let mut r = pos;
-            let mut non_h_count = 0usize;
-            let mut first_non_h: Option<(u8, u32)> = None;
-            let mut last_non_h: Option<(u8, u32)> = None;
             for &(op, len) in &ops {
                 match op {
                     b'M' | b'=' | b'X' => {
@@ -406,39 +396,16 @@ fn fetch_bnd_contig_windows(
                     }
                     _ => {}
                 }
-                if op != b'H' {
-                    if first_non_h.is_none() {
-                        first_non_h = Some((op, len));
-                    }
-                    last_non_h = Some((op, len));
-                    non_h_count += 1;
-                }
             }
             let ref_end = r;
             if mapq < 20 {
                 return Ok(());
             }
-            let frag = cached_frag.unwrap_or_else(|| {
-                rec.name().map_or_else(
-                    || scan::frag_id(&[]),
-                    |n| scan::frag_id(AsRef::<[u8]>::as_ref(n)),
-                )
-            });
+            let frag = cached_frag.unwrap_or_else(|| scan::record_frag_id(rec));
             if pos >= prev_hi && pos <= w_hi && ref_end >= w_lo {
                 cache.spans.push(Span { start: pos, end: ref_end, frag });
             }
-            let l_clip_len = match first_non_h {
-                Some((b'S', l)) => l,
-                _ => 0,
-            };
-            let r_clip_len = if non_h_count > 1 {
-                match last_non_h {
-                    Some((b'S', l)) => l,
-                    _ => 0,
-                }
-            } else {
-                0
-            };
+            let (l_clip_len, r_clip_len) = aln::edge_soft_clips(&ops);
             if l_clip_len >= 12 || r_clip_len >= 12 {
                 let seq_len = rec.sequence().len();
                 if l_clip_len >= 12 && seq_len >= l_clip_len as usize && pos >= w_lo && pos <= w_hi
@@ -745,7 +712,6 @@ pub fn call_intra(
         frags: FxHashSet<u64>,
         p1_span: i64,
         p2_span: i64,
-        both_orient: bool,
         orient_mask: u8,
     }
 
@@ -765,7 +731,6 @@ pub fn call_intra(
             frags: c.total_frags(),
             p1_span: c.p1_max - c.p1_min,
             p2_span: c.p2_max - c.p2_min,
-            both_orient: false,
             orient_mask: 1,
         });
     }
@@ -789,7 +754,6 @@ pub fn call_intra(
             m.sa += c.sa_frags.len();
             m.sr += sr;
             m.frags.extend(frags);
-            m.both_orient = true;
             m.orient_mask |= 2;
         } else {
             inv_cands.push(InvCand {
@@ -802,7 +766,6 @@ pub fn call_intra(
                 frags,
                 p1_span: c.p1_max - c.p1_min,
                 p2_span: c.p2_max - c.p2_min,
-                both_orient: false,
                 orient_mask: 2,
             });
         }
@@ -823,7 +786,7 @@ pub fn call_intra(
                 continue;
             }
         } else {
-            let need_pe = if ic.both_orient {
+            let need_pe = if ic.orient_mask == 3 {
                 min_sr_sup.max(6)
             } else {
                 min_pe_only.max(10)
@@ -918,8 +881,8 @@ fn filter_bnd_reads(mut inter_reads: Vec<InterRead>) -> Vec<InterRead> {
             // Confirm at least 2 reads in this local window also point within 2 kb on mate_tid.
             for a in i..j {
                 let mut mate_close = 0usize;
-                for b in i..j {
-                    if (inter_reads[a].mate_pos - inter_reads[b].mate_pos).abs() <= 2_000 {
+                for rb in &inter_reads[i..j] {
+                    if (inter_reads[a].mate_pos - rb.mate_pos).abs() <= 2_000 {
                         mate_close += 1;
                         if mate_close >= 2 {
                             break;
@@ -1049,7 +1012,7 @@ pub fn call_bnd(
             continue;
         }
         let eff_med = med1.min(med2);
-        let eff_min = p.min_support.max((p.min_support_fraction * eff_med).round() as usize);
+        let eff_min = call::min_support_for(eff_med, p);
         let min_sr_sup = if p.somatic { p.min_support.max(4) } else { eff_min.max(4) };
         let min_pe_only = if p.somatic { p.min_support.max(5) } else { eff_min.max(6) };
 
@@ -1115,8 +1078,8 @@ pub fn call_bnd(
         }
         let (chrom, clen) = (&contigs[tid].0, contigs[tid].1 as i64);
         let ds_keep = by_tid.get(&tid).and_then(|d| d.downsample_keep);
-        let mut wins = windows_by_tid.remove(&tid).unwrap_or_default();
-        let cache = fetch_bnd_contig_windows(reader, header, chrom, clen, ds_keep, &mut wins)?;
+        let wins = windows_by_tid.remove(&tid).unwrap_or_default();
+        let cache = fetch_bnd_contig_windows(reader, header, chrom, clen, ds_keep, &wins)?;
         cache_by_tid.insert(tid, cache);
     }
     if let Some(repo) = shared_repo {
@@ -1255,7 +1218,6 @@ pub fn call_bnd(
                 mate_left: left2,
                 mate_id: id2.clone(),
                 event_id: event_id.clone(),
-                inserted: Vec::new(),
             },
         );
         let c2 = make_bnd(
@@ -1271,7 +1233,6 @@ pub fn call_bnd(
                 mate_left: left1,
                 mate_id: id1,
                 event_id,
-                inserted: Vec::new(),
             },
         );
         out.push((t1 as usize, c1));
@@ -1280,18 +1241,21 @@ pub fn call_bnd(
     Ok(out)
 }
 
+/// One genomic breakend coordinate for rearrangement matched-normal scoring.
+#[derive(Clone, Copy)]
+pub struct Breakend<'a> {
+    pub chrom: &'a str,
+    pub len: i64,
+    pub bp: i64,
+}
+
 /// Check matched-normal support for a passing `INV`, `DUP`, or `BND` call across both breakends
-/// (`chrom1:bp1` and `chrom2:bp2`), returning `(norm_ref_frags, norm_alt_frags)`.
-#[allow(clippy::too_many_arguments)]
+/// (`end1` and `end2`), returning `(norm_ref_frags, norm_alt_frags)`.
 pub fn score_rearr_in_normal(
     reader: &mut AlnReader,
     header: &noodles_sam::Header,
-    chrom1: &str,
-    len1: i64,
-    bp1: i64,
-    chrom2: &str,
-    len2: i64,
-    bp2: i64,
+    end1: Breakend<'_>,
+    end2: Breakend<'_>,
     kind: Kind,
     bnd_orient: Option<(bool, bool)>,
     reach: i64,
@@ -1301,7 +1265,7 @@ pub fn score_rearr_in_normal(
             .reference_sequences()
             .get_index_of(name.as_bytes())
     };
-    let (Some(tid1), Some(tid2)) = (tid_of(chrom1), tid_of(chrom2)) else {
+    let (Some(tid1), Some(tid2)) = (tid_of(end1.chrom), tid_of(end2.chrom)) else {
         return Ok((0, 0));
     };
 
@@ -1313,23 +1277,20 @@ pub fn score_rearr_in_normal(
     let mut clips_end2: (FxHashSet<u64>, FxHashSet<u64>) = (FxHashSet::default(), FxHashSet::default());
 
     let mut scan_end = |reader: &mut AlnReader,
-                        chrom: &str,
-                        clen: i64,
-                        bp: i64,
-                        partner_chrom: &str,
+                        end: Breakend<'_>,
+                        partner: Breakend<'_>,
                         partner_tid: usize,
-                        partner_bp: i64,
                         is_first_end: bool,
                         end_clips: &mut (FxHashSet<u64>, FxHashSet<u64>)|
      -> std::io::Result<()> {
+        let Breakend { chrom, len: clen, bp } = end;
+        let Breakend { chrom: partner_chrom, bp: partner_bp, .. } = partner;
         let q_lo = (bp - reach - 200).max(0);
         let q_hi = (bp + reach + 200).min(clen);
         if q_hi <= q_lo {
             return Ok(());
         }
-        let region: noodles_core::Region = format!("{chrom}:{}-{}", q_lo + 1, q_hi)
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let region = aln::make_region(chrom, q_lo + 1, q_hi)?;
         reader.query_each(header, &region, |rec| {
             let flags = u16::from(rec.flags()?);
             if flags & (scan::UNMAPPED | scan::SECONDARY | scan::SUPPLEMENTARY | scan::DUPLICATE | scan::QC_FAIL) != 0 {
@@ -1340,12 +1301,10 @@ pub fn score_rearr_in_normal(
             };
             let pos = usize::from(start) as i64 - 1;
             let mapq = rec.mapping_quality().transpose()?.map_or(255, u8::from);
-            let name: Vec<u8> = rec.name().map_or(Vec::new(), |n| AsRef::<[u8]>::as_ref(n).to_vec());
-            let frag = scan::frag_id(&name);
+            let frag = scan::record_frag_id(rec);
             let ops = aln::cigar_ops(rec)?;
             let mut r = pos;
             let mut max_clip = 0u32;
-            let non_h: Vec<(u8, u32)> = ops.iter().copied().filter(|&(op, _)| op != b'H').collect();
             for &(op, len) in &ops {
                 match op {
                     b'M' | b'=' | b'X' | b'D' | b'N' => r += i64::from(len),
@@ -1355,17 +1314,11 @@ pub fn score_rearr_in_normal(
             }
             let ref_end = r;
             if mapq >= 10 {
-                if let Some(&(b'S', len)) = non_h.first()
-                    && len >= 12
-                    && (pos - bp).abs() <= 12
-                {
+                let (l_clip, r_clip) = aln::edge_soft_clips(&ops);
+                if l_clip >= 12 && (pos - bp).abs() <= 12 {
                     end_clips.0.insert(frag);
                 }
-                if let Some(&(b'S', len)) = non_h.last()
-                    && len >= 12
-                    && non_h.len() > 1
-                    && (ref_end - bp).abs() <= 12
-                {
+                if r_clip >= 12 && ops.iter().filter(|&&(op, _)| op != b'H').count() > 1 && (ref_end - bp).abs() <= 12 {
                     end_clips.1.insert(frag);
                 }
                 // Check SA split linking directly to the partner breakend.
@@ -1429,8 +1382,8 @@ pub fn score_rearr_in_normal(
         })
     };
 
-    scan_end(reader, chrom1, len1, bp1, chrom2, tid2, bp2, true, &mut clips_end1)?;
-    scan_end(reader, chrom2, len2, bp2, chrom1, tid1, bp1, false, &mut clips_end2)?;
+    scan_end(reader, end1, end2, tid2, true, &mut clips_end1)?;
+    scan_end(reader, end2, end1, tid1, false, &mut clips_end2)?;
     // Only count normal directional clips when BOTH breakends show >= 2 clips on the expected side.
     let bilateral_clips: Vec<u64> = match kind {
         Kind::Dup => {
@@ -1507,20 +1460,14 @@ pub fn filter_bnds_with_normal(
         }
         let t1 = bnds[i].0;
         let t2 = bnds[i + 1].0;
-        let (chrom1, len1) = (&contigs[t1].0, contigs[t1].1 as i64);
-        let (chrom2, len2) = (&contigs[t2].0, contigs[t2].1 as i64);
-        let bp1 = bnds[i].1.start;
-        let bp2 = bnds[i + 1].1.start;
+        let end1 = Breakend { chrom: &contigs[t1].0, len: contigs[t1].1 as i64, bp: bnds[i].1.start };
+        let end2 = Breakend { chrom: &contigs[t2].0, len: contigs[t2].1 as i64, bp: bnds[i + 1].1.start };
         let orient = bnds[i].1.bnd.as_ref().map(|b| (b.left_side, b.mate_left));
         let (nr, na) = score_rearr_in_normal(
             &mut reader,
             &header,
-            chrom1,
-            len1,
-            bp1,
-            chrom2,
-            len2,
-            bp2,
+            end1,
+            end2,
             Kind::Bnd,
             orient,
             reach,
@@ -1853,7 +1800,6 @@ mod tests {
                 mate_left: l2,
                 mate_id: format!("{eid}_2"),
                 event_id: eid.to_owned(),
-                inserted: Vec::new(),
             });
             c
         };

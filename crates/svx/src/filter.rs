@@ -191,10 +191,9 @@ fn apply_single_call_filters(
     let med = ctx.median_depth;
     let af = c.allele_fraction();
     let abs_len = c.svlen.abs();
-    let fl = call::ratio_flank(abs_len);
     let frac = call::depth_test_fraction(c.frags.len(), c.ref_reads, p.somatic);
-    let loss_shown = c.depth_ratio.is_some_and(|r| noise.loss_shown(abs_len, fl, r));
-    let gain_shown = c.depth_ratio.is_some_and(|r| noise.gain_shown(abs_len, fl, r));
+    let loss_shown = c.depth_ratio.is_some_and(|r| noise.loss_shown(abs_len, r));
+    let gain_shown = c.depth_ratio.is_some_and(|r| noise.gain_shown(abs_len, r));
 
     // 1. Core support, size, genotype, quality, and allele fraction rules.
     let del_depth_or_hom_rescue = !p.somatic
@@ -352,34 +351,29 @@ fn apply_single_call_filters(
     }
 
     if med >= LOW_MQ_DEPTH_MIN_MEDIAN {
+        let bad_low_mq_at = |bp: i64| -> bool {
+            let mq20_d = seq::mean_depth(&ev.depth, bp - BIN, bp + BIN);
+            let low_d = seq::mean_depth(ctx.low_mq_depth, bp - BIN, bp + BIN);
+            let tot_d = mq20_d + low_d;
+            tot_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
+                || (tot_d > 0.0 && low_d / tot_d > LOW_MQ_FRAC_LIMIT)
+        };
         let check_ins_low_mq = c.origin == CallOrigin::OhPair
             || (c.origin == CallOrigin::SplitDup && c.kind == Kind::Ins);
         if check_ins_low_mq {
-            let mq20_d = seq::mean_depth(&ev.depth, c.start - BIN, c.start + BIN);
-            let low_d = seq::mean_depth(ctx.low_mq_depth, c.start - BIN, c.start + BIN);
-            let tot_d = mq20_d + low_d;
             let oh_paralog_depth = p.somatic
                 && c.origin == CallOrigin::OhPair
                 && c.family.is_none()
                 && af < OH_PARALOG_MAX_AF
                 && (f64::from(c.ref_reads) + 0.5 * c.frags.len() as f64)
                     >= OH_PARALOG_EFF_DEPTH_FACTOR * med;
-            if tot_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
-                || (tot_d > 0.0 && low_d / tot_d > LOW_MQ_FRAC_LIMIT)
-                || oh_paralog_depth
-            {
+            if bad_low_mq_at(c.start) || oh_paralog_depth {
                 push_unique(&mut c.filters, FLT_LOW_MQ_MAX_DEPTH);
             }
         }
         if c.origin == CallOrigin::PairOnly && c.kind == Kind::Del {
             let bad_be = f64::from(c.pairs) > PAIR_DEL_PE_DEPTH_FACTOR * med
-                || [c.start, c.end].iter().any(|&bp| {
-                    let mq20_d = seq::mean_depth(&ev.depth, bp - BIN, bp + BIN);
-                    let low_d = seq::mean_depth(ctx.low_mq_depth, bp - BIN, bp + BIN);
-                    let tot_d = mq20_d + low_d;
-                    tot_d > LOW_MQ_TOTAL_DEPTH_FACTOR * med
-                        || (tot_d > 0.0 && low_d / tot_d > LOW_MQ_FRAC_LIMIT)
-                });
+                || [c.start, c.end].into_iter().any(bad_low_mq_at);
             if bad_be {
                 push_unique(&mut c.filters, FLT_LOW_MQ_MAX_DEPTH);
             }
@@ -390,7 +384,7 @@ fn apply_single_call_filters(
     if c.kind == Kind::Del {
         if !p.somatic {
             if c.depth_ratio
-                .is_some_and(|r| noise.del_contradicted(abs_len, fl, r, 0.5))
+                .is_some_and(|r| noise.del_contradicted(abs_len, r, 0.5))
             {
                 push_unique(&mut c.filters, FLT_FLAT_DEPTH);
             } else if c.origin == CallOrigin::LocalHap
@@ -404,7 +398,7 @@ fn apply_single_call_filters(
             || (c.origin == CallOrigin::PairOnly && -c.svlen >= LARGE_DEL_MIN_LEN))
             && !loss_shown
             && c.depth_ratio
-                .is_some_and(|r| noise.del_contradicted(abs_len, fl, r, frac))
+                .is_some_and(|r| noise.del_contradicted(abs_len, r, frac))
         {
             push_unique(&mut c.filters, FLT_FLAT_DEPTH);
         }
@@ -422,14 +416,14 @@ fn apply_single_call_filters(
             if -c.svlen < LARGE_DEL_MIN_LEN {
                 let contradicted = c
                     .depth_ratio
-                    .is_some_and(|r| noise.del_contradicted(abs_len, fl, r, frac));
+                    .is_some_and(|r| noise.del_contradicted(abs_len, r, frac));
                 if !loss_shown || contradicted {
                     push_unique(&mut c.filters, FLT_PAIR_DEL_NO_LOSS);
                 }
             } else {
                 if call::spans_n_gap(ctx.fasta, ctx.chrom, c.start, c.end)
                     || c.depth_ratio
-                        .is_some_and(|r| !noise.loss_shown_sigma(abs_len, fl, r, 2.0))
+                        .is_some_and(|r| !noise.loss_shown_sigma(abs_len, r, 2.0))
                 {
                     push_unique(&mut c.filters, FLT_PAIR_DEL_NO_LOSS);
                 }
@@ -444,7 +438,7 @@ fn apply_single_call_filters(
             if -c.svlen < LARGE_DEL_MIN_LEN {
                 let contradicted = c
                     .depth_ratio
-                    .is_some_and(|r| noise.del_contradicted(abs_len, fl, r, frac));
+                    .is_some_and(|r| noise.del_contradicted(abs_len, r, frac));
                 if !loss_shown || contradicted {
                     push_unique(&mut c.filters, FLT_SA_DEL_NO_LOSS);
                 }
@@ -460,7 +454,7 @@ fn apply_single_call_filters(
         && !c.tr
         && c.pairs <= 1
         && c.depth_ratio
-            .is_some_and(|dr| noise.loss_shown_sigma(abs_len, fl, dr, 1.5))
+            .is_some_and(|dr| noise.loss_shown_sigma(abs_len, dr, 1.5))
     {
         push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
     }
@@ -484,8 +478,8 @@ fn apply_single_call_filters(
             ));
         if flank > 0.0 {
             let ratio = inside / flank;
-            let confirmed_gain = p.somatic && noise.gain_shown(c.svlen, SPLIT_DUP_FLANK_WIDTH, ratio);
-            if !confirmed_gain && noise.dup_contradicted(c.svlen, SPLIT_DUP_FLANK_WIDTH, ratio, frac) {
+            let confirmed_gain = p.somatic && noise.gain_shown(c.svlen, ratio);
+            if !confirmed_gain && noise.dup_contradicted(c.svlen, ratio, frac) {
                 push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
             }
         }
@@ -494,7 +488,7 @@ fn apply_single_call_filters(
     if c.origin == CallOrigin::Rearr && c.kind == Kind::Dup {
         if !p.somatic {
             if c.depth_ratio
-                .is_some_and(|dr| noise.dup_contradicted(abs_len, fl, dr, 0.5))
+                .is_some_and(|dr| noise.dup_contradicted(abs_len, dr, 0.5))
             {
                 push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
             }
@@ -506,7 +500,7 @@ fn apply_single_call_filters(
             }
         } else if c.sa_reads < 2 {
             if c.depth_ratio
-                .is_some_and(|dr| !noise.gain_shown_sigma(abs_len, fl, dr, 2.0))
+                .is_some_and(|dr| !noise.gain_shown_sigma(abs_len, dr, 2.0))
             {
                 push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
             }
@@ -518,7 +512,7 @@ fn apply_single_call_filters(
             }
         } else if c.pairs <= 1
             && c.depth_ratio
-                .is_some_and(|dr| noise.loss_shown_sigma(abs_len, fl, dr, 1.5))
+                .is_some_and(|dr| noise.loss_shown_sigma(abs_len, dr, 1.5))
         {
             push_unique(&mut c.filters, FLT_DUP_FLAT_DEPTH);
         }

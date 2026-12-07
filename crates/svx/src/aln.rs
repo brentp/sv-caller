@@ -82,6 +82,40 @@ fn cram_record_intersects(
     Ok(interval.intersects((start..=end).into()))
 }
 
+fn build_ref_repo(reference: &Path) -> io::Result<RefRepo> {
+    let fa_reader = nfasta::io::indexed_reader::Builder::default().build_from_path(reference)?;
+    let adapter = nfasta::repository::adapters::IndexedReader::new(fa_reader);
+    Ok(nfasta::Repository::new(adapter))
+}
+
+fn crai_contig_slices(
+    index: &noodles_cram::crai::Index,
+    tid: usize,
+    reg_start: i64,
+    reg_end: i64,
+) -> Vec<(i64, i64, i64, u64)> {
+    let mut slices = Vec::new();
+    for rec in index {
+        if rec.reference_sequence_id() != Some(tid) {
+            continue;
+        }
+        let Some(st) = rec.alignment_start() else {
+            continue;
+        };
+        let span = rec.alignment_span() as i64;
+        if span <= 0 {
+            continue;
+        }
+        let lo = usize::from(st) as i64 - 1;
+        let hi = lo + span;
+        if hi <= reg_start || lo >= reg_end {
+            continue;
+        }
+        slices.push((lo, hi, span, rec.offset()));
+    }
+    slices
+}
+
 impl AlnReader {
     /// Build a single thread-safe, caching FASTA repository for CRAM inputs so worker threads
     /// share decoded contig sequences instead of caching one copy per thread.
@@ -89,10 +123,7 @@ impl AlnReader {
         if !is_cram(path)? {
             return Ok(None);
         }
-        let fa_reader = nfasta::io::indexed_reader::Builder::default()
-            .build_from_path(reference)?;
-        let adapter = nfasta::repository::adapters::IndexedReader::new(fa_reader);
-        Ok(Some(nfasta::Repository::new(adapter)))
+        Ok(Some(build_ref_repo(reference)?))
     }
 
     pub fn open_with_repo(path: &Path, repo: Option<RefRepo>) -> io::Result<Self> {
@@ -116,10 +147,10 @@ impl AlnReader {
     ) -> io::Result<Self> {
         if is_cram(path)? {
             let repo = match shared_repo {
-                Some(r) => Some(r),
-                None => Self::open_shared_repo(path, reference)?,
+                Some(r) => r,
+                None => build_ref_repo(reference)?,
             };
-            Self::open_with_repo(path, repo)
+            Self::open_with_repo(path, Some(repo))
         } else {
             Self::open_with_repo(path, None)
         }
@@ -168,26 +199,10 @@ impl AlnReader {
             return None;
         };
         let giant_thresh = 2 * chunk_size;
-        // Collect (0-based lo, hi, offset, is_giant) for slices on `tid` overlapping `[reg_start, reg_end)`.
-        let mut slices: Vec<(i64, i64, u64, bool)> = Vec::new();
-        for rec in r.index() {
-            if rec.reference_sequence_id() != Some(tid) {
-                continue;
-            }
-            let Some(st) = rec.alignment_start() else {
-                continue;
-            };
-            let span = rec.alignment_span() as i64;
-            if span <= 0 {
-                continue;
-            }
-            let lo = usize::from(st) as i64 - 1;
-            let hi = lo + span;
-            if hi <= reg_start || lo >= reg_end {
-                continue;
-            }
-            slices.push((lo, hi, rec.offset(), span > giant_thresh));
-        }
+        let mut slices: Vec<(i64, i64, u64, bool)> = crai_contig_slices(r.index(), tid, reg_start, reg_end)
+            .into_iter()
+            .map(|(lo, hi, span, off)| (lo, hi, off, span > giant_thresh))
+            .collect();
         if slices.is_empty() {
             return Some(Vec::new());
         }
@@ -266,19 +281,9 @@ impl AlnReader {
         let mut normal_slices: Vec<(i64, i64)> = Vec::new();
         let mut giant_slices: Vec<(i64, i64)> = Vec::new();
         let mut normal_cov = 0i64;
-        for rec in r.index() {
-            if rec.reference_sequence_id() != Some(tid) {
-                continue;
-            }
-            let Some(st) = rec.alignment_start() else {
-                continue;
-            };
-            let span = rec.alignment_span() as i64;
-            if span <= 0 {
-                continue;
-            }
-            let lo = (usize::from(st) as i64 - 1).max(reg_start);
-            let hi = (usize::from(st) as i64 - 1 + span).min(reg_end);
+        for (raw_lo, raw_hi, span, _) in crai_contig_slices(r.index(), tid, reg_start, reg_end) {
+            let lo = raw_lo.max(reg_start);
+            let hi = raw_hi.min(reg_end);
             if hi <= lo {
                 continue;
             }
@@ -462,6 +467,40 @@ pub fn compute_nm(pos: i64, ops: &[(u8, u32)], seq: &[u8], ref_slice: &[u8], ref
         }
     }
     nm
+}
+
+/// Parse a 1-based inclusive genomic region `"chrom:lo_1based-hi_1based"` for noodles queries.
+pub fn make_region(chrom: &str, lo_1based: i64, hi_1based: i64) -> io::Result<Region> {
+    format!("{chrom}:{lo_1based}-{hi_1based}")
+        .parse()
+        .map_err(|e| io::Error::other(format!("{e:?}")))
+}
+
+/// Leading and trailing soft-clip lengths from CIGAR operations (allowing a flanking hard clip).
+pub fn edge_soft_clips(ops: &[(u8, u32)]) -> (u32, u32) {
+    let mut left = 0u32;
+    for &(op, len) in ops {
+        match op {
+            b'H' => continue,
+            b'S' => {
+                left = len;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let mut right = 0u32;
+    for &(op, len) in ops.iter().rev() {
+        match op {
+            b'H' => continue,
+            b'S' => {
+                right = len;
+                break;
+            }
+            _ => break,
+        }
+    }
+    (left, right)
 }
 
 pub fn sa_tag(rec: &dyn sam::alignment::Record) -> io::Result<Option<String>> {

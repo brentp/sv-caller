@@ -44,7 +44,7 @@ const fn parse_compile_depth(s: Option<&str>, default: u64) -> f64 {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        assert!(b >= b'0' && b <= b'9', "SVX_MAX_DEPTH must be a positive integer");
+        assert!(b.is_ascii_digit(), "SVX_MAX_DEPTH must be a positive integer");
         val = val * 10 + (b - b'0') as u64;
         i += 1;
     }
@@ -578,19 +578,7 @@ fn record_owned_mapped_signals(
 ) -> std::io::Result<()> {
     const FIRST_SEGMENT: u16 = 0x40;
 
-    let non_h: Vec<(u8, u32)> = ops.iter().copied().filter(|&(op, _)| op != b'H').collect();
-    let l_clip_len = match non_h.first() {
-        Some(&(b'S', l)) => l,
-        _ => 0,
-    };
-    let r_clip_len = if non_h.len() > 1 {
-        match non_h.last() {
-            Some(&(b'S', l)) => l,
-            _ => 0,
-        }
-    } else {
-        0
-    };
+    let (l_clip_len, r_clip_len) = aln::edge_soft_clips(ops);
     if l_clip_len >= 12
         && let Some(cseq) = dec.seq.get(..l_clip_len as usize)
     {
@@ -608,8 +596,7 @@ fn record_owned_mapped_signals(
                 probe,
             });
         }
-        let is_tail = cseq.iter().rev().take(14).filter(|&&b| b == b'A').count() >= 10;
-        if (l_clip_len >= 20 || is_tail)
+        if (l_clip_len >= 20 || mei::has_poly_tail(cseq, false))
             && let Some(lib) = ctx.mei_lib
             && let Some(m) = mei::classify_clip(dec.pos, false, cseq, dec.frag, lib)
         {
@@ -632,8 +619,7 @@ fn record_owned_mapped_signals(
                 probe,
             });
         }
-        let is_tail = cseq.iter().take(14).filter(|&&b| b == b'T').count() >= 10;
-        if (r_clip_len >= 20 || is_tail)
+        if (r_clip_len >= 20 || mei::has_poly_tail(cseq, true))
             && let Some(lib) = ctx.mei_lib
             && let Some(m) = mei::classify_clip(ref_end, true, cseq, dec.frag, lib)
         {
@@ -751,9 +737,7 @@ fn process_chunk(
 ) -> std::io::Result<ChunkOut> {
     let fetch_lo = (chunk_start - TILE_PAD - 200).max(0);
     let fetch_hi = (chunk_end + TILE_SIZE + TILE_PAD + 200).min(ctx.contig_len);
-    let region: noodles_core::Region = format!("{}:{}-{}", ctx.contig_name, fetch_lo + 1, fetch_hi)
-        .parse()
-        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    let region = aln::make_region(ctx.contig_name, fetch_lo + 1, fetch_hi)?;
 
     let mut win_reads: std::collections::VecDeque<RawRead> = std::collections::VecDeque::with_capacity(2048);
     let mut win_small_indels: Vec<SmallIndelObs> = Vec::new();
@@ -852,8 +836,6 @@ fn process_chunk(
         );
         let mut ref_end = dec.pos + dec.seq.len() as i64;
         let mut has_signal = dec.unmapped;
-        let mut has_left_clip = false;
-        let mut has_right_clip = false;
         let mut left_clip_len: u16 = 0;
         let mut right_clip_len: u16 = 0;
         let mut has_indel = false;
@@ -945,11 +927,9 @@ fn process_chunk(
                                 has_signal = true;
                                 let cl = len.min(u32::from(u16::MAX)) as u16;
                                 if at_left {
-                                    has_left_clip = true;
                                     left_clip_len = cl;
                                 }
                                 if at_right {
-                                    has_right_clip = true;
                                     right_clip_len = cl;
                                 }
                             }
@@ -1085,8 +1065,6 @@ fn process_chunk(
                 mapq: dec.mapq,
                 flags: dec.flags,
                 has_signal,
-                has_left_clip,
-                has_right_clip,
                 has_indel,
                 unmapped: dec.unmapped,
                 bwa_clean_nm,
@@ -1325,7 +1303,7 @@ fn assemble_one_tile(
     if tile_raw.len() < 8 {
         return;
     }
-    let max_depth = (6.0 * ctx.est_median_depth).max(200.0).min(MAX_TILE_DEPTH);
+    let max_depth = (6.0 * ctx.est_median_depth).clamp(200.0, MAX_TILE_DEPTH);
     let tile_span = (hi - lo).max(1) as f64;
     // Lossless pre-merge guard: mate merging can shrink total bases by at most 2x, and every
     // mapped read with `mapq >= 10` survives `prepare_tile_reads`, so any tile whose mapped
@@ -1368,7 +1346,7 @@ fn assemble_one_tile(
         let mut local_cands: Vec<CandidateEvent> = Vec::new();
         let mut junction_cands: Vec<CandidateEvent> = Vec::new();
         for cand in candidates {
-            if cand.alt.is_none() || (cand.end - cand.start) > 1_500 || cand.dup_span.is_some() {
+            if cand.is_junction() {
                 junction_cands.push(cand);
             } else {
                 local_cands.push(cand);
@@ -1427,7 +1405,9 @@ fn assemble_one_tile(
             chunk_calls.extend(verify::verify_cluster(&vctx, &cluster, chunk_normal_models));
         }
         for cand in dedup_junctions {
-            chunk_calls.extend(verify::verify_cluster(&vctx, &[cand], chunk_normal_models));
+            if let Some(call) = verify::verify_junction_cand(&vctx, &cand, chunk_normal_models) {
+                chunk_calls.push(call);
+            }
         }
     }
 }
@@ -1482,9 +1462,7 @@ fn sample_bam_stats(
     let mut mapped_checked = 0usize;
     let mut nm_present = 0usize;
     for (ws, we) in windows {
-        let region: noodles_core::Region = format!("{chrom}:{}-{}", ws + 1, we)
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let region = aln::make_region(chrom, ws + 1, we)?;
         let mut bases = 0usize;
         reader.query_each(header, &region, |rec| {
             let flags = u16::from(rec.flags()?);
@@ -1597,9 +1575,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
             if contig_len <= 0 || !fasta.has_contig(name) {
                 continue;
             }
-            let r: noodles_core::Region = format!("{name}:1-{contig_len}")
-                .parse()
-                .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+            let r = aln::make_region(name, 1, contig_len)?;
             if !reader.has_records(&header, &r)? {
                 continue;
             }
@@ -1700,10 +1676,7 @@ pub fn run(cfg: EarlyConfig) -> std::io::Result<()> {
         for (tid, bps) in bnd_bps_by_tid {
             if let Some(list) = calls_by_tid.get_mut(&tid) {
                 list.retain(|c| {
-                    !(c.kind == Kind::Ins
-                        && c.alt.is_none()
-                        && c.svlen == 0
-                        && bps.iter().any(|&p| (p - c.start).abs() <= 300))
+                    !(c.is_unknown_ins() && bps.iter().any(|&p| (p - c.start).abs() <= 300))
                 });
             }
         }
@@ -1841,9 +1814,7 @@ fn fetch_spans_for_windows(
                      prev_hi: i64,
                      out: &mut Vec<ScanSpan>|
      -> std::io::Result<()> {
-        let region: noodles_core::Region = format!("{chrom}:{}-{}", w_lo + 1, w_hi.max(w_lo + 1))
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let region = aln::make_region(chrom, w_lo + 1, w_hi.max(w_lo + 1))?;
         rdr.query_each(hdr, &region, |rec| {
             let flags = u16::from(rec.flags()?);
             if flags
@@ -1873,9 +1844,7 @@ fn fetch_spans_for_windows(
                     ref_end += i64::from(len);
                 }
             }
-            let frag = rec
-                .name()
-                .map_or_else(|| scan::frag_id(&[]), |n| scan::frag_id(AsRef::<[u8]>::as_ref(n)));
+            let frag = scan::record_frag_id(rec);
             if !keep_downsampled_frag(frag, downsample_keep) {
                 return Ok(());
             }
@@ -2233,11 +2202,11 @@ fn run_region(
         .collect();
     iu_anchors.sort_unstable_by_key(|a| a.pos);
 
-    {
+    let annotate_and_filter = |calls: &mut [Call], ev: &ContigEvidence| {
         let fctx = ContigFilterCtx {
             chrom,
             fasta,
-            ev: &ev,
+            ev,
             noise: &noise,
             low_mq_depth: &low_mq_depth,
             median_depth,
@@ -2245,14 +2214,15 @@ fn run_region(
             params: &call_params,
             cfg: &cfg,
         };
-        call::annotate_and_genotype(&mut dedup_calls, &ev, chrom, fasta, &call_params);
-        filter::apply_contig_filters(&mut dedup_calls, &fctx);
-    }
+        call::annotate_and_genotype(calls, ev, chrom, fasta, &call_params);
+        filter::apply_contig_filters(calls, &fctx);
+    };
+    annotate_and_filter(&mut dedup_calls, &ev);
     let t_filter_asm = started.elapsed().as_secs_f64();
 
     // Supplement with MEI, pair-only DEL, large DUP/INV, and bilateral discordant-mate <INS>.
     let mut direct_calls = match mei_lib {
-        Some(lib) => mei::calls_from_members(tid, chrom, mei_members, lib, fasta, cfg.mei_symbolic, None),
+        Some(lib) => mei::calls_from_members(tid, chrom, mei_members, lib, fasta, cfg.mei_symbolic),
         None => {
             drop(mei_members);
             Vec::new()
@@ -2322,21 +2292,7 @@ fn run_region(
     )?;
     let t_fetch_spans = started.elapsed().as_secs_f64();
     let n_spans = ev.spans.len();
-    {
-        let fctx = ContigFilterCtx {
-            chrom,
-            fasta,
-            ev: &ev,
-            noise: &noise,
-            low_mq_depth: &low_mq_depth,
-            median_depth,
-            iu_anchors: &iu_anchors,
-            params: &call_params,
-            cfg: &cfg,
-        };
-        call::annotate_and_genotype(&mut direct_calls, &ev, chrom, fasta, &call_params);
-        filter::apply_contig_filters(&mut direct_calls, &fctx);
-    }
+    annotate_and_filter(&mut direct_calls, &ev);
 
     let mut added_direct = 0usize;
     for d in direct_calls {
@@ -2389,17 +2345,14 @@ fn run_region(
     });
 
     if let Some(normal_bam) = &cfg.normal_bam {
-        let costs = seq::mismatch_costs();
         normal::filter_calls_with_normal(
             &mut dedup_calls,
             &normal_model_map,
             normal_bam,
             shared_repo,
-            chrom,
-            contig_len,
+            (chrom, contig_len),
             fasta,
             &cfg,
-            &costs,
         )?;
     }
     let bnd_data = rearr::summarize_contig_bnd(
@@ -3016,8 +2969,6 @@ mod tests {
             mapq: 60,
             flags: 0,
             has_signal: false,
-            has_left_clip: false,
-            has_right_clip: false,
             has_indel: false,
             unmapped: false,
             bwa_clean_nm: 255,
@@ -3438,9 +3389,7 @@ mod tests {
         cnt[b_at] = 16;
         tl[b_at] = 16 * 460;
         let mut dep_drop = base_dep.clone();
-        for d in &mut dep_drop[b_at - 1..=b_at + 1] {
-            *d = 12 * BIN as u32;
-        }
+        dep_drop[b_at - 1..=b_at + 1].fill(12 * BIN as u32);
         assert!(!super::span_confirmed(at, &cnt, &tl, &dep_drop, med, &cfg));
 
         // 5. Medium insertion with contracted TLEN (sr = 0.65, shift = -140 bp) -> confirmed,

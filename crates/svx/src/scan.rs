@@ -119,6 +119,13 @@ pub fn frag_id(name: &[u8]) -> u64 {
     h.finish()
 }
 
+pub fn record_frag_id(rec: &dyn noodles_sam::alignment::Record) -> u64 {
+    match rec.name() {
+        Some(n) => frag_id(n.as_ref()),
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

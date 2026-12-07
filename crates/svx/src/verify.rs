@@ -42,32 +42,7 @@ fn tr_span_wide(fasta: &Fasta, contig: &str, lo_pos: i64, hi_pos: i64) -> (i64, 
     if n < K * 2 {
         return (lo_pos, hi_pos);
     }
-    let mask: u32 = (1u32 << (2 * K)) - 1;
-    let mut last_pos: FxHashMap<u32, usize> = FxHashMap::default();
-    let mut marks = vec![false; n];
-    let mut km = 0u32;
-    let mut valid = 0usize;
-    for (i, &b) in seq_b.iter().enumerate() {
-        let Some(v) = seq::base_to_2bit(b) else {
-            km = 0;
-            valid = 0;
-            continue;
-        };
-        km = ((km << 2) & mask) | (v as u32);
-        valid += 1;
-        if valid >= K {
-            let start = i + 1 - K;
-            if let Some(&prev) = last_pos.get(&km)
-                && start - prev <= MAX_PERIOD
-            {
-                let end = (start + K).min(n);
-                for m in &mut marks[prev..end] {
-                    *m = true;
-                }
-            }
-            last_pos.insert(km, start);
-        }
-    }
+    let marks = seq::self_homology_mask(&seq_b, MAX_PERIOD);
     let rel_lo = (lo_pos - win_s).clamp(0, (n - 1) as i64) as usize;
     let rel_hi = (hi_pos - win_s).clamp(0, (n - 1) as i64) as usize;
     let seed = (rel_lo.saturating_sub(25)..=(rel_hi + 25).min(n - 1)).find(|&i| marks[i]);
@@ -250,6 +225,14 @@ fn collect_ins_surv_obs(
     obs
 }
 
+/// Sampled fragment-length distribution parameters passed to paired-end likelihood checks.
+struct InsertDist<'a> {
+    cdf: &'a [i32],
+    mu: f64,
+    sig: f64,
+    rlen: f64,
+}
+
 /// Flanking-pair crossing-survival Evidence-of-Absence log Bayes factor
 /// `ln P(surv_obs | S = 0) - ln P(surv_obs | S = min_s)` evaluated with the empirical insert-size
 /// CDF (`insert_cdf_le`).
@@ -259,23 +242,20 @@ fn collect_ins_surv_obs(
 /// - Crossed iff mate lands past `tr_hi - 10` (resp. `tr_lo + 10`): `F >= x + tr_w + S + rlen - 10`.
 fn ins_surv_eoa(
     surv_obs: &[(f64, bool)],
-    cdf: &[i32],
+    dist: &InsertDist<'_>,
     tr_w: f64,
-    rlen_f: f64,
-    mu: f64,
-    sig: f64,
     eff_af: f64,
     min_s: f64,
 ) -> f64 {
     let ll = |s: f64| -> f64 {
         let mut tot = 0.0f64;
         for &(x, crossed) in surv_obs {
-            let f_reach = x + rlen_f - 20.0;
-            let f_cross_ref = x + tr_w + rlen_f - 10.0;
-            let f_cross_alt = x + tr_w + s + rlen_f - 10.0;
-            let p_reach = (1.0 - insert_cdf_le(cdf, f_reach, mu, sig)).max(1e-6);
-            let p_ref = ((1.0 - insert_cdf_le(cdf, f_cross_ref, mu, sig)).max(0.0) / p_reach).min(1.0);
-            let p_alt = ((1.0 - insert_cdf_le(cdf, f_cross_alt, mu, sig)).max(0.0) / p_reach).min(1.0);
+            let f_reach = x + dist.rlen - 20.0;
+            let f_cross_ref = x + tr_w + dist.rlen - 10.0;
+            let f_cross_alt = x + tr_w + s + dist.rlen - 10.0;
+            let p_reach = (1.0 - insert_cdf_le(dist.cdf, f_reach, dist.mu, dist.sig)).max(1e-6);
+            let p_ref = ((1.0 - insert_cdf_le(dist.cdf, f_cross_ref, dist.mu, dist.sig)).max(0.0) / p_reach).min(1.0);
+            let p_alt = ((1.0 - insert_cdf_le(dist.cdf, f_cross_alt, dist.mu, dist.sig)).max(0.0) / p_reach).min(1.0);
             let p_c = ((1.0 - eff_af) * p_ref + eff_af * p_alt).clamp(1e-6, 1.0 - 1e-6);
             tot += if crossed { p_c.ln() } else { (1.0 - p_c).ln() };
         }
@@ -497,19 +477,30 @@ fn banded_place_window(
 /// penalizing read bases extending past the assembled overhang tip. Uses fast ungapped check
 /// first and falls back to ±4 bp banded alignment to tolerate homopolymer / poly-A slippage
 /// near insertion junctions (scoring `same_flank_ref` symmetrically).
-/// Returns `(alt_edits, diag, alt_cost, ref_edits, same_flank_ref_cost)`.
-#[allow(clippy::too_many_arguments)]
-pub fn ungapped_place_junc(
-    read: &[u8],
-    quals: &[u8],
-    hap: &[u8],
-    index: &FxHashMap<&[u8], Vec<u32>>,
-    same_flank_ref: &[u8],
+struct JuncTarget<'a> {
+    hap: &'a [u8],
+    index: &'a FxHashMap<&'a [u8], Vec<u32>>,
+    same_flank_ref: &'a [u8],
     junc: i64,
     ref_shift: i64,
     right_truncated: bool,
+}
+
+/// Returns `(alt_edits, diag, alt_cost, ref_edits, same_flank_ref_cost)`.
+fn ungapped_place_junc(
+    read: &[u8],
+    quals: &[u8],
+    target: &JuncTarget<'_>,
     costs: &[f64; 256],
 ) -> Option<(u32, i64, f64, u32, f64)> {
+    let JuncTarget {
+        hap,
+        index,
+        same_flank_ref,
+        junc,
+        ref_shift,
+        right_truncated,
+    } = *target;
     if read.len() < PLACE_SEED || hap.len() < PLACE_SEED {
         return None;
     }
@@ -660,6 +651,49 @@ impl OhPairJunctions {
             r_shift: ref_before_len - rj,
         }
     }
+
+    pub fn place_left(
+        &self,
+        r: &AsmRead,
+        idx_l: &FxHashMap<&[u8], Vec<u32>>,
+        costs: &[f64; 256],
+    ) -> Option<(u32, i64, f64, u32, f64)> {
+        let target = JuncTarget {
+            hap: &self.left_junc,
+            index: idx_l,
+            same_flank_ref: &self.left_ref,
+            junc: self.lj,
+            ref_shift: 0,
+            right_truncated: true,
+        };
+        ungapped_place_junc(&r.seq, &r.qual, &target, costs)
+    }
+
+    pub fn place_right(
+        &self,
+        r: &AsmRead,
+        idx_r: &FxHashMap<&[u8], Vec<u32>>,
+        costs: &[f64; 256],
+    ) -> Option<(u32, i64, f64, u32, f64)> {
+        let target = JuncTarget {
+            hap: &self.right_junc,
+            index: idx_r,
+            same_flank_ref: &self.right_ref,
+            junc: self.rj,
+            ref_shift: self.r_shift,
+            right_truncated: false,
+        };
+        ungapped_place_junc(&r.seq, &r.qual, &target, costs)
+    }
+}
+
+pub struct JunctionRef<'a> {
+    pub alt_hap: &'a [u8],
+    pub lref: &'a [u8],
+    pub rref: &'a [u8],
+    pub j_from: usize,
+    pub j_to: usize,
+    pub flank: i64,
 }
 
 pub struct JunctionCounts {
@@ -672,17 +706,12 @@ pub struct JunctionCounts {
 
 /// Score reads against a split-contig junction haplotype (`alt_hap`) vs left/right reference
 /// breakend windows (`lref`, `rref`, centered at `flank`).
-#[allow(clippy::too_many_arguments)]
 pub fn score_junction_reads<'a>(
     reads: impl Iterator<Item = &'a AsmRead>,
-    alt_hap: &[u8],
-    lref: &[u8],
-    rref: &[u8],
-    j_from: usize,
-    j_to: usize,
-    flank: i64,
+    jref: &JunctionRef<'_>,
     costs: &[f64; 256],
 ) -> JunctionCounts {
+    let JunctionRef { alt_hap, lref, rref, j_from, j_to, flank } = *jref;
     let idx_alt = place_seed_index(alt_hap);
     let idx_l = place_seed_index(lref);
     let idx_r = place_seed_index(rref);
@@ -826,6 +855,19 @@ pub struct VerifyCtx<'a> {
     pub mei_lib: Option<&'a mei::Library>,
 }
 
+/// Verify one independent junction (`OhPair`, `>1.5 kb` DEL, or `SplitDup`) candidate.
+pub fn verify_junction_cand(
+    ctx: &VerifyCtx<'_>,
+    cand: &CandidateEvent,
+    normal_models_out: &mut Vec<(CallModelKey, NormalModel)>,
+) -> Option<Call> {
+    if cand.alt.is_none() {
+        verify_oh_pair(ctx, cand, normal_models_out)
+    } else {
+        verify_junction(ctx, cand, normal_models_out)
+    }
+}
+
 /// Verify and genotype one cluster of nearby candidate events using the ACTUAL assembled
 /// contigs (embedded at exact anchor coordinates with zero frame-shift!) plus non-SV
 /// assembled background contigs and per-event SV-reverted backgrounds.
@@ -842,7 +884,7 @@ pub fn verify_cluster(
     let mut junction_cands: Vec<&CandidateEvent> = Vec::new();
 
     for c in candidates {
-        if c.alt.is_none() || (c.end - c.start) > 1_500 || c.dup_span.is_some() {
+        if c.is_junction() {
             junction_cands.push(c);
         } else {
             local_cands.push(c);
@@ -853,11 +895,7 @@ pub fn verify_cluster(
         verify_local_cluster(ctx, &local_cands, &mut out, normal_models_out);
     }
     for cand in junction_cands {
-        if cand.alt.is_none() {
-            if let Some(call) = verify_oh_pair(ctx, cand, normal_models_out) {
-                out.push(call);
-            }
-        } else if let Some(call) = verify_junction(ctx, cand, normal_models_out) {
+        if let Some(call) = verify_junction_cand(ctx, cand, normal_models_out) {
             out.push(call);
         }
     }
@@ -1182,6 +1220,12 @@ fn verify_local_cluster(
             let mut pos_right_hq = 0usize;
             let mut alt_tlens: Vec<i32> = Vec::new();
             let mut alt_phys: Vec<i32> = Vec::new();
+            let mu = ctx.cfg.insert_median;
+            let sig = ctx.cfg.insert_sigma.max(20.0);
+            let rlen = ctx.cfg.read_length.max(50) as f64;
+            let min_phys_del = (1.5 * sig).max(rlen);
+            let del_len_f = (-cand.svlen) as f64;
+            let max_tl = 2000 + (-cand.svlen).max(0) as i32;
             for (ri, l) in ll.iter().enumerate() {
                 let with = carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
                 let without = non_carriers.iter().map(|&i| l[i]).fold(f64::NEG_INFINITY, f64::max);
@@ -1202,15 +1246,9 @@ fn verify_local_cluster(
                         pos_right_hq += 1;
                     }
                     let tl = r.tlen.abs();
-                    let max_tl = 2000 + (-cand.svlen).max(0) as i32;
                     if (50..=max_tl).contains(&tl) {
                         alt_tlens.push(tl);
                     }
-                    let mu = ctx.cfg.insert_median;
-                    let sig = ctx.cfg.insert_sigma.max(20.0);
-                    let rlen = ctx.cfg.read_length.max(50) as f64;
-                    let min_phys_del = (1.5 * sig).max(rlen);
-                    let del_len_f = (-cand.svlen) as f64;
                     if mu > 0.0
                         && del_len_f >= min_phys_del
                         && let Some(phys) = del_alt_phys_len(
@@ -1347,11 +1385,7 @@ fn verify_local_cluster(
                             call.del_collapse_suspect = true;
                         }
                     }
-                    let del_len = (-cand.svlen) as f64;
-                    let mu = ctx.cfg.insert_median;
-                    let sig = ctx.cfg.insert_sigma.max(20.0);
-                    let rlen = ctx.cfg.read_length.max(50) as f64;
-                    let min_phys_del = (1.5 * sig).max(rlen);
+                    let del_len = del_len_f;
                     let min_span_del = (2.0 * sig).max(rlen);
                     if mu > 0.0
                         && del_len >= min_phys_del
@@ -1455,24 +1489,23 @@ fn verify_local_cluster(
                 ref_frags.len() as u32
             };
             call.bridge = Some(bridge);
-            if ctx.cfg.somatic {
+            let raw_q = if ctx.cfg.somatic {
                 let (gt_som, gq_som, _) =
                     call::genotype_somatic(call.frags.len() as u32, call.ref_reads);
                 call.gt = gt_som;
-                let raw_q = ((h_ll - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0);
-                call.raw_qual = raw_q;
-                call.qual = raw_q.min(999.0);
-                call.gq = call.qual.min(99.0).max(gq_som);
+                let rq = ((h_ll - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0);
+                call.gq = rq.min(99.0).max(gq_som);
+                rq
             } else {
                 let (_, gq_bin, _) = call::genotype(call.frags.len() as u32, call.ref_reads);
                 call.gt = gt_hap;
                 call.gq = ((best - other) * 10.0 / std::f64::consts::LN_10)
                     .min(99.0)
                     .max(gq_bin);
-                let raw_q = ((best - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0);
-                call.raw_qual = raw_q;
-                call.qual = raw_q.min(999.0);
-            }
+                ((best - best_no_sv) * 10.0 / std::f64::consts::LN_10).max(0.0)
+            };
+            call.raw_qual = raw_q;
+            call.qual = raw_q.min(999.0);
             call.gap_reads = call.frags.len() as u32;
             if ctx.cfg.normal_bam.is_some()
                 && !call.hap_delta_conflict
@@ -1617,28 +1650,8 @@ fn verify_oh_pair(
             brk_frags.insert(r.frag);
         }
         let (mr, dr, cr) = ungapped_place(&r.seq, &r.qual, &ref_h, &idx_ref, ctx.costs);
-        let lhit = ungapped_place_junc(
-            &r.seq,
-            &r.qual,
-            &juncs.left_junc,
-            &idx_l,
-            &juncs.left_ref,
-            juncs.lj,
-            0,
-            true,
-            ctx.costs,
-        );
-        let rhit = ungapped_place_junc(
-            &r.seq,
-            &r.qual,
-            &juncs.right_junc,
-            &idx_r,
-            &juncs.right_ref,
-            juncs.rj,
-            juncs.r_shift,
-            false,
-            ctx.costs,
-        );
+        let lhit = juncs.place_left(r, &idx_l, ctx.costs);
+        let rhit = juncs.place_right(r, &idx_r, ctx.costs);
         let left_cand = r.bwa_clean_nm == 255
             && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| el + 3 <= el_ref && cl + 4.0 < cl_ref);
         let right_cand = r.bwa_clean_nm == 255
@@ -1875,8 +1888,9 @@ fn verify_oh_pair(
             tot
         };
         let eoa_c = ll_clip(0.0) - ll_clip(min_s);
+        let dist = InsertDist { cdf, mu, sig, rlen: rlen_f };
         let eoa_s = (surv_obs.len() >= 10)
-            .then(|| ins_surv_eoa(&surv_obs, cdf, tr_w, rlen_f, mu, sig, eff_af, min_s));
+            .then(|| ins_surv_eoa(&surv_obs, &dist, tr_w, eff_af, min_s));
         if eoa_s.is_some_and(|es| es > 0.0 && eoa_c > 0.0 && es + eoa_c > 2.5)
             || (eoa_c > 4.0 && eoa_s.unwrap_or(0.0) >= -0.5)
         {
@@ -1935,7 +1949,8 @@ fn verify_junction(
         (r_end >= brk_l - flank && r.pos <= brk_l + flank)
             || (r_end >= brk_r - flank && r.pos <= brk_r + flank)
     });
-    let jc = score_junction_reads(near_reads, &alt_hap, &lref, &rref, j_from, j_to, flank, ctx.costs);
+    let jref = JunctionRef { alt_hap: &alt_hap, lref: &lref, rref: &rref, j_from, j_to, flank };
+    let jc = score_junction_reads(near_reads, &jref, ctx.costs);
 
     let mut call = if let Some((ds, de)) = cand.dup_span
         && de - ds >= 1_000
@@ -2182,9 +2197,8 @@ mod tests {
 
         let mut sim_reads = |true_s: i64, af: f64| -> Vec<AsmRead> {
             let mut reads = Vec::new();
-            let mut frag = 1u64;
             // Uniformly tile fragment start positions across [tr_lo - 900, tr_hi + 200).
-            for start in (tr_lo - 900..tr_hi + 200).step_by(2) {
+            for (frag, start) in (1u64..).zip((tr_lo - 900..tr_hi + 200).step_by(2)) {
                 let fl = i64::from(sample_frag_len(&mut rng));
                 let is_alt = next_u01(&mut rng) < af;
                 let s = if is_alt { true_s } else { 0 };
@@ -2255,7 +2269,6 @@ mod tests {
                         clip_len: 0,
                     });
                 }
-                frag += 1;
             }
             reads
         };
@@ -2270,8 +2283,9 @@ mod tests {
         assert!(obs_null.len() >= 50);
         // Verify x cap: every observation satisfies `x + rlen - 20 <= mu + sig`.
         assert!(obs_null.iter().all(|&(x, _)| x + (rlen as f64) - 20.0 <= mu + sig + 1e-6));
-        assert!(ins_surv_eoa(&obs_null, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) > 0.5);
-        assert!(ins_surv_eoa(&obs_ins50, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) < -0.5);
-        assert!(ins_surv_eoa(&obs_ins150, &cdf, tr_w, rlen as f64, mu, sig, 0.5, 50.0) < -3.0);
+        let dist = InsertDist { cdf: &cdf, mu, sig, rlen: rlen as f64 };
+        assert!(ins_surv_eoa(&obs_null, &dist, tr_w, 0.5, 50.0) > 0.5);
+        assert!(ins_surv_eoa(&obs_ins50, &dist, tr_w, 0.5, 50.0) < -0.5);
+        assert!(ins_surv_eoa(&obs_ins150, &dist, tr_w, 0.5, 50.0) < -3.0);
     }
 }

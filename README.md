@@ -102,6 +102,57 @@ target/release/svx call \
   --out somatic.chr20.vcf
 ```
 
+## How `svx` Works: Algorithms & Methods
+
+`svx` combines local multi-*k* de Bruijn graph assembly, split-contig and overhang stitching, reciprocally mate-verified discordant-pair / split-read rearrangement calling, mobile-element clip alignment, and read-level haplotype likelihood verification in a single pass per contig (plus targeted lazy fetches for non-assembled breakends and matched-normal re-scoring).
+
+### 1. Streaming, Library Calibration & Depth Scaling
+
+- **Per-contig library estimation**: Before scanning a contig, `svx` samples up to 24 evenly spaced 4 kb windows (anchored to normal `.crai` slices on sparse/panel CRAMs) to estimate median depth, median read length, insert-size median and robust spread (`1.4826 * MAD`), and a 4,096-fragment **empirical insert-size CDF**. Downstream thresholds (discordant cutoffs, repeat-span bounds, flanking windows, and minimum support/bridge counts) scale to these empirical statistics rather than fixed library constants.
+- **Parallel chunked streaming**: Contigs are processed in 500 kb chunks across worker threads with a shared CRAM reference repository and `.crai`-guided chunk skipping/coalescing. Each chunk streams primary alignments through a ~5 kb sliding window (`VecDeque`), assembling tiles on the fly while recording 100 bp binned `MAPQ >= 20` depth, `MAPQ < 20` depth, concordant spanning-pair counts and `TLEN` sums (via an O(1) difference array), discordant pairs, `SA:Z` splits, and clip signals.
+- **Adaptive depth protection**: Contigs above `2,000×` median depth (e.g. mitochondrial or viral contigs) are deterministically fragment-hash downsampled to `500×` so mates stay paired across all stages; individual high-depth repeat tiles above `clamp(6 * median_depth, 200, 2000)` skip local assembly.
+
+### 2. Local Multi-*k* De Bruijn Graph Assembly
+
+- **Overlapping tiles & activity pre-filter**: Reads are assembled in 4 kb tiles stepping every 3 kb (1 kb overlap, `±450 bp` pad). Quiescent tiles are skipped unless they carry at least 2 signal fragments (unmapped mate, `>= 10 bp` high-quality soft clip, `>= 5 bp` CIGAR indel, discordant `TLEN`, or interchromosomal mate) or 4 low-MAPQ fragments.
+- **Local mate-MAPQ rescue & pair merging**: Reads in a tile are paired by fragment name without requiring `MQ`/`MC` tags so an unmapped or low-MAPQ mate anchored by a well-mapped partner is rescued into assembly. Unambiguous overlapping inward pairs (`>= 12 bp` overlap) are merged into longer quality-combined super-reads, with tandem-repeat guards preventing deletion-like collapses across repeated overlaps.
+- **K-mer error correction**: Fragment-deduplicated 25-mer counts identify solid k-mers; reads are walked from solid/non-solid transitions to fix up to 3 sequencing errors per read when a unique base substitution restores solid support.
+- **Iterative multi-*k* DBG (`k = 31, 61, 95, 135`)**: Unitigs from `k_{i-1}` seed `k_i` alongside equal-length SNP bubbles and physically read-bridged (`>= 2` reads) unequal bubbles. Dead-end tips are trimmed (preserving lower-coverage tips in `--somatic` mode for 5% VAF overhangs). At `k = 31` and `k = 61`, a coordinate-consistent reference DAG check (`fast_ref`) exits clean reference/SNP-only tiles immediately without building larger *k* graphs.
+- **Repeat-hub protection**: Tarjan strongly connected components (`SCC`) and high-degree (`in >= 2, out >= 2`) unitigs mark repeat hubs. Contig walks seed from non-hub unitigs and only traverse a hub when physically bridged by reads (`ReadIndex`), while separate passes extract one-sided flank→hub overhangs (for insertions) and novel SCC cycle junctions (for tandem duplications).
+
+### 3. Contig Alignment, Split-Overhang Search & Insertion Resolution
+
+- **Anchor chaining & Gotoh refinement**: Contigs are seeded against the local reference with a flat 15-mer index, extended into maximal exact matches, and chained with piecewise-linear indel DP (including long-anchor lookback across dense tandem-repeat clouds). Candidate gaps (`>= 30 bp` net) are refined with affine-gap Gotoh alignment and must anchor `>= 25 bp` into unique sequence past both sides of any touched tandem repeat.
+- **Bidirectional split-overhang search**: Unaligned contig overhangs (`>= 35 bp`) are seeded with 17-mers against a wide reference window (`±60 kb` downstream for deletions, `±20 kb` upstream for tandem duplications), recovering exact sequence-resolved large `DEL`s (up to 60 kb) and tandem `DUP`s (up to 10 kb).
+- **Overhang stitching & local path resolution**: Opposing overhangs within `±65 bp` with a unique overlap stitch directly into sequence-resolved insertions (`>= 40 bp`). Unstitched opposing pairs (`OhPair`) are matched in two passes: Pass 1 pairs classic graph-assembled overhangs (local or inside `repeat_extent` tandem arrays), while Pass 2 opens speculative channels — `Dbg+Clip` (from base-quality-weighted soft-clip consensus piles), `Dbg+Cycle`, positive wide gaps, and 11-mer self-homology regions — that require contig-wide spanning-pair confirmation. Non-speculative `OhPair`s (`<= 800 bp` gap) are further tested with a bounded acyclic DFS (`resolve_oh_pair_locally`, `k = 31, 45, 61`) over local tile reads targeting unique non-reference k-mers to resolve medium insertions into exact sequence.
+
+### 4. Rearrangement & Non-Assembled SV Channels
+
+All intrachromosomal discordant-pair channels reciprocally verify `MAPQ >= 20` on both mates without `MQ` tags:
+
+- **Pair-only large deletions (`<DEL>`)**: Long FR pairs (`tlen > insert_median + 4 * insert_sigma`) are clustered against each cluster's running mean `tlen` (`±4.5 * sigma`) to prevent fragmentation from upper-tail pairs.
+- **Intra-chromosomal `DUP`, `INV`, and `SA`-`DEL`**: Outward `RF` pairs + `SA:Z` splits call large tandem duplications (`500 bp–10 Mb`); `FF` and `RR` clusters merge reciprocally into balanced inversions (`>= 150 bp`); `SA:Z` splits also recover large deletions. Breakpoints are refined to modal `SA` coordinates (`PRECISE`) or directional soft-clip piles and checked for breakend mappability and assembly `N`-gaps.
+- **Interchromosomal translocations (`BND`)**: Clustered interchromosomal reads and `SA:Z` splits are retained per contig, reciprocally mate-verified across contigs in whole-file mode, refined via `SA` or lazily fetched clip/depth/span windows, and emitted as paired VCFv4.2 `BND` records (`MATEID`, `EVENT`). A whole-genome junction-graph pass (`Transitive`) suppresses pair-only shadow calls transitively explained by two adjacent primary junctions.
+- **Discordant-mate `<INS>`**: Combines inward `MAPQ >= 20` anchors whose mates are unmapped, interchromosomal, or `> 5 kb` distant with tight soft-clip piles. Pass 1 requires bilateral anchor clusters and bilateral non-reference clip piles; Pass 2 sweeps clip-peak-centered windows (allowing unilateral clips and a higher `0.65` same-donor mate fraction for templated/dispersed insertions) gated by contig-wide spanning-pair confirmation.
+- **Mobile-element insertions (`MEI`)**: Called both from direct clip-alignment clusters and by upgrading assembled `OhPair`s against the built-in consensus library (see [Mobile-Element Insertions](#mobile-element-insertions-mei) below).
+
+### 5. Read-Level Haplotype & Junction Verification
+
+Local candidates (`<= 1.5 kb`) are clustered and verified jointly against unmerged tile reads using Phred-scaled mismatch log-odds (`ln(3(1-e)/e)`):
+
+- **Multi-haplotype likelihoods (`verify_local_cluster`)**: Competes SV-carrying assembled haplotypes against `ref`, phased non-SV assembled contigs, consensus BWA sub-SV small-indel (`4..min_len-5 bp`) background haplotypes (preventing small repeat indels from hijacking SV deletion alleles), and per-event SV-reverted backgrounds. Germline mode computes exact diploid pair log-likelihoods; `--somatic` mode computes a 3-component mixture-VAF MLE against the best diploid background pair with a generalized likelihood-ratio genotype.
+- **Split-junction & `OhPair` verification**: Large deletions and `SplitDup`s are scored directly across their 250 bp-flanked breakpoint junction (`verify_junction`). `OhPair` insertions are scored on both truncated junctions with a fast ungapped pass plus a `±4 bp` banded fallback for homopolymer/poly-A slippage (`verify_oh_pair`).
+- **Paired-end physical & Evidence-of-Absence checks**:
+  - **Deletion fragment conservation (`DelPhysLen`)**: For assembled deletions `>= max(1.5 * sigma, read_len)`, checks that implied physical fragment lengths (`|TLEN| - del_len` for spanning pairs, `|TLEN| + clip_len` for clipped pairs) are not systematically too short after subtracting the empirical-CDF conditional REF right-tail background, rejecting hairpin/loop-out artifacts.
+  - **Insertion Evidence-of-Absence (`InsNoContract`)**: Evaluates a paired-end Bayes factor `ln P(data | S=0) - ln P(data | S=min_len)` from the empirical insert-size CDF combining fragment-deduplicated flanking-pair crossing survival and censored verified-ALT mate lengths.
+  - **Contig-wide span confirmation (`SpanUnconfirmed`)**: Speculative `OhPair`s and Pass-2 discordant-mate `<INS>` must show either depth-adjusted Poisson spanning-pair depletion (separating heterozygous/homozygous insertions from fragment-level GC/G-quadruplex dropouts where depth and spanning pairs drop together) or a `>= 3σ` insert-size contraction relative to 5-bin median flanks offset by `insert_median + 3 * insert_sigma`.
+
+### 6. Empirical Copy-Number Noise, Filtering & Matched-Normal Somatic Mode
+
+- **Empirical `DepthNoise`**: For each contig, `svx` tiles 8 block lengths (`200 bp–50 kb`) plus 100 bp/300 bp flanks to measure the contig's empirical depth-ratio spread (`1.4826 * MAD / median`). Copy-number contradiction (`FlatDepth`, `BaseFlatDepth`, `DupFlatDepth`) and confirmation (`loss_shown`, `gain_shown`) scale to this contig-specific noise curve (using a 3σ Wilson lower bound on AF in somatic mode). Pair-only calls also check 11-mer breakend homology (`breakend_kmer_sim`) to reject paralogous-repeat artifacts (`PairDelParalog`, `DupParalog`, `InvParalog`).
+- **Unified single-stage filtering**: Every call passes through one order-independent filter pass (`filter.rs`) so failing calls remain in the VCF with every triggered `FILTER` ID (such as `LowSupport`, `LowBwaSupport`, `Unbridged`, `OverBridgedDel`, `DelPhysLen`, `LowReadQual`, `InsNoContract`, `SpanUnconfirmed`, `RepeatShift`, `MaxDepth`, `LowMqMaxDepth`).
+- **Matched-normal somatic filtering (`--normal-bam`)**: Re-scores every passing tumor call directly in the normal BAM/CRAM using the exact phased `LocalHap`, `Junction`, `OhPair`, or rearrangement model captured from the tumor, annotates `INFO/NAD=<ref>,<alt>` and `INFO/SOMATIC`, and marks shared variants `Germline` (or `LowNormalDepth` if `< 3` normal reference fragments span the site).
+
 ## Mobile-Element Insertions (MEI)
 
 `svx call` includes built-in clip-based mobile-element insertion calling enabled by default.
@@ -165,7 +216,7 @@ To regenerate or inspect the Dfam accessions used, see [`scripts/fetch-mei-libra
 | `--min-support-fraction <F>` | `0.15` germline / `0.0` somatic | Depth-scaled minimum support as a fraction of median depth |
 | `--min-bridge-fraction <F>` | `0.10` germline / `0.0` somatic | Depth-scaled minimum read coverage across assembled alleles |
 | `--insert-median`, `--insert-sigma`, `--read-length` | `0` (auto) | Override auto-estimated BAM library statistics |
-| `--no-unknown-ins` | `false` | Disable symbolic `<INS>` calls from opposing assembled overhangs |
+| `--no-unknown-ins` | `false` | Disable symbolic unknown-length `<INS>` calls (opposing overhangs and discordant-mate clusters) |
 
 Run `target/release/svx call --help` for the full list of options.
 
@@ -175,5 +226,5 @@ Run `target/release/svx call --help` for the full list of options.
 
 ## Development Notes & Benchmarks
 
-- Experiment logs and HG002 / 100× germline & somatic benchmark results vs Manta 1.6.0 are documented in [`docs/experiment-early-assembly.md`](docs/experiment-early-assembly.md).
+- Experiment logs and benchmark evaluations against Manta 1.6.0 and GRIDSS are documented in [`docs/hg002-bwamem2-cram-eval.md`](docs/hg002-bwamem2-cram-eval.md) (HG002 germline), [`docs/somatic-benchmark.md`](docs/somatic-benchmark.md) (COLO829 somatic & tumor-only, `somatic100x`, null splits), and [`docs/experiment-early-assembly.md`](docs/experiment-early-assembly.md) (early assembly iterations).
 - The workspace also contains `crates/sv-harness` for synthetic and gnomAD-based SV benchmarking.

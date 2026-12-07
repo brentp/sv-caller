@@ -250,10 +250,15 @@ fn tail_strand(seq: &[u8], right: bool) -> Option<bool> {
     }
 }
 
+/// Whether a clip carries a junction-side poly-A/T tail (poly-T at start of a right clip, or
+/// poly-A at end of a left clip).
+pub fn has_poly_tail(seq: &[u8], right: bool) -> bool {
+    tail_strand(seq, right).is_some()
+}
+
 /// Whether a library sequence ends in a poly-A run, as the 3' end of a consensus does.
 fn poly_a_end(seq: &[u8]) -> bool {
-    const WINDOW: usize = TAIL_RUN + 4;
-    seq.iter().rev().take(WINDOW).filter(|&&b| b == b'A').count() >= TAIL_RUN
+    tail_strand(seq, false).is_some()
 }
 
 /// A clipped segment placed on the library, or only a poly-A/T tail that does not align.
@@ -263,7 +268,6 @@ pub struct Member {
     len: i64,
     seq: Vec<u8>,
     frag: u64,
-    tail: bool,
     /// Strand implied by a tail alone: a right clip of poly-T, or a left clip of poly-A, is
     /// the end of an antisense insert.
     tail_rev: Option<bool>,
@@ -281,7 +285,6 @@ pub fn classify_clip(
 ) -> Option<Member> {
     let hit = align(seq, lib);
     let tail_rev = tail_strand(seq, right);
-    let tail = tail_rev.is_some();
     if hit.is_none() && tail_rev.is_none() {
         return None;
     }
@@ -291,7 +294,6 @@ pub fn classify_clip(
         len: seq.len() as i64,
         seq: seq.to_vec(),
         frag,
-        tail,
         tail_rev,
         hit,
     })
@@ -418,10 +420,7 @@ pub fn calls_from_members(
     lib: &Library,
     fasta: &Fasta,
     symbolic: bool,
-    debug: Option<i64>,
 ) -> Vec<Call> {
-    let total_members = members.len();
-    let aligned = members.iter().filter(|m| m.hit.is_some()).count();
     members.sort_by_key(|m| (m.pos, m.right, m.frag, m.len));
     // Group clips by consecutive proximity (`CLUSTER_GAP`), then if a chain exceeds
     // `CLUSTER_SPAN` keep its densest `CLUSTER_SPAN` window so an upstream stray clip never
@@ -451,12 +450,6 @@ pub fn calls_from_members(
             clusters.push(c.into_iter().skip(best.1).take(best.2 - best.1).collect());
         }
     }
-    if debug.is_some() {
-        eprintln!(
-            "mei: {total_members} members, {aligned} aligned to the library, {} piles",
-            clusters.len()
-        );
-    }
     let log_mei = std::env::var_os("SVX_MEI_LOG").is_some();
     let mut out = Vec::new();
     for mut cluster in clusters {
@@ -471,7 +464,6 @@ pub fn calls_from_members(
         let pad = max_len + REFERENCE_SLACK;
         let lo = (cluster[0].pos - pad).max(0);
         let window = fasta.fetch(contig, lo, cluster[cluster.len() - 1].pos + pad);
-        let (before, first) = (cluster.len(), cluster[0].pos);
         cluster.retain(|m| {
             if m.hit.is_none() {
                 return true;
@@ -480,12 +472,6 @@ pub fn calls_from_members(
             let w_hi = ((m.pos + m.len + REFERENCE_SLACK - lo).max(0) as usize).min(window.len());
             w_lo >= w_hi || !in_reference(&m.seq, &window[w_lo..w_hi])
         });
-        if cluster.len() < before && debug.is_some_and(|d| first - 500 <= d && d <= first + 500) {
-            eprintln!(
-                "mei: {} of {before} segments at {first} match the reference",
-                before - cluster.len()
-            );
-        }
         if cluster.is_empty() {
             continue;
         }
@@ -508,23 +494,10 @@ pub fn calls_from_members(
         let frags_r = distinct(fam.iter().filter(|m| m.right).map(|m| m.frag).collect());
         let frags_l = distinct(fam.iter().filter(|m| !m.right).map(|m| m.frag).collect());
         let frags = distinct(frags_r.iter().chain(&frags_l).copied().collect());
-        let two_sided = !frags_r.is_empty() && !frags_l.is_empty();
-        let tail = fam.iter().any(|m| m.tail);
-        let near = debug.is_some_and(|d| cluster.iter().any(|m| (m.pos - d).abs() <= 500));
-        if near {
-            eprintln!(
-                "mei pile {}..{}: {} segments, family {} rev {rev}, sides {}/{} tail {tail}",
-                cluster[0].pos,
-                cluster[cluster.len() - 1].pos,
-                cluster.len(),
-                lib.entries[entry].0,
-                frags_r.len(),
-                frags_l.len()
-            );
-        }
-        if !two_sided {
+        if frags_r.is_empty() || frags_l.is_empty() {
             continue;
         }
+        let tail = fam.iter().any(|m| m.tail_rev.is_some());
         let aligned_max = fam
             .iter()
             .filter_map(|m| m.hit.map(|h| h.aligned))
@@ -559,8 +532,8 @@ pub fn calls_from_members(
                 highs.push(h.la + m.len - h.qa as i64);
             }
         }
-        let tail3 = fam.iter().any(|m| m.tail && m.right == rev);
-        let Some((a, b, seq)) =
+        let tail3 = fam.iter().any(|m| m.tail_rev.is_some() && m.right == rev);
+        let Some((_, _, seq)) =
             extract_consensus(lib, entry, rev, median(lows), median(highs), tail3, false)
         else {
             continue;
@@ -587,26 +560,13 @@ pub fn calls_from_members(
         call.gap_reads = call.frags.len() as u32;
         call.family = Some(lib.entries[entry].0.clone());
         if log_mei {
-            let ident: Vec<f64> = fam
-                .iter()
-                .filter_map(|m| m.hit.map(|h| h.aligned as f64))
-                .collect();
             eprintln!(
-                "meicall {at} len {} family {} rev {rev} sides {}/{} tail {tail} frags {} aligned_max {:.0}",
+                "meicall {at} len {} family {} rev {rev} sides {}/{} tail {tail} frags {} aligned_max {aligned_max}",
                 seq.len(),
                 lib.entries[entry].0,
                 frags_r.len(),
                 frags_l.len(),
                 frags.len(),
-                ident.iter().copied().fold(0.0, f64::max)
-            );
-        }
-        if debug.is_some_and(|d| (d - at).abs() <= 500) {
-            eprintln!(
-                "mei call at {at}: family {} rev {rev} lib {a}-{b} len {} frags {}",
-                lib.entries[entry].0,
-                seq.len(),
-                frags.len()
             );
         }
         out.push(call);

@@ -40,6 +40,15 @@ pub struct CandidateEvent {
     pub oh_pair: Option<OhPair>,
 }
 
+impl CandidateEvent {
+    /// True if this candidate is verified independently as a junction or `OhPair` rather than
+    /// jointly in `verify_local_cluster`.
+    #[inline]
+    pub fn is_junction(&self) -> bool {
+        self.alt.is_none() || (self.end - self.start) > 1_500 || self.dup_span.is_some()
+    }
+}
+
 /// An assembled contig aligned to a reference span `[ref_start, ref_end)`, carrying its
 /// full phased sequence (SNPs, small indels, and any SVs), exact chain anchors, and extracted SVs.
 #[derive(Clone)]
@@ -193,10 +202,10 @@ pub fn place_unitig_on_ref(
 
     // 1. Fast path: exact substring match, verifying uniqueness in `haystack`.
     if nlen <= haystack.len()
-        && let Some((cnt, hits)) = ref_index.iter_hits(&needle[..SEED])
+        && let Some((cnt, mut hits)) = ref_index.iter_hits(&needle[..SEED])
     {
         if cnt == 1 {
-            let p = hits.into_iter().next().unwrap() as usize;
+            let p = hits.next().unwrap() as usize;
             if p + nlen <= haystack.len() && &haystack[p..p + nlen] == needle {
                 // Also ensure the right end isn't a repeated copy of the whole unitig.
                 if ref_index.count(&needle[nlen - SEED..]) == 1
@@ -1105,6 +1114,34 @@ fn reenters_ref_small(oh: &Overhang, local_ref: &[u8], ref_start: i64) -> bool {
 /// and short-period (`2..=6 bp`) / two-base low-complexity satellite consensus tails (such as
 /// `(AT)_n` hairpins and `(ATTCC)_n` HSATII pileups) while keeping single-sided poly-A/T tails
 /// for pairing against a DBG-assembled partner.
+fn sorted_base_counts(win: &[u8]) -> [usize; 4] {
+    let mut cnt = [0usize; 4];
+    for &b in win {
+        if let Some(idx) = seq::base_to_2bit(b) {
+            cnt[idx as usize] += 1;
+        }
+    }
+    cnt.sort_unstable();
+    cnt
+}
+
+fn homopolymer_base(win: &[u8]) -> Option<u8> {
+    if win.len() < 16 {
+        return None;
+    }
+    (*b"ACGT")
+        .into_iter()
+        .find(|&b| win.iter().filter(|&&x| x == b).count() * 9 >= win.len() * 7)
+}
+
+fn two_base_low_complexity(win: &[u8]) -> bool {
+    if win.len() < 18 {
+        return false;
+    }
+    let cnt = sorted_base_counts(win);
+    (cnt[2] + cnt[3]) * 100 >= win.len() * 88
+}
+
 pub fn extract_clip_overhangs(
     raw: &[&crate::assemble::RawRead],
     local_ref: &[u8],
@@ -1251,13 +1288,7 @@ pub fn extract_clip_overhangs(
             } else {
                 &oh_seq[oh_seq.len() - junc_w..]
             };
-            let mut bcnt = [0usize; 4];
-            for &b in junc_win {
-                if let Some(idx) = seq::base_to_2bit(b) {
-                    bcnt[idx as usize] += 1;
-                }
-            }
-            bcnt.sort_unstable();
+            let bcnt = sorted_base_counts(junc_win);
             let is_homopoly = bcnt[3] * 9 >= junc_w * 7;
             if !is_homopoly {
                 let two_base = (bcnt[2] + bcnt[3]) * 100 >= junc_w * 88;
@@ -1343,17 +1374,6 @@ pub fn stitch_overhangs(
     let wide_tr_max = sets.wide_tr_max.max(200);
     let stitch_cov = if somatic { 1.8f32 } else { 2.5f32 };
     let oh_cov = if somatic { 1.8f32 } else { 2.2f32 };
-    let homopolymer_base = |win: &[u8]| -> Option<u8> {
-        if win.len() < 16 {
-            return None;
-        }
-        for b in *b"ACGT" {
-            if win.iter().filter(|&&x| x == b).count() * 9 >= win.len() * 7 {
-                return Some(b);
-            }
-        }
-        None
-    };
 
     let mut rights: Vec<(usize, &Overhang)> = overhangs
         .iter()
@@ -1550,28 +1570,10 @@ pub fn stitch_overhangs(
         if !check_self_hom {
             return 0;
         }
-        // Local 11-mer self-homology check within 250 bp (covers diverged VNTRs and local
-        // interspersed repeat homology; same sequence-only property as `verify::tr_span_wide`).
-        const K: usize = 11;
         const MAX_PERIOD: usize = 250;
         let prefix = self_hom_prefix.get_or_insert_with(|| {
-            let n = local_ref.len();
-            let mut mask = vec![false; n];
-            if n > K {
-                let mut last_pos: FxHashMap<u32, usize> = FxHashMap::default();
-                for (i, w) in local_ref.windows(K).enumerate() {
-                    if let Some(code) = seq::encode_kmer_u32(w) {
-                        if let Some(&prev) = last_pos.get(&code)
-                            && i - prev <= MAX_PERIOD
-                        {
-                            let end = (i + K).min(n);
-                            mask[prev..end].fill(true);
-                        }
-                        last_pos.insert(code, i);
-                    }
-                }
-            }
-            let mut p = Vec::with_capacity(n + 1);
+            let mask = seq::self_homology_mask(local_ref, MAX_PERIOD);
+            let mut p = Vec::with_capacity(mask.len() + 1);
             p.push(0u32);
             let mut acc = 0u32;
             for b in mask {
@@ -1587,20 +1589,6 @@ pub fn stitch_overhangs(
         }
         let rep_bases = (prefix[rel_hi] - prefix[rel_lo]) as usize;
         if rep_bases * 100 >= (rel_hi - rel_lo) * 60 { 2 } else { 0 }
-    };
-
-    let two_base_low_complexity = |win: &[u8]| -> bool {
-        if win.len() < 18 {
-            return false;
-        }
-        let mut cnt = [0usize; 4];
-        for &b in win {
-            if let Some(idx) = seq::base_to_2bit(b) {
-                cnt[idx as usize] += 1;
-            }
-        }
-        cnt.sort_unstable();
-        (cnt[2] + cnt[3]) * 100 >= win.len() * 88
     };
 
     // Two-pass pairing: match non-speculative (`!cand_needs_span`) pairs first so speculative
@@ -1763,14 +1751,6 @@ pub fn resolve_oh_pair_locally(
     target.extend_from_slice(&ohp.l_flank);
     let l_len = ohp.l_seq.len();
 
-    let enc = |w: &[u8]| -> Option<u128> {
-        let mut v = 0u128;
-        for &b in w {
-            v = (v << 2) | u128::from(seq::base_to_2bit(b)?);
-        }
-        Some(v)
-    };
-
     for &k in &KS {
         let mask: u128 = if k == 64 { u128::MAX } else { (1u128 << (2 * k)) - 1 };
         let seed_start = ohp.r_flank.len().saturating_sub(k);
@@ -1802,7 +1782,7 @@ pub fn resolve_oh_pair_locally(
         }
         let mut t_idx: FxHashMap<u128, usize> = FxHashMap::default();
         for i in 0..=target.len() - k {
-            if let Some(km) = enc(&target[i..i + k])
+            if let Some(km) = seq::encode_kmer_u128(&target[i..i + k])
                 && !ref_kmers.contains(&km)
             {
                 t_idx.entry(km).and_modify(|p| *p = usize::MAX).or_insert(i);
@@ -1820,8 +1800,8 @@ pub fn resolve_oh_pair_locally(
             }
             let mut cur = 0u128;
             let mut valid = 0usize;
-            for i in 0..s.len() {
-                let Some(b) = seq::base_to_2bit(s[i]) else {
+            for &ch in s {
+                let Some(b) = seq::base_to_2bit(ch) else {
                     valid = 0;
                     cur = 0;
                     continue;
@@ -1843,12 +1823,12 @@ pub fn resolve_oh_pair_locally(
         add_seq(&r_full, 2);
         add_seq(&target, 2);
 
-        let Some(init_km) = enc(&s0[s0.len() - k..]) else {
+        let Some(init_km) = seq::encode_kmer_u128(&s0[s0.len() - k..]) else {
             continue;
         };
         let mut init_seen: FxHashSet<u128> = FxHashSet::default();
         for i in 0..=s0.len() - k {
-            if let Some(km) = enc(&s0[i..i + k]) {
+            if let Some(km) = seq::encode_kmer_u128(&s0[i..i + k]) {
                 init_seen.insert(km);
             }
         }
@@ -2120,8 +2100,6 @@ mod tests {
                 mapq: 60,
                 flags: scan::PAIRED,
                 has_signal: true,
-                has_left_clip: false,
-                has_right_clip: true,
                 has_indel: false,
                 unmapped: false,
                 bwa_clean_nm: 255,
@@ -2152,8 +2130,6 @@ mod tests {
                 mapq: 60,
                 flags: scan::PAIRED,
                 has_signal: true,
-                has_left_clip: true,
-                has_right_clip: false,
                 has_indel: false,
                 unmapped: false,
                 bwa_clean_nm: 255,
@@ -2181,8 +2157,6 @@ mod tests {
                 mapq: 60,
                 flags: scan::PAIRED,
                 has_signal: true,
-                has_left_clip: false,
-                has_right_clip: true,
                 has_indel: false,
                 unmapped: false,
                 bwa_clean_nm: 255,
@@ -2213,8 +2187,6 @@ mod tests {
                 mapq: 60,
                 flags: scan::PAIRED,
                 has_signal: true,
-                has_left_clip: false,
-                has_right_clip: true,
                 has_indel: false,
                 unmapped: false,
                 bwa_clean_nm: 255,

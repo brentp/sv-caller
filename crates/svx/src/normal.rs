@@ -12,10 +12,12 @@ use crate::early::{self, EarlyConfig};
 use crate::fasta::Fasta;
 use crate::rearr::{self, MAX_INTRA_SPAN};
 use crate::scan;
+use crate::seq;
 use crate::verify::{
-    self, CallModelKey, NormalModel, OhPairJunctions, MAX_MISMATCHES,
+    self, CallModelKey, JunctionRef, NormalModel, OhPairJunctions, MAX_MISMATCHES,
 };
 
+#[derive(Default)]
 struct NormSlice {
     reads: Vec<AsmRead>,
     disc_pairs: Vec<(i64, i64, i64, u64)>,
@@ -45,18 +47,17 @@ fn count_clean_ref_frags(
 /// Score every passing tumor call against reads from `--normal-bam` using the exact same
 /// haplotype / junction / overhang / discordant-pair models, annotating `NAD` and filtering
 /// germline or shared-artifact variants as `Germline`.
-#[allow(clippy::too_many_arguments)]
 pub fn filter_calls_with_normal(
     calls: &mut [Call],
     normal_models: &FxHashMap<CallModelKey, NormalModel>,
     normal_bam: &Path,
     shared_repo: Option<&RefRepo>,
-    chrom: &str,
-    contig_len: i64,
+    contig: (&str, i64),
     fasta: &Fasta,
     cfg: &EarlyConfig,
-    costs: &[f64; 256],
 ) -> std::io::Result<()> {
+    let (chrom, contig_len) = contig;
+    let costs = &seq::mismatch_costs();
     let mut reader = AlnReader::open_with_shared_repo(normal_bam, shared_repo.cloned(), &cfg.reference)?;
     let header = reader.read_header()?;
     let reach = (cfg.insert_median + 4.0 * cfg.insert_sigma) as i64;
@@ -67,14 +68,7 @@ pub fn filter_calls_with_normal(
         let q_lo = lo.max(0);
         let q_hi = hi.min(contig_len);
         if q_hi <= q_lo {
-            return Ok(NormSlice {
-                reads: Vec::new(),
-                disc_pairs: Vec::new(),
-                rf_pairs: Vec::new(),
-                clip_frags: FxHashSet::default(),
-                disc_ins_fwd: FxHashSet::default(),
-                disc_ins_rev: FxHashSet::default(),
-            });
+            return Ok(NormSlice::default());
         }
         let is_cram = reader.is_cram();
         let cram_ref_lo = (q_lo - 500).max(0);
@@ -83,9 +77,7 @@ pub fn filter_calls_with_normal(
         } else {
             Vec::new()
         };
-        let region: noodles_core::Region = format!("{chrom}:{}-{}", q_lo + 1, q_hi)
-            .parse()
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let region = aln::make_region(chrom, q_lo + 1, q_hi)?;
         let mut raw: Vec<RawRead> = Vec::new();
         let mut disc_pairs: Vec<(i64, i64, i64, u64)> = Vec::new();
         let mut rf_pairs: Vec<(i64, i64, u64)> = Vec::new();
@@ -206,8 +198,6 @@ pub fn filter_calls_with_normal(
                 mapq: dec.mapq,
                 flags: dec.flags,
                 has_signal: has_sv_clip,
-                has_left_clip: false,
-                has_right_clip: false,
                 has_indel: max_indel >= 5,
                 unmapped: dec.unmapped,
                 bwa_clean_nm,
@@ -243,15 +233,13 @@ pub fn filter_calls_with_normal(
             continue;
         }
         if matches!(c.kind, Kind::Inv | Kind::Dup) && !c.assembled {
+            let end1 = rearr::Breakend { chrom, len: contig_len, bp: c.start };
+            let end2 = rearr::Breakend { chrom, len: contig_len, bp: c.end };
             let (nr, na) = rearr::score_rearr_in_normal(
                 &mut reader,
                 &header,
-                chrom,
-                contig_len,
-                c.start,
-                chrom,
-                contig_len,
-                c.end,
+                end1,
+                end2,
                 c.kind,
                 None,
                 reach,
@@ -360,14 +348,17 @@ pub fn filter_calls_with_normal(
                         None
                     };
                     let r_reads = ns_r.as_ref().map_or(&[][..], |s| s.reads.as_slice());
-                    let jc = verify::score_junction_reads(
-                        ns_l.reads.iter().chain(r_reads),
+                    let jref = JunctionRef {
                         alt_hap,
                         lref,
                         rref,
-                        *j_from,
-                        *j_to,
+                        j_from: *j_from,
+                        j_to: *j_to,
                         flank,
+                    };
+                    let jc = verify::score_junction_reads(
+                        ns_l.reads.iter().chain(r_reads),
+                        &jref,
                         costs,
                     );
                     norm_alt = jc.alt_frags;
@@ -412,28 +403,8 @@ pub fn filter_calls_with_normal(
                                 bg_c = cb;
                             }
                         }
-                        let lhit = verify::ungapped_place_junc(
-                            &r.seq,
-                            &r.qual,
-                            &juncs.left_junc,
-                            &idx_l,
-                            &juncs.left_ref,
-                            juncs.lj,
-                            0,
-                            true,
-                            costs,
-                        );
-                        let rhit = verify::ungapped_place_junc(
-                            &r.seq,
-                            &r.qual,
-                            &juncs.right_junc,
-                            &idx_r,
-                            &juncs.right_ref,
-                            juncs.rj,
-                            juncs.r_shift,
-                            false,
-                            costs,
-                        );
+                        let lhit = juncs.place_left(r, &idx_l, costs);
+                        let rhit = juncs.place_right(r, &idx_r, costs);
                         let lok = r.bwa_clean_nm == 255
                             && lhit.is_some_and(|(el, _, cl, el_ref, cl_ref)| {
                                 el + 3 <= el_ref && cl + 4.0 < cl_ref && !(bg_m <= 3 && bg_c <= cl + 2.0)
