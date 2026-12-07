@@ -5,6 +5,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::call;
 use crate::fasta::Fasta;
+#[cfg(test)]
+use crate::scan;
 use crate::seq;
 
 pub const SEED: usize = 15;
@@ -19,6 +21,10 @@ pub struct OhPair {
     pub l_brk: i64,
     pub l_seq: Vec<u8>,
     pub l_flank: Vec<u8>,
+    /// True for newly opened speculative overhang pairs (positive wide gaps `l_brk - r_brk > 65`,
+    /// 11-mer self-homology wide gaps, clip-consensus pairs, and cycle-overhang pairs) that must
+    /// pass contig-wide spanning-pair confirmation in `early::call_contig` (`SpanUnconfirmed`).
+    pub needs_span_confirm: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1091,17 +1097,264 @@ fn reenters_ref_small(oh: &Overhang, local_ref: &[u8], ref_start: i64) -> bool {
     false
 }
 
+/// Build base-quality-weighted soft-clip consensus overhangs directly from tile primary reads.
+///
+/// Complements multi-k de Bruijn graph assembly when clips are too short for `k = 61`, fall in
+/// low-MAPQ tandem-repeat flanks (skipped by `prepare_tile_reads`), or dephase inside poly-A/T
+/// or repeat runs. Rejects reference-matching clips, excessive satellite pileups (`> max_frags`),
+/// and short-period (`2..=6 bp`) / two-base low-complexity satellite consensus tails (such as
+/// `(AT)_n` hairpins and `(ATTCC)_n` HSATII pileups) while keeping single-sided poly-A/T tails
+/// for pairing against a DBG-assembled partner.
+pub fn extract_clip_overhangs(
+    raw: &[&crate::assemble::RawRead],
+    local_ref: &[u8],
+    ref_start: i64,
+    next_cid: &mut u32,
+    min_frags: usize,
+    max_frags: usize,
+) -> Vec<Overhang> {
+    const MIN_CLIP: u16 = 15;
+    const MIN_CONS_LEN: usize = 25;
+    const CLUSTER_GAP: i64 = 12;
+    const PEAK_SLACK: i64 = 4;
+
+    let ref_end = ref_start + local_ref.len() as i64;
+    let min_frags = min_frags.max(2);
+    let max_frags = max_frags.max(min_frags + 1);
+    let mut out = Vec::new();
+
+    for want_right in [true, false] {
+        // (brk, clip_len, raw_idx)
+        let mut clips: Vec<(i64, u16, usize)> = Vec::new();
+        for (idx, r) in raw.iter().enumerate() {
+            if r.unmapped || r.mapq < 10 {
+                continue;
+            }
+            let cl = if want_right { r.right_clip_len } else { r.left_clip_len };
+            if cl < MIN_CLIP || usize::from(cl) >= r.seq.len() {
+                continue;
+            }
+            let brk = if want_right { r.ref_end } else { r.pos };
+            if brk < ref_start + 50 || brk > ref_end - 50 {
+                continue;
+            }
+            clips.push((brk, cl, idx));
+        }
+        if clips.len() < min_frags {
+            continue;
+        }
+        clips.sort_unstable_by_key(|&(brk, _, _)| brk);
+
+        let mut ci = 0usize;
+        while ci < clips.len() {
+            let mut cj = ci + 1;
+            while cj < clips.len() && clips[cj].0 - clips[cj - 1].0 <= CLUSTER_GAP {
+                cj += 1;
+            }
+            let cluster = &clips[ci..cj];
+            ci = cj;
+            if cluster.len() < min_frags {
+                continue;
+            }
+
+            // Choose mode breakpoint within the cluster (preferring mapq >= 20 reads).
+            let mut counts: FxHashMap<i64, (usize, usize, u16)> = FxHashMap::default();
+            for &(brk, cl, ridx) in cluster {
+                let hq = usize::from(raw[ridx].mapq >= 20);
+                counts
+                    .entry(brk)
+                    .and_modify(|e| {
+                        e.0 += 1;
+                        e.1 += hq;
+                        e.2 = e.2.max(cl);
+                    })
+                    .or_insert((1, hq, cl));
+            }
+            let Some((&peak_brk, _)) = counts.iter().max_by_key(|&(_, &(n, hq, ml))| (n, hq, ml))
+            else {
+                continue;
+            };
+
+            let mut members: Vec<usize> = Vec::new();
+            let mut frags: FxHashSet<u64> = FxHashSet::default();
+            let mut hq_frags: FxHashSet<u64> = FxHashSet::default();
+            let mut max_clip = 0usize;
+            for &(brk, cl, ridx) in cluster {
+                if (brk - peak_brk).abs() <= PEAK_SLACK {
+                    let r = raw[ridx];
+                    members.push(ridx);
+                    frags.insert(r.frag);
+                    if r.mapq >= 20 {
+                        hq_frags.insert(r.frag);
+                    }
+                    max_clip = max_clip.max(usize::from(cl));
+                }
+            }
+            if frags.len() < min_frags
+                || frags.len() > max_frags
+                || max_clip < MIN_CONS_LEN
+                || hq_frags.is_empty()
+            {
+                continue;
+            }
+
+            let mut oh_seq: Vec<u8> = Vec::with_capacity(max_clip);
+            let mut col_frags: FxHashSet<u64> = FxHashSet::default();
+            for col in 0..max_clip {
+                let mut qsum = [0u32; 4];
+                col_frags.clear();
+                for &ridx in &members {
+                    let r = raw[ridx];
+                    let pos_opt = if want_right {
+                        let cl = i64::from(r.right_clip_len);
+                        let clip_start = r.seq.len() as i64 - cl;
+                        let idx = clip_start + (peak_brk - r.ref_end) + col as i64;
+                        (idx >= clip_start - PEAK_SLACK && idx >= 0 && (idx as usize) < r.seq.len())
+                            .then_some(idx as usize)
+                    } else {
+                        let cl = i64::from(r.left_clip_len);
+                        let idx = cl + (peak_brk - r.pos) - 1 - col as i64;
+                        (idx >= 0 && idx < cl + PEAK_SLACK && (idx as usize) < r.seq.len())
+                            .then_some(idx as usize)
+                    };
+                    let Some(idx) = pos_opt else { continue };
+                    let Some(b) = seq::base_to_2bit(r.seq[idx]) else { continue };
+                    let q = u32::from(r.qual.get(idx).copied().unwrap_or(20).max(2));
+                    qsum[b as usize] = qsum[b as usize].saturating_add(q);
+                    col_frags.insert(r.frag);
+                }
+                if col_frags.len() < 2 {
+                    break;
+                }
+                let tot: u32 = qsum.iter().sum();
+                let (best_b, &best_q) = qsum.iter().enumerate().max_by_key(|&(_, q)| q).unwrap();
+                if tot == 0 || u64::from(best_q) * 100 < u64::from(tot) * 70 {
+                    break;
+                }
+                oh_seq.push(b"ACGT"[best_b]);
+            }
+            if !want_right {
+                oh_seq.reverse();
+            }
+            if oh_seq.len() < MIN_CONS_LEN {
+                continue;
+            }
+
+            // Reject non-homopolymer short-period (2..=6 bp) satellite repeats (e.g. (AT)_n
+            // dephasing hairpins and (ATTCC)_n / (GGAAT)_n HSATII pileups) and two-base
+            // low-complexity clips. Single-base homopolymers (poly-A/T) are allowed here so an
+            // Alu poly-A clip can still pair against a non-homopolymer DBG overhang, and bilateral
+            // homopolymers are rejected in `stitch_overhangs`.
+            let junc_w = oh_seq.len().min(40);
+            let junc_win = if want_right {
+                &oh_seq[..junc_w]
+            } else {
+                &oh_seq[oh_seq.len() - junc_w..]
+            };
+            let mut bcnt = [0usize; 4];
+            for &b in junc_win {
+                if let Some(idx) = seq::base_to_2bit(b) {
+                    bcnt[idx as usize] += 1;
+                }
+            }
+            bcnt.sort_unstable();
+            let is_homopoly = bcnt[3] * 9 >= junc_w * 7;
+            if !is_homopoly {
+                let two_base = (bcnt[2] + bcnt[3]) * 100 >= junc_w * 88;
+                let short_period = (2usize..=6).any(|p| {
+                    junc_w > p + 12
+                        && junc_win
+                            .iter()
+                            .zip(&junc_win[p..])
+                            .filter(|(a, b)| a == b)
+                            .count()
+                            * 100
+                            >= (junc_w - p) * 80
+                });
+                if two_base || short_period {
+                    continue;
+                }
+            }
+
+            let rel = (peak_brk - ref_start) as usize;
+            // Reject clips whose consensus simply matches the adjacent reference (e.g. quality-dropped
+            // or low-complexity aligner clips that aren't genuine sequence divergence).
+            let probe = MIN_CONS_LEN.min(oh_seq.len());
+            let ref_adj = if want_right {
+                local_ref.get(rel..rel + probe)
+            } else {
+                rel.checked_sub(probe).and_then(|lo| local_ref.get(lo..rel))
+            };
+            if let Some(ra) = ref_adj {
+                let oh_adj = if want_right {
+                    &oh_seq[..probe]
+                } else {
+                    &oh_seq[oh_seq.len() - probe..]
+                };
+                let mm = oh_adj.iter().zip(ra).filter(|(a, b)| a != b).count();
+                if mm < 3 {
+                    continue;
+                }
+            }
+
+            let flank = if want_right {
+                local_ref[rel.saturating_sub(250)..rel].to_vec()
+            } else {
+                local_ref[rel..(rel + 250).min(local_ref.len())].to_vec()
+            };
+            let cid = *next_cid;
+            *next_cid += 1;
+            out.push(Overhang {
+                contig_id: cid,
+                right: want_right,
+                brk: peak_brk,
+                seq: oh_seq,
+                flank,
+                cov: frags.len() as f32,
+            });
+        }
+    }
+    out
+}
+
+/// Input overhang channels and library-scaled wide-gap bound for `stitch_overhangs`.
+pub struct OverhangSets<'a> {
+    pub dbg: &'a [Overhang],
+    pub consumed: &'a [bool],
+    pub hub: &'a [Overhang],
+    pub cycle: &'a [Overhang],
+    pub clip: &'a [Overhang],
+    /// Library-scaled maximum repeat-span gap (`|l.brk - r.brk|`) for wide `OhPair` matching.
+    pub wide_tr_max: i64,
+}
+
 pub fn stitch_overhangs(
-    overhangs: &[Overhang],
-    hub_overhangs: &[Overhang],
-    consumed: &[bool],
+    sets: &OverhangSets<'_>,
     local_ref: &[u8],
     ref_start: i64,
     emit_unknown_ins: bool,
     somatic: bool,
 ) -> Vec<CandidateEvent> {
+    let overhangs = sets.dbg;
+    let consumed = sets.consumed;
+    let hub_overhangs = sets.hub;
+    let cycle_overhangs = sets.cycle;
+    let clip_overhangs = sets.clip;
+    let wide_tr_max = sets.wide_tr_max.max(200);
     let stitch_cov = if somatic { 1.8f32 } else { 2.5f32 };
     let oh_cov = if somatic { 1.8f32 } else { 2.2f32 };
+    let homopolymer_base = |win: &[u8]| -> Option<u8> {
+        if win.len() < 16 {
+            return None;
+        }
+        for b in *b"ACGT" {
+            if win.iter().filter(|&&x| x == b).count() * 9 >= win.len() * 7 {
+                return Some(b);
+            }
+        }
+        None
+    };
+
     let mut rights: Vec<(usize, &Overhang)> = overhangs
         .iter()
         .enumerate()
@@ -1209,47 +1462,62 @@ pub fn stitch_overhangs(
         return out;
     }
 
-    let collect_side = |want_right: bool, stitched: &[(usize, &Overhang)], used: &[bool]| -> Vec<&Overhang> {
-        let mut side: Vec<&Overhang> = overhangs
-            .iter()
-            .enumerate()
-            .filter(|&(i, o)| {
-                o.right == want_right
-                    && o.seq.len() >= 25
-                    && o.cov >= oh_cov
-                    && !stitched
-                        .iter()
-                        .enumerate()
-                        .any(|(si, &(idx, _))| idx == i && used[si])
-                    && !reenters_ref_small(o, local_ref, ref_start)
-            })
-            .map(|(_, o)| o)
-            .collect();
-        for ho in hub_overhangs {
-            if ho.right != want_right
-                || ho.seq.len() < 25
-                || ho.cov < oh_cov
-                || reenters_ref_small(ho, local_ref, ref_start)
-            {
-                continue;
-            }
-            let near_used = stitched
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OhSrc {
+        Dbg,
+        Clip,
+        Cycle,
+    }
+    let collect_side =
+        |want_right: bool, stitched: &[(usize, &Overhang)], used: &[bool]| -> Vec<(&Overhang, OhSrc)> {
+            let mut side: Vec<(&Overhang, OhSrc)> = overhangs
                 .iter()
                 .enumerate()
-                .any(|(si, &(_, o))| used[si] && (o.brk - ho.brk).abs() <= 20);
-            if !near_used
-                && !side
+                .filter(|&(i, o)| {
+                    o.right == want_right
+                        && o.seq.len() >= 25
+                        && o.cov >= oh_cov
+                        && !stitched
+                            .iter()
+                            .enumerate()
+                            .any(|(si, &(idx, _))| idx == i && used[si])
+                        && !reenters_ref_small(o, local_ref, ref_start)
+                })
+                .map(|(_, o)| (o, OhSrc::Dbg))
+                .collect();
+            let extras = hub_overhangs
+                .iter()
+                .map(|o| (o, OhSrc::Dbg))
+                .chain(clip_overhangs.iter().map(|o| (o, OhSrc::Clip)))
+                .chain(cycle_overhangs.iter().map(|o| (o, OhSrc::Cycle)));
+            for (ho, src) in extras {
+                if ho.right != want_right
+                    || ho.seq.len() < 25
+                    || ho.cov < oh_cov
+                    || reenters_ref_small(ho, local_ref, ref_start)
+                {
+                    continue;
+                }
+                let near_used = stitched
                     .iter()
-                    .any(|o| (o.brk - ho.brk).abs() <= 10 && o.seq.len() >= ho.seq.len())
-            {
-                side.push(ho);
+                    .enumerate()
+                    .any(|(si, &(_, o))| used[si] && (o.brk - ho.brk).abs() <= 20);
+                if !near_used
+                    && !side.iter().any(|&(o, o_src)| {
+                        (o.brk - ho.brk).abs() <= 10
+                            && ((o_src == OhSrc::Dbg && src != OhSrc::Dbg)
+                                || o.seq.len() >= ho.seq.len())
+                    })
+                {
+                    side.push((ho, src));
+                }
             }
-        }
-        side
-    };
+            side
+        };
 
     let all_rights = collect_side(true, &rights, &used_r);
     let all_lefts = collect_side(false, &lefts, &used_l);
+    let mut used_ur = vec![false; all_rights.len()];
     let mut used_ul = vec![false; all_lefts.len()];
 
     let matches_ref_near = |probe: &[u8], center: i64| -> bool {
@@ -1257,99 +1525,198 @@ pub fn stitch_overhangs(
         let hi = ((center - ref_start + 120).max(0) as usize).min(local_ref.len());
         hi > lo && probe.len() <= hi - lo && local_ref[lo..hi].windows(probe.len()).any(|w| w == probe)
     };
-    let in_same_tr = |l_brk: i64, r_brk: i64| -> bool {
+    // Returns 0 if no local repeat spans `[l_brk, r_brk]`, 1 if within `call::repeat_extent`
+    // (tandem-repeat array), or 2 if matched only via 11-mer self-homology within 250 bp (covers
+    // diverged VNTRs as well as local interspersed repeats such as Alu monomers; gated via
+    // `needs_span_confirm`).
+    // Lazily built once per tile (only if a speculative wide-gap pair is tested): prefix sum of
+    // bases in `local_ref` covered by 11-mer self-homology within `MAX_PERIOD = 250` bp.
+    let mut self_hom_prefix: Option<Vec<u32>> = None;
+    let mut local_repeat_class = |l_brk: i64, r_brk: i64, check_self_hom: bool| -> u8 {
         if local_ref.is_empty() {
-            return false;
+            return 0;
         }
-        let mid = ((l_brk + r_brk) / 2 - ref_start).clamp(0, (local_ref.len() - 1) as i64) as usize;
+        let lo_brk = l_brk.min(r_brk);
+        let hi_brk = l_brk.max(r_brk);
+        let mid = ((lo_brk + hi_brk) / 2 - ref_start).clamp(0, (local_ref.len() - 1) as i64) as usize;
         let (ra, rb) = call::repeat_extent(local_ref, mid, 120);
-        if rb <= ra + 30 {
+        if rb > ra + 30 {
+            let tr_lo = ref_start + ra as i64;
+            let tr_hi = ref_start + rb as i64;
+            if lo_brk >= tr_lo - 45 && hi_brk <= tr_hi + 45 {
+                return 1;
+            }
+        }
+        if !check_self_hom {
+            return 0;
+        }
+        // Local 11-mer self-homology check within 250 bp (covers diverged VNTRs and local
+        // interspersed repeat homology; same sequence-only property as `verify::tr_span_wide`).
+        const K: usize = 11;
+        const MAX_PERIOD: usize = 250;
+        let prefix = self_hom_prefix.get_or_insert_with(|| {
+            let n = local_ref.len();
+            let mut mask = vec![false; n];
+            if n > K {
+                let mut last_pos: FxHashMap<u32, usize> = FxHashMap::default();
+                for (i, w) in local_ref.windows(K).enumerate() {
+                    if let Some(code) = seq::encode_kmer_u32(w) {
+                        if let Some(&prev) = last_pos.get(&code)
+                            && i - prev <= MAX_PERIOD
+                        {
+                            let end = (i + K).min(n);
+                            mask[prev..end].fill(true);
+                        }
+                        last_pos.insert(code, i);
+                    }
+                }
+            }
+            let mut p = Vec::with_capacity(n + 1);
+            p.push(0u32);
+            let mut acc = 0u32;
+            for b in mask {
+                acc += u32::from(b);
+                p.push(acc);
+            }
+            p
+        });
+        let rel_lo = (lo_brk - ref_start).clamp(0, local_ref.len() as i64) as usize;
+        let rel_hi = (hi_brk - ref_start).clamp(0, local_ref.len() as i64) as usize;
+        if rel_hi <= rel_lo {
+            return 0;
+        }
+        let rep_bases = (prefix[rel_hi] - prefix[rel_lo]) as usize;
+        if rep_bases * 100 >= (rel_hi - rel_lo) * 60 { 2 } else { 0 }
+    };
+
+    let two_base_low_complexity = |win: &[u8]| -> bool {
+        if win.len() < 18 {
             return false;
         }
-        let tr_lo = ref_start + ra as i64;
-        let tr_hi = ref_start + rb as i64;
-        l_brk >= tr_lo - 45 && r_brk <= tr_hi + 45
+        let mut cnt = [0usize; 4];
+        for &b in win {
+            if let Some(idx) = seq::base_to_2bit(b) {
+                cnt[idx as usize] += 1;
+            }
+        }
+        cnt.sort_unstable();
+        (cnt[2] + cnt[3]) * 100 >= win.len() * 88
     };
 
-    let homopolymer_base = |win: &[u8]| -> Option<u8> {
-        if win.len() < 16 {
-            return None;
-        }
-        for b in *b"ACGT" {
-            if win.iter().filter(|&&x| x == b).count() * 9 >= win.len() * 7 {
-                return Some(b);
-            }
-        }
-        None
-    };
-
-    for r in &all_rights {
-        let r_hp = homopolymer_base(&r.seq[..r.seq.len().min(18)]);
-        let mut best_li: Option<usize> = None;
-        let mut best_key: (bool, usize) = (false, 0);
-        for (li, l) in all_lefts.iter().enumerate() {
-            if used_ul[li] || l.contig_id == r.contig_id || r.seq.len().max(l.seq.len()) < 40 {
+    // Two-pass pairing: match non-speculative (`!cand_needs_span`) pairs first so speculative
+    // clip/cycle/wide-gap pairings can never steal an overhang from an existing DBG `OhPair`.
+    for allow_speculative in [false, true] {
+        for (ri, &(r, r_src)) in all_rights.iter().enumerate() {
+            if used_ur[ri] {
                 continue;
             }
-            // Reject bilateral same-base homopolymer overhangs (e.g. small <50 bp poly-A/T
-            // expansions with post-homopolymer sequencing dephasing on both sides). Real MEIs
-            // carry a poly-A/T tail on only one side, never both.
-            if r_hp.is_some()
-                && r_hp == homopolymer_base(&l.seq[l.seq.len().saturating_sub(18)..])
-            {
-                continue;
-            }
-            let diff = l.brk - r.brk;
-            let is_local = (-65..=65).contains(&diff);
-            let is_wide_tr = !is_local && (-800..-65).contains(&diff) && in_same_tr(l.brk, r.brk);
-            if !is_local && !is_wide_tr {
-                continue;
-            }
-            if diff > 20 {
-                let r_probe = &r.seq[..25.min(r.seq.len())];
-                let l_probe = &l.seq[l.seq.len().saturating_sub(25)..];
-                if matches_ref_near(r_probe, l.brk) || matches_ref_near(l_probe, r.brk) {
+            let r_hp = homopolymer_base(&r.seq[..r.seq.len().min(18)]);
+            let r_2b = two_base_low_complexity(&r.seq[..r.seq.len().min(30)]);
+            let mut best_li: Option<usize> = None;
+            let mut best_key: (bool, usize) = (false, 0);
+            for (li, &(l, l_src)) in all_lefts.iter().enumerate() {
+                // Require at least one DBG-assembled flank overhang, or a Cycle+Cycle repeat-hub pair
+                // (which will require spanning-pair contraction/depletion confirmation).
+                // Never pair Clip+Clip or Clip+Cycle into an unresolvable `<INS>` OhPair.
+                let pair_allowed = r_src == OhSrc::Dbg
+                    || l_src == OhSrc::Dbg
+                    || (r_src == OhSrc::Cycle && l_src == OhSrc::Cycle);
+                if used_ul[li]
+                    || !pair_allowed
+                    || l.contig_id == r.contig_id
+                    || r.seq.len().max(l.seq.len()) < 40
+                {
                     continue;
                 }
-            } else if diff > 10 {
-                let r_probe = &r.seq[..18.min(r.seq.len())];
-                let l_probe = &l.seq[l.seq.len().saturating_sub(18)..];
-                let r_at_l = r_probe.len() == 18
-                    && matches_ref_near(r_probe, l.brk)
-                    && !matches_ref_near(r_probe, r.brk);
-                let l_at_r = l_probe.len() == 18
-                    && matches_ref_near(l_probe, r.brk)
-                    && !matches_ref_near(l_probe, l.brk);
-                if r_at_l || l_at_r {
+                // Reject bilateral same-base homopolymer overhangs (e.g. small <50 bp poly-A/T
+                // expansions with post-homopolymer sequencing dephasing on both sides). Real MEIs
+                // carry a poly-A/T tail on only one side, never both.
+                if r_hp.is_some()
+                    && r_hp == homopolymer_base(&l.seq[l.seq.len().saturating_sub(18)..])
+                {
                     continue;
                 }
+                // Direct clip-consensus overhangs bypass DBG repeat collapse, so reject bilateral
+                // 2-base micro-satellite tracts ((AT)_n, (GA)_n, (CT)_n, (GT)_n) prone to sequencing
+                // dephasing hairpins on both flanks. Real MEIs keep poly-A/T on one side only.
+                if (r_src == OhSrc::Clip || l_src == OhSrc::Clip)
+                    && r_2b
+                    && two_base_low_complexity(&l.seq[l.seq.len().saturating_sub(30)..])
+                {
+                    continue;
+                }
+                let diff = l.brk - r.brk;
+                let is_local = (-65..=65).contains(&diff);
+                let rep_class = if !is_local
+                    && ((-wide_tr_max..-65).contains(&diff) || (66..=wide_tr_max).contains(&diff))
+                {
+                    local_repeat_class(l.brk, r.brk, allow_speculative)
+                } else {
+                    0
+                };
+                if !is_local && rep_class == 0 {
+                    continue;
+                }
+                if diff > 20 {
+                    let r_probe = &r.seq[..25.min(r.seq.len())];
+                    let l_probe = &l.seq[l.seq.len().saturating_sub(25)..];
+                    if matches_ref_near(r_probe, l.brk) || matches_ref_near(l_probe, r.brk) {
+                        continue;
+                    }
+                } else if diff > 10 {
+                    let r_probe = &r.seq[..18.min(r.seq.len())];
+                    let l_probe = &l.seq[l.seq.len().saturating_sub(18)..];
+                    let r_at_l = r_probe.len() == 18
+                        && matches_ref_near(r_probe, l.brk)
+                        && !matches_ref_near(r_probe, r.brk);
+                    let l_at_r = l_probe.len() == 18
+                        && matches_ref_near(l_probe, r.brk)
+                        && !matches_ref_near(l_probe, l.brk);
+                    if r_at_l || l_at_r {
+                        continue;
+                    }
+                }
+                // Classic graph-assembled pairs (`Dbg+Dbg` local or `call::repeat_extent` negative
+                // wide gap) never require spanning-pair confirmation (preserving germline het
+                // expansions and low-VAF somatic events). Every newly opened speculative channel
+                // (`diff > 65`, 11-mer self-homology `rep_class == 2`, `Clip`, and `Cycle`) goes
+                // through contig-wide spanning-pair confirmation (`SpanUnconfirmed`).
+                let cand_needs_span = diff > 65
+                    || rep_class == 2
+                    || r_src != OhSrc::Dbg
+                    || l_src != OhSrc::Dbg;
+                if cand_needs_span != allow_speculative {
+                    continue;
+                }
+                let key = (is_local, l.seq.len());
+                if best_li.is_none() || key > best_key {
+                    best_key = key;
+                    best_li = Some(li);
+                }
             }
-            let key = (is_local, l.seq.len());
-            if best_li.is_none() || key > best_key {
-                best_key = key;
-                best_li = Some(li);
+            if let Some(li) = best_li {
+                let (l, _) = all_lefts[li];
+                let pos = r.brk.min(l.brk);
+                out.push(CandidateEvent {
+                    start: pos,
+                    end: pos,
+                    alt: None,
+                    svlen: 0,
+                    from_join: true,
+                    dup_span: None,
+                    oh_pair: Some(OhPair {
+                        r_brk: r.brk,
+                        r_flank: r.flank.clone(),
+                        r_seq: r.seq.clone(),
+                        l_brk: l.brk,
+                        l_seq: l.seq.clone(),
+                        l_flank: l.flank.clone(),
+                        needs_span_confirm: allow_speculative,
+                    }),
+                });
+                used_ur[ri] = true;
+                used_ul[li] = true;
             }
-        }
-        if let Some(li) = best_li {
-            let l = all_lefts[li];
-            let pos = r.brk.min(l.brk);
-            out.push(CandidateEvent {
-                start: pos,
-                end: pos,
-                alt: None,
-                svlen: 0,
-                from_join: true,
-                dup_span: None,
-                oh_pair: Some(OhPair {
-                    r_brk: r.brk,
-                    r_flank: r.flank.clone(),
-                    r_seq: r.seq.clone(),
-                    l_brk: l.brk,
-                    l_seq: l.seq.clone(),
-                    l_flank: l.flank.clone(),
-                }),
-            });
-            used_ul[li] = true;
         }
     }
     out
@@ -1440,6 +1807,9 @@ pub fn resolve_oh_pair_locally(
             {
                 t_idx.entry(km).and_modify(|p| *p = usize::MAX).or_insert(i);
             }
+        }
+        if t_idx.values().all(|&p| p == usize::MAX) {
+            continue;
         }
 
         // Build k-mer -> next-base counts from local reads plus both assembled overhangs.
@@ -1686,6 +2056,7 @@ mod tests {
             l_seq: ins[ins.len() - 60..].to_vec(),
             r_flank: reference[brk - 120..brk].to_vec(),
             l_flank: reference[brk..brk + 120].to_vec(),
+            needs_span_confirm: false,
         };
         let mut reads = Vec::new();
         let mut frag = 1u64;
@@ -1718,5 +2089,197 @@ mod tests {
         assert_eq!(got[0].end, brk as i64);
         assert_eq!(got[0].svlen, 220);
         assert_eq!(got[0].alt.as_deref(), Some(ins.as_slice()));
+    }
+
+    #[test]
+    fn extract_clip_overhangs_builds_consensus_and_stitches_insertion() {
+        let reference = pseudo_ref(2_000, 0x5555_6666);
+        let ins = pseudo_ref(110, 0x7777_8888);
+        let brk = 1_000usize;
+        let mut raw = Vec::new();
+        let mut frag = 1u64;
+        // 4 right-clipped reads (anchored left of brk, clipped into ins[..70]), one with a low-Q error
+        for i in 0..4usize {
+            let cl = 60 + i * 4;
+            let aln = 150 - cl;
+            let mut s = reference[brk - aln..brk].to_vec();
+            s.extend_from_slice(&ins[..cl]);
+            let mut q = vec![35u8; s.len()];
+            if i == 0 {
+                let err = aln + 10;
+                s[err] = if s[err] == b'A' { b'C' } else { b'A' };
+                q[err] = 6;
+            }
+            raw.push(crate::assemble::RawRead {
+                frag,
+                name: format!("r{frag}").into_bytes(),
+                seq: s,
+                qual: q,
+                pos: (brk - aln) as i64,
+                ref_end: brk as i64,
+                mapq: 60,
+                flags: scan::PAIRED,
+                has_signal: true,
+                has_left_clip: false,
+                has_right_clip: true,
+                has_indel: false,
+                unmapped: false,
+                bwa_clean_nm: 255,
+                has_sv_clip: true,
+                has_cigar_del: false,
+                tlen: 400,
+                mate_pos: brk as i64 + 200,
+                mate_same_chr: true,
+                clip_len: cl as u16,
+                left_clip_len: 0,
+                right_clip_len: cl as u16,
+            });
+            frag += 1;
+        }
+        // 4 left-clipped reads (anchored right of brk, clipped into ins[ins.len()-70..])
+        for i in 0..4usize {
+            let cl = 62 + i * 3;
+            let aln = 150 - cl;
+            let mut s = ins[ins.len() - cl..].to_vec();
+            s.extend_from_slice(&reference[brk..brk + aln]);
+            raw.push(crate::assemble::RawRead {
+                frag,
+                name: format!("r{frag}").into_bytes(),
+                seq: s,
+                qual: vec![35u8; 150],
+                pos: brk as i64,
+                ref_end: (brk + aln) as i64,
+                mapq: 60,
+                flags: scan::PAIRED,
+                has_signal: true,
+                has_left_clip: true,
+                has_right_clip: false,
+                has_indel: false,
+                unmapped: false,
+                bwa_clean_nm: 255,
+                has_sv_clip: true,
+                has_cigar_del: false,
+                tlen: -400,
+                mate_pos: brk as i64 - 200,
+                mate_same_chr: true,
+                clip_len: cl as u16,
+                left_clip_len: cl as u16,
+                right_clip_len: 0,
+            });
+            frag += 1;
+        }
+        // Also add 4 spurious reference-matching right-clips at brk=500 -> must be rejected
+        for _ in 0..4 {
+            let pos = 400usize;
+            raw.push(crate::assemble::RawRead {
+                frag,
+                name: format!("r{frag}").into_bytes(),
+                seq: reference[pos..pos + 150].to_vec(),
+                qual: vec![35u8; 150],
+                pos: pos as i64,
+                ref_end: (pos + 100) as i64,
+                mapq: 60,
+                flags: scan::PAIRED,
+                has_signal: true,
+                has_left_clip: false,
+                has_right_clip: true,
+                has_indel: false,
+                unmapped: false,
+                bwa_clean_nm: 255,
+                has_sv_clip: true,
+                has_cigar_del: false,
+                tlen: 400,
+                mate_pos: 700,
+                mate_same_chr: true,
+                clip_len: 50,
+                left_clip_len: 0,
+                right_clip_len: 50,
+            });
+            frag += 1;
+        }
+        // Also add 4 spurious HSATII (ATTCC)_n satellite right-clips at brk=1100 -> must be rejected
+        let hsat2: Vec<u8> = b"ATTCC".iter().copied().cycle().take(50).collect();
+        for _ in 0..4 {
+            let pos = 1000usize;
+            let mut s = reference[pos..pos + 100].to_vec();
+            s.extend_from_slice(&hsat2);
+            raw.push(crate::assemble::RawRead {
+                frag,
+                name: format!("r{frag}").into_bytes(),
+                seq: s,
+                qual: vec![35u8; 150],
+                pos: pos as i64,
+                ref_end: (pos + 100) as i64,
+                mapq: 60,
+                flags: scan::PAIRED,
+                has_signal: true,
+                has_left_clip: false,
+                has_right_clip: true,
+                has_indel: false,
+                unmapped: false,
+                bwa_clean_nm: 255,
+                has_sv_clip: true,
+                has_cigar_del: false,
+                tlen: 400,
+                mate_pos: 1300,
+                mate_same_chr: true,
+                clip_len: 50,
+                left_clip_len: 0,
+                right_clip_len: 50,
+            });
+            frag += 1;
+        }
+        let refs: Vec<&crate::assemble::RawRead> = raw.iter().collect();
+        let mut next_cid = 100u32;
+        let ohs = extract_clip_overhangs(&refs, &reference, 0, &mut next_cid, 3, 60);
+        assert_eq!(
+            ohs.len(),
+            2,
+            "expected only 2 genuine divergent non-satellite clip overhangs"
+        );
+        // Clip+Clip alone must never exact-stitch or emit an <INS> OhPair.
+        let clip_only = stitch_overhangs(
+            &OverhangSets {
+                dbg: &[],
+                consumed: &[],
+                hub: &[],
+                cycle: &[],
+                clip: &ohs,
+                wide_tr_max: 800,
+            },
+            &reference,
+            0,
+            true,
+            false,
+        );
+        assert!(
+            clip_only.is_empty(),
+            "Clip+Clip must be rejected in both exact-stitch and OhPair paths, got: {clip_only:?}"
+        );
+        // Pairing one DBG overhang with one clip overhang produces a span-confirmed `OhPair`
+        // `<INS>` (clip overhangs stay strictly in the span-confirmed `OhPair` channel, never
+        // bypassing confirmation via the exact-overlap stitch loop).
+        let dbg_right = vec![ohs[0].clone()];
+        let clip_left = vec![ohs[1].clone()];
+        let joined = stitch_overhangs(
+            &OverhangSets {
+                dbg: &dbg_right,
+                consumed: &[false],
+                hub: &[],
+                cycle: &[],
+                clip: &clip_left,
+                wide_tr_max: 800,
+            },
+            &reference,
+            0,
+            true,
+            false,
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|c| c.oh_pair.as_ref().is_some_and(|p| p.needs_span_confirm)),
+            "expected Dbg+Clip overhangs to emit a span-confirmed OhPair, got: {joined:?}"
+        );
     }
 }

@@ -165,3 +165,49 @@ Baseline `sv-harness` (`bc7fdd2`, SHA256 `a805e8e8…`, 10 bp location window):
   - **NovaSeq BAM (`chr18–22`, n=3,775)**: Dev strict `509/49 → 508/51`, loc `767/41 → 769/42`; Blind (aggregates only) strict **`554/70 → 559/71`** (`+5 TP, +1 FP`), loc **`806/57 → 816/56`** (`+10 TP, -1 FP`); Combined strict `1,063/119 → 1,067/122` (`+4 TP, +3 FP`), loc **`1,573/98 → 1,585/98`** (`+12 TP, 0 FP`).
   - **Somatic**: see Section 12 of `docs/somatic-benchmark.md` (`COLO829T` `19+20` Loc FP `305 → 220` [−85 FPs], Loc P `72.8% → 78.8%`, Strict P `49.7% → 54.6%`, Strict R `45.7% → 46.3%`; `COLO829` T/N `60/62 0 FP`, `somatic100x` `72/90` strict / `74/90` loc `0 FP`, null splits `4 / 2 PASS`).
 
+## Insertion Recall Expansion with Contig-Wide Depth-Adjusted Span Confirmation (`ins12b`), 2026-12-06
+
+Baseline `7065eaf` (`phys8b`) vs `ins12b` (`target/release/svx`, SHA256 `569a74ec77c4d0c726654814288797c07b2e8b01997b630e465cbf1107d7a461`):
+
+### Structural Changes (`crates/svx/src/{assemble,call,contig,early,filter,normal,vcf,verify}.rs`)
+1. **Two-pass `stitch_overhangs` + clip-consensus overhangs (`contig.rs`)**:
+   - Pass 1 matches only classic non-speculative `Dbg+Dbg` overhangs (`diff` in `-65..=65` or `local_repeat_class == 1` `-wide_tr_max..-65` with `wide_tr_max = max(2*mu, 4*rlen)`) so speculative pairs never steal an overhang from an existing `Dbg+Dbg` call.
+   - Pass 2 opens speculative `OhPair` channels (all tagged `needs_span_confirm = true`): `Dbg+Clip` (from `extract_clip_overhangs` with depth-scaled pileup cap, `mapq >= 10` + `>= 1` `mapq >= 20`, ref-matching clip rejection, and non-homopolymer `2..=6 bp` / 2-base low-complexity filter; `Clip+Clip` banned and `clip_overhangs` kept out of `from_join`), `Dbg+Cycle`, positive wide gaps (`diff > 65`), and 11-mer self-homology (`local_repeat_class == 2`, covering diverged VNTRs and local interspersed repeats).
+   - `resolve_oh_pair_locally` retains `MAX_EXT = 450` / `800 bp` gap cap (preventing `MAX_STATES = 2000` exhaustion on long-insert libraries); `assemble_one_tile` partitions `local_cands` from `junction_cands` (`OhPair` / large split) before clustering so adjacent `OhPair`s never bridge unrelated `LocalHap` clusters.
+   - Positive-wide-gap deletion rejection in `verify_oh_pair` uses `mu + max(0.5*gap, 3*sigma)` and an empirical-CDF tail-rate + depth-scaled count threshold instead of fixed `mu + 0.5*gap` and `>= 3`.
+2. **Contig-wide depth-adjusted `span_confirmed` & `SpanUnconfirmed` filter (`early.rs`, `filter.rs`, `vcf.rs`, `call.rs`)**:
+   - Replaces tile-bounded spanning checks with O(1) flat per-chunk bin arrays (`mq20_vec`, `low_mq_vec`) and difference arrays (`span_diff_cnt`, `span_diff_tl`) using exact bin-midpoint crossings (`perf` on 5 Mb 80× `COLO829T`: `add_concordant_span` `<0.05%`, `add_span` `0.11% → 0.07%`).
+   - Evaluates 5-bin-per-side median flanks placed at `flank_bins = ceil((mu + 3*sigma) / 100).max(2)` (immune to tile boundaries and single-bin SVs/dropouts): confirms via depth-adjusted Poisson spanning depletion (`e_adj = flank_n * min(1, d_at/flank_d)`, `pz_adj <= -2.75 && span_ratio < 0.60`, separating het/hom insertions from fragment-level GC/G4 dropouts where depth and spanning pairs fall together) OR insert-size contraction z-test (`tl_shift <= -min_len && tl_shift <= -3*se && span_ratio < 0.80 && span_ratio/dr < 0.85` with independent flank-pair `SE`).
+   - Failing speculative `OhPair`s are retained in the VCF with `FILTER=SpanUnconfirmed` (visible to `sv-funnel.py`, ranked behind confirmed calls in `dedup_calls`, and never suppressing direct calls). `OhPair`s classified as MEIs (`call.family.is_some()`) are exempt from `span_confirmed` since MEI filters (`LowMeiPe`, consensus alignment) govern them (verified: 0 extra null-split FPs).
+3. **`disc_mate_ins_calls` Pass 2 (`early.rs`)**:
+   - Adds a span-confirmed second pass (with `span_confirmed` checked after `finalize_site` so `span_unconf` reflects only span-blocked candidates) allowing same-bin discordant-mate fraction up to `0.65` (vs `0.35` in Pass 1) to recover real templated/dispersed insertions copied from a single locus while `span_confirmed` blocks paralog/translocation artifacts (empirically `+15` dev HG002 TPs with `0` extra dev/null FPs vs `0.35`).
+   - Note on library scaling: `wide_tr_max = max(2*mu, 4*rlen)` scales classic TR gap limits from fixed `800 bp` to `~900 bp` on HG002 (`~600 bp` on 300 bp-insert libraries).
+
+### Results (Truvari / `sv-funnel.py` comp-based Precision; Blind = Aggregates Only)
+
+| Library & Slice | Caller | Strict TP/FP | Strict R / P / F1 | Manta-only | Loc10 TP/FP (R / P / F1) | Loc100 TP/FP (R / P / F1) | `SpanUnconf` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CRAM Dev (`chr19+20`, n=1,790) | Manta 1.6.0 | 279 / 28 | 15.64% / 90.31% / 26.66% | — | 379 / 14 (21.17% / 95.56% / 34.67%) | 381 / 10 (21.28% / 96.83% / 34.90%) | — |
+| CRAM Dev (`chr19+20`) | `7065eaf` | 466 / 33 | 26.12% / 92.93% / 40.78% | 34 | 660 / 27 (36.87% / 95.34% / 53.18%) | 680 / 16 (37.99% / 97.24% / 54.63%) | 0 |
+| **CRAM Dev (`chr19+20`)** | **`ins12b`** | **466 / 33** | **26.12% / 92.93% / 40.78%** | **34** | **685 / 33** (38.27% / 94.47% / 54.47%) | **714 / 16** (39.89% / 97.32% / 56.58%) | **16** |
+| CRAM Blind (`chr18,21,22`, n=1,985) | Manta 1.6.0 | 335 / 35 | 16.89% / 89.94% / 28.43% | — | 403 / 21 (20.30% / 94.37% / 33.42%) | 407 / 19 (20.50% / 94.91% / 33.72%) | — |
+| CRAM Blind (`chr18,21,22`) | `7065eaf` | 511 / 48 | 25.76% / 90.93% / 40.14% | 49 | 709 / 40 (35.72% / 93.65% / 51.71%) | 716 / 39 (36.07% / 93.81% / 52.11%) | 0 |
+| **CRAM Blind (`chr18,21,22`)** | **`ins12b`** | **511 / 48** | **25.76% / 90.93% / 40.14%** | **49** | **719 / 42** (36.22% / 93.40% / 52.20%) | **730 / 39** (36.78% / 93.87% / 52.85%) | **35** |
+| **CRAM Combined (`chr18–22`, n=3,775)** | **`ins12b`** | **977 / 81** | **25.93% / 91.87% / 40.44%** | **83** | **1,404 / 75** (+35 TP / +8 FP) | **1,444 / 55** (**+48 TP / +0 FP**, P 95.54%) | **51** |
+| NovaSeq Dev (`chr19+20`, n=1,790) | Manta 1.6.0 | 274 / 25 | 15.31% / 91.01% / 26.21% | — | — | 361 / 12 (20.17% / 96.12% / 33.34%) | — |
+| NovaSeq Dev (`chr19+20`) | `7065eaf` | 508 / 51 | 28.48% / 90.21% / 43.29% | — | 769 / 42 (42.96% / 93.64% / 58.90%) | 787 / 30 (43.97% / 95.45% / 60.20%) | 0 |
+| **NovaSeq Dev (`chr19+20`)** | **`ins12b`** | **508 / 51** | **28.48% / 90.21% / 43.29%** | — | **792 / 48** (44.25% / 92.92% / 59.95%) | **819 / 31** (45.75% / 95.43% / 61.85%) | **36** |
+| NovaSeq Blind (`chr18,21,22`, n=1,985) | Manta 1.6.0 | 356 / 37 | 17.94% / 89.78% / 29.91% | — | — | 423 / 22 (21.31% / 94.32% / 34.76%) | — |
+| NovaSeq Blind (`chr18,21,22`) | `7065eaf` | 559 / 66 | 28.18% / 88.81% / 42.78% | 56 | 816 / 51 (41.11% / 92.84% / 56.98%) | 825 / 46 (41.56% / 93.54% / 57.55%) | 0 |
+| **NovaSeq Blind (`chr18,21,22`)** | **`ins12b`** | **559 / 66** | **28.18% / 88.81% / 42.78%** | **56** | **830 / 58** (41.81% / 92.07% / 57.51%) | **843 / 50** (42.47% / 93.16% / 58.34%) | **62** |
+| **NovaSeq Combined (`chr18–22`, n=3,775)** | **`ins12b`** | **1,067 / 117** | **28.32% / 89.47% / 43.02%** | — | **1,622 / 106** (+37 TP / +13 FP) | **1,662 / 81** (**+50 TP / +5 FP**, F1 60.02%) | **98** |
+
+### Prototypes & Reversions (`ins1`–`ins12`)
+- **`ins2`/`ins3` (`mapq < 10` clips, `Clip+Clip` `<INS>`)**: Rejected — leaked pericentromeric paralogs and 2-base hairpins (`-3.4%` COLO829T loc P).
+- **`ins4`/`ins5` (ungated Pass 2 / `polarized` bypassing `span_confirmed`)**: Rejected — leaked G4-dropout FPs (`+465` / `+25` on COLO829T).
+- **`ins6` (in-tile `verify_oh_pair` span check + fixed `±600 bp` flanks + gating existing `Dbg+Dbg` wide-TR pairs + hash-map spans)**: Rejected on blind — dropped CRAM blind `loc10` `709 → 700` and strict `511 → 508` and added +40% runtime on 100× COLO829T. Replaced by contig-wide difference-array `span_confirmed` and two-pass `stitch_overhangs`.
+- **`ins7`–`ins11` (iterative fixes)**: Eliminated speculative overhang shadowing (which had lost `COLO829 T/N` `12:129771777` and 2 CRAM `chr20` `OhPair`s), `SpanUnconfirmed` suppressing direct MEI calls, `OhPair` cluster bridging (`local_cands` vs `junction_cands`), `flank_exit` + `Dbg+Clip` exact-stitch strict FPs, and `resolve_oh_pair_locally` `MAX_EXT = 1.5*mu` state exhaustion (`-2` CRAM blind strict TPs / `-3` COLO829T resolved INS).
+- **`ins12` (Pass 2 `modal_bin` `0.65 → 0.35`)**: Reverted to `0.65` in `ins12b` — `0.35` lost 15 real dispersed INS TPs on HG002 dev (`+9` NovaSeq, `+6` CRAM) with `0` FPs saved on HG002 dev or null splits.
+- **Somatic**: see Section 14 of `docs/somatic-benchmark.md`.
+
+

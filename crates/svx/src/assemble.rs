@@ -39,6 +39,8 @@ pub struct RawRead {
     pub mate_pos: i64,
     pub mate_same_chr: bool,
     pub clip_len: u16,
+    pub left_clip_len: u16,
+    pub right_clip_len: u16,
 }
 
 impl RawRead {

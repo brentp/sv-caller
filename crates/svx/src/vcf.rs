@@ -65,6 +65,7 @@ pub fn header(out: &mut impl Write, contigs: &[(String, u64)], sample: &str) -> 
         "##FILTER=<ID=DelPhysLen,Description=\"Assembled deletion violates paired-end physical fragment-length conservation\">",
         "##FILTER=<ID=LowReadQual,Description=\"Unpaired assembled deletion has insufficient per-read likelihood advantage over reference\">",
         "##FILTER=<ID=InsNoContract,Description=\"Overhang-pair insertion lacks paired-end insert-size contraction or crossing-survival evidence\">",
+        "##FILTER=<ID=SpanUnconfirmed,Description=\"Speculative overhang-pair insertion lacks paired-end spanning-fragment contraction or depletion confirmation\">",
         "##FILTER=<ID=Transitive,Description=\"Pair-only shadow call transitively explained by two adjacent primary junctions\">",
         "##FILTER=<ID=Germline,Description=\"Alternate allele supported in matched normal BAM\">",
         "##FILTER=<ID=LowNormalDepth,Description=\"Too few matched-normal reads spanning the locus to confirm somatic status\">",

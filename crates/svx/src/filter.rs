@@ -48,6 +48,7 @@ pub const FLT_DEL_COLLAPSE: &str = "DelCollapse";
 pub const FLT_DEL_PHYS_LEN: &str = "DelPhysLen";
 pub const FLT_LOW_READ_QUAL: &str = "LowReadQual";
 pub const FLT_INS_NO_CONTRACT: &str = "InsNoContract";
+pub const FLT_SPAN_UNCONFIRMED: &str = "SpanUnconfirmed";
 
 // --- Named filter thresholds ---
 
@@ -313,6 +314,9 @@ fn apply_single_call_filters(
         }
         if c.ins_no_contract {
             push_unique(&mut c.filters, FLT_INS_NO_CONTRACT);
+        }
+        if c.span_unconfirmed {
+            push_unique(&mut c.filters, FLT_SPAN_UNCONFIRMED);
         }
     }
 
@@ -957,9 +961,15 @@ mod tests {
         c_low_qpr.qual = 999.0; // VCF display clamped, but raw_qual/100 = 11.5 < 13.0 -> still fires
         c_low_qpr.raw_qual = 1_150.0;
 
+        let mut c_span_unconf = mk_call(CallOrigin::OhPair, Kind::Ins, 9_500, 9_500, 0, 12);
+        c_span_unconf.alt = None;
+        c_span_unconf.joined = true;
+        c_span_unconf.ref_reads = 20;
+        c_span_unconf.span_unconfirmed = true;
+
         let mut calls = vec![
             c_col, c_oh, c_oh_tr, c_oh_paralog, c_dup_flat, c_phys, c_nocontr, c_mei_oh,
-            c_pair_mm, c_pair_mm_rescued, c_sdup_drop, c_sdup_tr, c_low_qpr,
+            c_pair_mm, c_pair_mm_rescued, c_sdup_drop, c_sdup_tr, c_low_qpr, c_span_unconf,
         ];
         apply_contig_filters(&mut calls, &ctx);
 
@@ -977,6 +987,7 @@ mod tests {
         assert_eq!(get(8_500), vec![FLT_DUP_FLAT_DEPTH]);
         assert!(get(8_700).is_empty());
         assert_eq!(get(9_000), vec![FLT_LOW_READ_QUAL]);
+        assert_eq!(get(9_500), vec![FLT_SPAN_UNCONFIRMED]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

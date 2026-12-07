@@ -241,34 +241,152 @@ struct InsClipSite {
     probe: [u8; 12],
 }
 
-/// Per-chunk depth bin accumulations split by MAPQ >= 20 vs MAPQ < 20.
-#[derive(Default)]
+/// Per-chunk depth and concordant spanning-pair bin accumulations.
+///
+/// Uses flat O(1) chunk-indexed arrays and a difference array for spanning pairs on standard
+/// chunks (`<= 50_000` bins = 5 Mb, ~80 KB per 500 kb chunk), falling back to sparse hash maps
+/// only for giant sparse centromere CRAM chunks.
 struct ChunkDepthMaps {
-    mq20: FxHashMap<usize, u32>,
-    low_mq: FxHashMap<usize, u32>,
+    base_bin: usize,
+    flat: bool,
+    mq20_vec: Vec<u32>,
+    low_mq_vec: Vec<u32>,
+    span_diff_cnt: Vec<i32>,
+    span_diff_tl: Vec<i64>,
+    mq20_map: FxHashMap<usize, u32>,
+    low_mq_map: FxHashMap<usize, u32>,
+    span_map: FxHashMap<usize, (u32, u64)>,
 }
 
 impl ChunkDepthMaps {
+    fn new(chunk_start: i64, chunk_end: i64, max_conc_tl: i64) -> Self {
+        const MAX_FLAT_BINS: usize = 50_000;
+        let base_bin = (chunk_start.max(0) / BIN) as usize;
+        let end_bin = ((chunk_end.max(chunk_start) + BIN - 1) / BIN) as usize;
+        let n_bins = end_bin.saturating_sub(base_bin).max(1);
+        let extra = ((max_conc_tl.max(0) + BIN) / BIN) as usize + 2;
+        if n_bins <= MAX_FLAT_BINS {
+            Self {
+                base_bin,
+                flat: true,
+                mq20_vec: vec![0; n_bins],
+                low_mq_vec: vec![0; n_bins],
+                span_diff_cnt: vec![0; n_bins + extra + 1],
+                span_diff_tl: vec![0; n_bins + extra + 1],
+                mq20_map: FxHashMap::default(),
+                low_mq_map: FxHashMap::default(),
+                span_map: FxHashMap::default(),
+            }
+        } else {
+            Self {
+                base_bin,
+                flat: false,
+                mq20_vec: Vec::new(),
+                low_mq_vec: Vec::new(),
+                span_diff_cnt: Vec::new(),
+                span_diff_tl: Vec::new(),
+                mq20_map: FxHashMap::default(),
+                low_mq_map: FxHashMap::default(),
+                span_map: FxHashMap::default(),
+            }
+        }
+    }
+
     fn add_span(&mut self, start: i64, end: i64, mapq: u8, chunk_start: i64, chunk_end: i64) {
         if start < chunk_start || start >= chunk_end {
             return;
         }
         let from = start.max(chunk_start);
         let to = end.min(chunk_end);
-        let target = if mapq >= 20 { &mut self.mq20 } else { &mut self.low_mq };
         let mut p = from;
-        while p < to {
-            let b = (p / BIN) as usize;
-            let next = ((b as i64 + 1) * BIN).min(to);
-            *target.entry(b).or_default() += (next - p) as u32;
-            p = next;
+        if self.flat {
+            let target = if mapq >= 20 { &mut self.mq20_vec } else { &mut self.low_mq_vec };
+            while p < to {
+                let b = (p / BIN) as usize;
+                let next = ((b as i64 + 1) * BIN).min(to);
+                if let Some(slot) = b.checked_sub(self.base_bin).and_then(|i| target.get_mut(i)) {
+                    *slot = slot.saturating_add((next - p) as u32);
+                }
+                p = next;
+            }
+        } else {
+            let target = if mapq >= 20 { &mut self.mq20_map } else { &mut self.low_mq_map };
+            while p < to {
+                let b = (p / BIN) as usize;
+                let next = ((b as i64 + 1) * BIN).min(to);
+                *target.entry(b).or_default() += (next - p) as u32;
+                p = next;
+            }
+        }
+    }
+
+    fn add_concordant_span(&mut self, rpos: i64, tlen: i64) {
+        // Count a fragment in bin `b` iff `[rpos + 20, rpos + tlen - 20]` covers the bin midpoint
+        // `b * BIN + BIN / 2`, matching an exact point-crossing query without bin-edge overcounting.
+        let from = rpos + 20;
+        let to = rpos + tlen - 20;
+        if to < from || to < BIN / 2 {
+            return;
+        }
+        let b0 = ((from + BIN / 2 - 1).max(0) / BIN) as usize;
+        let b1 = ((to - BIN / 2) / BIN) as usize;
+        if b1 < b0 {
+            return;
+        }
+        if self.flat {
+            let max_idx = self.span_diff_cnt.len().saturating_sub(2);
+            let i0 = b0.saturating_sub(self.base_bin);
+            if i0 > max_idx {
+                return;
+            }
+            let i1 = b1.saturating_sub(self.base_bin).min(max_idx);
+            self.span_diff_cnt[i0] += 1;
+            self.span_diff_cnt[i1 + 1] -= 1;
+            self.span_diff_tl[i0] += tlen;
+            self.span_diff_tl[i1 + 1] -= tlen;
+        } else {
+            let tl = tlen as u64;
+            for b in b0..=b1 {
+                let e = self.span_map.entry(b).or_insert((0, 0));
+                e.0 = e.0.saturating_add(1);
+                e.1 = e.1.saturating_add(tl);
+            }
         }
     }
 
     fn into_bins(self) -> ChunkDepthBins {
-        ChunkDepthBins {
-            mq20: self.mq20.into_iter().collect(),
-            low_mq: self.low_mq.into_iter().collect(),
+        if self.flat {
+            let base = self.base_bin;
+            let mq20 = self
+                .mq20_vec
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, v)| (v > 0).then_some((base + i, v)))
+                .collect();
+            let low_mq = self
+                .low_mq_vec
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, v)| (v > 0).then_some((base + i, v)))
+                .collect();
+            let mut span = Vec::new();
+            let mut cur_cnt = 0i32;
+            let mut cur_tl = 0i64;
+            let n = self.span_diff_cnt.len().saturating_sub(1);
+            for i in 0..n {
+                cur_cnt += self.span_diff_cnt[i];
+                cur_tl += self.span_diff_tl[i];
+                if cur_cnt > 0 {
+                    span.push((base + i, (cur_cnt as u32, cur_tl.max(0) as u64)));
+                }
+            }
+            ChunkDepthBins { mq20, low_mq, span }
+        } else {
+            ChunkDepthBins {
+                mq20: self.mq20_map.into_iter().collect(),
+                low_mq: self.low_mq_map.into_iter().collect(),
+                span: self.span_map.into_iter().collect(),
+            }
         }
     }
 }
@@ -276,6 +394,7 @@ impl ChunkDepthMaps {
 struct ChunkDepthBins {
     mq20: Vec<(usize, u32)>,
     low_mq: Vec<(usize, u32)>,
+    span: Vec<(usize, (u32, u64))>,
 }
 
 /// Soft-clip and discordant-mate anchor signals for bilateral unknown-length `<INS>` calling.
@@ -638,7 +757,9 @@ fn process_chunk(
 
     let mut win_reads: std::collections::VecDeque<RawRead> = std::collections::VecDeque::with_capacity(2048);
     let mut win_small_indels: Vec<SmallIndelObs> = Vec::new();
-    let mut depth = ChunkDepthMaps::default();
+    debug_assert!(ctx.cfg.insert_median > 0.0, "resolved insert_median must be positive");
+    let max_conc_tl = (ctx.cfg.insert_median + 4.0 * ctx.cfg.insert_sigma.max(25.0)).round() as i64;
+    let mut depth = ChunkDepthMaps::new(chunk_start, chunk_end, max_conc_tl);
     let mut mei_members: Vec<mei::Member> = Vec::new();
     let mut ins = InsSignals::default();
     let mut rearr = ChunkRearrSignals::default();
@@ -733,6 +854,8 @@ fn process_chunk(
         let mut has_signal = dec.unmapped;
         let mut has_left_clip = false;
         let mut has_right_clip = false;
+        let mut left_clip_len: u16 = 0;
+        let mut right_clip_len: u16 = 0;
         let mut has_indel = false;
         let mut bwa_clean_nm: u8 = 255;
         let mut has_sv_clip = dec.unmapped;
@@ -809,7 +932,9 @@ fn process_chunk(
                     }
                     b'S' => {
                         max_clip = max_clip.max(len);
-                        if len >= 10 && (i == 0 || i == last) {
+                        let at_left = i == 0 || (i == 1 && ops[0].0 == b'H');
+                        let at_right = i == last || (i + 1 == last && ops[last].0 == b'H');
+                        if len >= 10 && (at_left || at_right) {
                             let qs = dec.qual.get(q..q + len as usize).unwrap_or(&[]);
                             let mean = if qs.is_empty() {
                                 0.0
@@ -818,11 +943,14 @@ fn process_chunk(
                             };
                             if mean >= 18.0 {
                                 has_signal = true;
-                                if i == 0 {
+                                let cl = len.min(u32::from(u16::MAX)) as u16;
+                                if at_left {
                                     has_left_clip = true;
+                                    left_clip_len = cl;
                                 }
-                                if i == last {
+                                if at_right {
                                     has_right_clip = true;
+                                    right_clip_len = cl;
                                 }
                             }
                         }
@@ -845,6 +973,18 @@ fn process_chunk(
                     .mate_alignment_start()
                     .transpose()?
                     .map_or(-1, |s| usize::from(s) as i64 - 1);
+            }
+            if owned
+                && dec.mapq >= 20
+                && dec.flags & scan::PAIRED != 0
+                && dec.flags & scan::MATE_UNMAPPED == 0
+                && same_chr
+                && dec.flags & scan::REVERSE == 0
+                && dec.flags & scan::MATE_REVERSE != 0
+                && tlen > ctx.cfg.read_length.max(50)
+                && tlen < max_conc_tl
+            {
+                depth.add_concordant_span(dec.pos, tlen);
             }
             let need_small = small_cand.is_some() && !small_cand_many;
             let need_clean_nm = dec.mapq >= 20 && max_clip < 8 && (max_indel < 12 || need_small);
@@ -956,6 +1096,8 @@ fn process_chunk(
                 mate_pos,
                 mate_same_chr,
                 clip_len: read_clip_len,
+                left_clip_len,
+                right_clip_len,
             });
         }
         Ok(())
@@ -984,6 +1126,7 @@ fn process_chunk(
 /// Assemble one active tile, align non-reference contigs, split-search overhangs, and stitch joins.
 fn collect_tile_candidates(
     ctx: &ChunkCtx<'_>,
+    tile_raw: &[&RawRead],
     asm_reads: &[AsmRead],
     local_ref: &[u8],
     ref_lo: i64,
@@ -1010,7 +1153,32 @@ fn collect_tile_candidates(
         &ref_index,
         ctx.stats,
     );
-    if contigs.is_empty() && hub_contigs.is_empty() && cycle_contigs.is_empty() {
+    let mut next_cid = 1u32;
+    let clip_min_frags = if ctx.cfg.somatic {
+        ((0.5 * ctx.cfg.min_allele_fraction * ctx.est_median_depth).floor() as usize).max(3)
+    } else {
+        ((0.5 * ctx.cfg.min_support_fraction * ctx.est_median_depth).floor() as usize).max(3)
+    };
+    let clip_max_frags = (2.5 * ctx.est_median_depth)
+        .round()
+        .max((clip_min_frags * 4) as f64) as usize;
+    let clip_overhangs = if ctx.cfg.emit_unknown_ins {
+        contig::extract_clip_overhangs(
+            tile_raw,
+            local_ref,
+            ref_lo,
+            &mut next_cid,
+            clip_min_frags,
+            clip_max_frags,
+        )
+    } else {
+        Vec::new()
+    };
+    if contigs.is_empty()
+        && hub_contigs.is_empty()
+        && cycle_contigs.is_empty()
+        && clip_overhangs.is_empty()
+    {
         return (Vec::new(), Vec::new());
     }
 
@@ -1018,7 +1186,6 @@ fn collect_tile_candidates(
     let mut candidates: Vec<CandidateEvent> = Vec::new();
     let mut overhangs: Vec<Overhang> = Vec::new();
 
-    let mut next_cid = 1u32;
     for (cseq, cov) in &contigs {
         if contig::is_exact_substring(cseq, local_ref, &ref_index) {
             continue;
@@ -1093,10 +1260,18 @@ fn collect_tile_candidates(
             candidates.push(ev);
         }
     }
+    debug_assert!(ctx.cfg.insert_median > 0.0, "resolved insert_median must be positive");
+    let rlen_f = ctx.cfg.read_length.max(50) as f64;
+    let wide_tr_max = (2.0 * ctx.cfg.insert_median).round().max(4.0 * rlen_f) as i64;
     let joined = contig::stitch_overhangs(
-        &overhangs,
-        &hub_overhangs,
-        &oh_consumed,
+        &contig::OverhangSets {
+            dbg: &overhangs,
+            consumed: &oh_consumed,
+            hub: &hub_overhangs,
+            cycle: &cycle_overhangs,
+            clip: &clip_overhangs,
+            wide_tr_max,
+        },
         local_ref,
         ref_lo,
         ctx.cfg.emit_unknown_ins,
@@ -1104,7 +1279,9 @@ fn collect_tile_candidates(
     );
     let mut local_resolved = Vec::new();
     for ev in &joined {
-        if let Some(ohp) = &ev.oh_pair {
+        if let Some(ohp) = &ev.oh_pair
+            && !ohp.needs_span_confirm
+        {
             local_resolved.extend(contig::resolve_oh_pair_locally(
                 ohp, asm_reads, local_ref, ref_lo,
             ));
@@ -1179,15 +1356,27 @@ fn assemble_one_tile(
     }
 
     let (aligned_contigs, mut candidates) =
-        collect_tile_candidates(ctx, &asm_reads, &local_ref, ref_lo, approx_depth);
+        collect_tile_candidates(ctx, &tile_raw, &asm_reads, &local_ref, ref_lo, approx_depth);
     let core_lo = (t_start - 100).max(chunk_start);
     let core_hi = (t_start + TILE_STEP + 100).min(chunk_end);
     candidates.retain(|c| c.start >= core_lo && c.start < core_hi);
     if !candidates.is_empty() {
         ctx.stats.raw_candidates.fetch_add(candidates.len() as u64, Ordering::Relaxed);
-        candidates.sort_by_key(|c| (c.start, c.end, c.svlen));
-        let mut clusters: Vec<Vec<CandidateEvent>> = Vec::new();
+        // Partition local haplotype candidates from independent junction / `OhPair` candidates
+        // BEFORE clustering so an adjacent `OhPair` or split-junction call can never bridge two
+        // unrelated `LocalHap` clusters together.
+        let mut local_cands: Vec<CandidateEvent> = Vec::new();
+        let mut junction_cands: Vec<CandidateEvent> = Vec::new();
         for cand in candidates {
+            if cand.alt.is_none() || (cand.end - cand.start) > 1_500 || cand.dup_span.is_some() {
+                junction_cands.push(cand);
+            } else {
+                local_cands.push(cand);
+            }
+        }
+        local_cands.sort_by_key(|c| (c.start, c.end, c.svlen));
+        let mut clusters: Vec<Vec<CandidateEvent>> = Vec::new();
+        for cand in local_cands {
             if let Some(last) = clusters.last_mut()
                 && cand.start <= last.iter().map(|x| x.end).max().unwrap() + 250
             {
@@ -1218,8 +1407,27 @@ fn assemble_one_tile(
             costs,
             mei_lib: ctx.mei_lib,
         };
+        let mut dedup_junctions: Vec<CandidateEvent> = Vec::with_capacity(junction_cands.len());
+        for cand in junction_cands {
+            let dup = dedup_junctions.iter().any(|x| {
+                x.start == cand.start
+                    && x.end == cand.end
+                    && x.alt == cand.alt
+                    && match (&x.oh_pair, &cand.oh_pair) {
+                        (Some(a), Some(b)) => a.l_brk == b.l_brk && a.r_brk == b.r_brk,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !dup {
+                dedup_junctions.push(cand);
+            }
+        }
         for cluster in clusters {
             chunk_calls.extend(verify::verify_cluster(&vctx, &cluster, chunk_normal_models));
+        }
+        for cand in dedup_junctions {
+            chunk_calls.extend(verify::verify_cluster(&vctx, &[cand], chunk_normal_models));
         }
     }
 }
@@ -1542,6 +1750,8 @@ struct ContigAccum {
     normal_models: FxHashMap<CallModelKey, NormalModel>,
     ev: ContigEvidence,
     low_mq_depth: Vec<u32>,
+    span_cnt: Vec<u32>,
+    span_tlen_sum: Vec<u64>,
     mei_members: Vec<mei::Member>,
     ins: InsSignals,
     rearr: ContigRearrAccum,
@@ -1557,6 +1767,8 @@ impl ContigAccum {
             normal_models: FxHashMap::default(),
             ev,
             low_mq_depth: vec![0; max_bin],
+            span_cnt: vec![0; max_bin],
+            span_tlen_sum: vec![0; max_bin],
             mei_members: Vec::new(),
             ins: InsSignals::default(),
             rearr: ContigRearrAccum::default(),
@@ -1577,6 +1789,12 @@ impl ContigAccum {
         for (b, v) in co.evidence.depth.low_mq {
             if b < self.low_mq_depth.len() {
                 self.low_mq_depth[b] = self.low_mq_depth[b].saturating_add(v);
+            }
+        }
+        for (b, (cnt, tsum)) in co.evidence.depth.span {
+            if b < self.span_cnt.len() {
+                self.span_cnt[b] = self.span_cnt[b].saturating_add(cnt);
+                self.span_tlen_sum[b] = self.span_tlen_sum[b].saturating_add(tsum);
             }
         }
         self.mei_members.extend(co.evidence.mei_members);
@@ -1896,6 +2114,8 @@ fn run_region(
         normal_models: normal_model_map,
         mut ev,
         low_mq_depth,
+        span_cnt,
+        span_tlen_sum,
         mei_members,
         ins: mut ins_signals,
         rearr: rearr_accum,
@@ -1903,10 +2123,28 @@ fn run_region(
     } = acc;
     let rearr = rearr_accum.finalize(&mut ev);
     let t_finalize = started.elapsed().as_secs_f64();
+    let median_depth = ev.median_depth();
+
+    // Mark speculative `OhPair` insertions that fail contig-wide spanning-pair confirmation as
+    // `span_unconfirmed` (filtered as `SpanUnconfirmed` in `filter::apply_contig_filters`) so they
+    // remain visible in the VCF and miss funnel without ever winning deduplication over a
+    // confirmed call.
+    let mut oh_span_unconf = 0usize;
+    if !span_cnt.is_empty() {
+        for c in &mut all_calls {
+            if let Some(pos) = c.span_confirm_pos
+                && !span_confirmed(pos, &span_cnt, &span_tlen_sum, &ev.depth, median_depth, &cfg)
+            {
+                c.span_unconfirmed = true;
+                oh_span_unconf += 1;
+            }
+        }
+    }
 
     all_calls.sort_by(|a, b| {
         a.start
             .cmp(&b.start)
+            .then_with(|| a.span_unconfirmed.cmp(&b.span_unconfirmed))
             .then_with(|| b.qual.total_cmp(&a.qual))
             .then_with(|| b.frags.len().cmp(&a.frags.len()))
     });
@@ -1919,7 +2157,11 @@ fn run_region(
                 && (o.svlen == c.svlen || (o.svlen != 0 && c.svlen != 0 && call::similar(o.svlen, c.svlen, 0.85)))
         });
         if let Some(o) = dup {
-            if c.frags.len() > o.frags.len() || (c.frags.len() == o.frags.len() && c.qual > o.qual) {
+            let c_better = (o.span_unconfirmed && !c.span_unconfirmed)
+                || (o.span_unconfirmed == c.span_unconfirmed
+                    && (c.frags.len() > o.frags.len()
+                        || (c.frags.len() == o.frags.len() && c.qual > o.qual)));
+            if c_better {
                 *o = c;
             }
         } else {
@@ -1979,7 +2221,6 @@ fn run_region(
     }
 
     let call_params = cfg.to_call_params(cfg.insert_median, cfg.insert_sigma, cfg.read_length);
-    let median_depth = ev.median_depth();
     let noise = call::DepthNoise::new(&ev);
     if std::env::var_os("SVX_DEBUG_NOISE").is_some() {
         eprintln!("NOISE {chrom} {:?}", noise.debug_grid());
@@ -2032,22 +2273,29 @@ fn run_region(
         &dedup_calls,
         &call_params,
     ));
+    let mut disc_span_unconf = 0usize;
     if cfg.emit_unknown_ins {
-        direct_calls.extend(disc_mate_ins_calls(
+        let (disc_calls, n_rej) = disc_mate_ins_calls(
             tid,
             chrom,
             fasta,
             &ev,
             &low_mq_depth,
+            &span_cnt,
+            &span_tlen_sum,
             median_depth,
             &ins_signals.anchors,
             &mut ins_signals.clips,
             &dedup_calls,
             &cfg,
-        ));
+        );
+        disc_span_unconf = n_rej;
+        direct_calls.extend(disc_calls);
     }
-    // Free per-contig anchor/clip buffers before targeted breakpoint span fetch.
+    // Free per-contig anchor/clip/span buffers before targeted breakpoint span fetch.
     drop(ins_signals);
+    drop(span_cnt);
+    drop(span_tlen_sum);
 
     let mut span_windows: Vec<(i64, i64)> = Vec::new();
     const SPAN_PAD: i64 = 4_100;
@@ -2106,7 +2354,8 @@ fn run_region(
                     && call::similar(a.svlen, d.svlen, 0.70);
                 both_close || same_event_ovl
             } else {
-                a.start - 200 <= d.end
+                !a.span_unconfirmed
+                    && a.start - 200 <= d.end
                     && d.start - 200 <= a.end
                     && a.svlen != 0
                     && (a.filters.is_empty() || call::similar(a.svlen, d.svlen, 0.7))
@@ -2191,7 +2440,7 @@ fn run_region(
         String::new()
     };
     eprintln!(
-        "[{:>6.1}s] {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x{ds_note}, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}), calls {} ({} PASS)",
+        "[{:>6.1}s] {chrom}:{}-{} ({n_threads}t, median_depth={:.1}x{ds_note}, ins={:.0}+/-{:.0}, rlen={}): tiles {}/{} (fast_ref {}), merged {}/{} ({:.1}%), ec_fixes {}, nonref_contigs {}, cands {} (del {}, dup {}, join {}, direct_pass {}, span_unconf {}/{}), calls {} ({} PASS)",
         started.elapsed().as_secs_f64(),
         reg_start + 1,
         reg_end,
@@ -2212,14 +2461,151 @@ fn run_region(
         stats.split_dup_candidates.load(Ordering::Relaxed),
         stats.join_candidates.load(Ordering::Relaxed),
         added_direct,
+        oh_span_unconf,
+        disc_span_unconf,
         dedup_calls.len(),
         pass,
     );
     Ok((dedup_calls, bnd_data))
 }
 
+/// Confirm a speculative insertion breakpoint using the contig-wide concordant spanning-pair
+/// profile and local MAPQ>=20 base depth.
+///
+/// Compares the bin at `at` against a 5-bin flank window on each side placed at
+/// `±ceil((insert_median + 3*insert_sigma)/BIN)` (far enough that flank pairs never span `at` and
+/// robust to single-bin SVs or dropouts). Accepts either:
+/// 1. Depth-adjusted Poisson spanning-pair depletion (`n_at` significantly below
+///    `flank_n * min(1, d_at / flank_d)`), confirming both heterozygous and homozygous large
+///    insertions while rejecting fragment-level GC/G-quadruplex dropouts where depth and spanning
+///    pairs fall together; or
+/// 2. Statistically significant insert-size contraction (`tl_shift <= -min_len` and `<= -3 * SE`)
+///    with relative spanning depletion (`span_ratio / dr < 0.85`).
+///
+/// In `--somatic` mode this gate intentionally confirms clonal/germline tumor-only insertions
+/// (`AF >= ~0.5`); low-VAF subclonal somatic events are served by the ungated primary assembly
+/// and classic bilateral Pass-1 paths.
+fn span_confirmed(
+    at: i64,
+    span_cnt: &[u32],
+    span_tlen_sum: &[u64],
+    mq20_depth: &[u32],
+    median_depth: f64,
+    cfg: &EarlyConfig,
+) -> bool {
+    const FLANK_HALF_WINS: usize = 5;
+    debug_assert!(cfg.insert_median > 0.0, "resolved insert_median must be positive");
+    let mu = cfg.insert_median;
+    if span_cnt.is_empty() {
+        return true;
+    }
+    let b_at = (at.max(0) / BIN) as usize;
+    if b_at >= span_cnt.len() {
+        return false;
+    }
+    let sig = cfg.insert_sigma.max(20.0);
+    let rlen = cfg.read_length.max(50) as f64;
+    let flank_bins = ((mu + 3.0 * sig) / BIN as f64).ceil().max(2.0) as usize;
+
+    let mut f_cnts: Vec<f64> = Vec::with_capacity(2 * FLANK_HALF_WINS);
+    let mut f_deps: Vec<f64> = Vec::with_capacity(2 * FLANK_HALF_WINS);
+    let mut f_means: Vec<f64> = Vec::with_capacity(2 * FLANK_HALF_WINS);
+    let mut push_bin = |b: usize| {
+        let c = span_cnt[b];
+        f_cnts.push(f64::from(c));
+        if let Some(&d) = mq20_depth.get(b) {
+            f_deps.push(f64::from(d));
+        }
+        if c > 0 {
+            f_means.push(span_tlen_sum[b] as f64 / f64::from(c));
+        }
+    };
+    let mut n_sides = 0.0f64;
+    if b_at >= flank_bins {
+        let lo = b_at.saturating_sub(flank_bins + FLANK_HALF_WINS - 1);
+        let hi = b_at - flank_bins;
+        for b in lo..=hi {
+            push_bin(b);
+        }
+        n_sides += 1.0;
+    }
+    if b_at + flank_bins < span_cnt.len() {
+        let lo = b_at + flank_bins;
+        let hi = (lo + FLANK_HALF_WINS - 1).min(span_cnt.len() - 1);
+        for b in lo..=hi {
+            push_bin(b);
+        }
+        n_sides += 1.0;
+    }
+    if f_cnts.is_empty() {
+        return false;
+    }
+    let median_of = |v: &mut [f64]| -> f64 {
+        v.sort_unstable_by(f64::total_cmp);
+        let m = v.len();
+        if m % 2 == 1 { v[m / 2] } else { 0.5 * (v[m / 2 - 1] + v[m / 2]) }
+    };
+    let flank_n = median_of(&mut f_cnts);
+    let med = median_depth.max(8.0);
+    let exp_span = med * (mu - 40.0).max(rlen) / (2.0 * rlen);
+    let min_flank_n = (0.25 * exp_span).max(4.0);
+    if flank_n < min_flank_n {
+        return false;
+    }
+
+    // Local base-depth retention `dr = min(1, d_at / flank_d)` separates real insertion spanning
+    // depletion from fragment-level GC/G-quadruplex dropouts where depth and spanning pairs fall
+    // proportionally together.
+    let dr = if !f_deps.is_empty() {
+        let flank_d = median_of(&mut f_deps);
+        let d_lo = b_at.saturating_sub(1);
+        let d_hi = (b_at + 1).min(mq20_depth.len().saturating_sub(1));
+        let d_sum: u64 = (d_lo..=d_hi)
+            .filter_map(|b| mq20_depth.get(b).copied().map(u64::from))
+            .sum();
+        let d_cnt = (d_hi - d_lo + 1).max(1) as f64;
+        let d_at = d_sum as f64 / d_cnt;
+        if flank_d > 0.0 { (d_at / flank_d).min(1.0) } else { 1.0 }
+    } else {
+        1.0
+    };
+
+    let n_at = span_cnt[b_at];
+    let n_at_f = f64::from(n_at);
+    let span_ratio = n_at_f / flank_n;
+    let e_adj = flank_n * dr;
+    if e_adj >= min_flank_n
+        && n_at_f < e_adj
+        && (n_at_f - e_adj) / e_adj.sqrt() <= -2.75
+        && span_ratio < 0.60
+    {
+        return true;
+    }
+    let min_at = (0.10 * exp_span).round().max(3.0) as u32;
+    if n_at >= min_at && !f_means.is_empty() && dr > 0.0 {
+        let mean_flank = median_of(&mut f_means);
+        let mean_at = span_tlen_sum[b_at] as f64 / n_at_f;
+        let tl_shift = mean_at - mean_flank;
+        // One independent spanning sample per flank side (separated by >= 2*(mu + 3*sig)),
+        // avoiding double-counting fragments across adjacent 100 bp flank bins.
+        let indep_flank_pairs = (n_sides * flank_n).max(1.0);
+        let se = sig * (1.0 / n_at_f + 1.0 / indep_flank_pairs).sqrt();
+        tl_shift <= -(cfg.min_len.max(50) as f64)
+            && tl_shift <= -3.0 * se
+            && span_ratio < 0.80
+            && (span_ratio / dr) < 0.85
+    } else {
+        false
+    }
+}
+
 /// Detect symbolic unknown-length `<INS>` events from bilateral inward-facing discordant or
-/// unmapped mate anchors paired with tight bilateral soft-clip piles.
+/// unmapped mate anchors paired with tight soft-clip piles.
+///
+/// Pass 1 pairs isolated single-linkage bilateral anchor clusters with bilateral tight clip piles.
+/// Pass 2 sweeps clip-peak-centered windows (`reach = insert_median + 2.5 * insert_sigma`) to
+/// rescue clusters fragmented by chaining or unilateral clips, gated by contig-wide spanning-pair
+/// confirmation (`span_confirmed`).
 #[allow(clippy::too_many_arguments)]
 fn disc_mate_ins_calls(
     tid: usize,
@@ -2227,52 +2613,56 @@ fn disc_mate_ins_calls(
     fasta: &Fasta,
     ev: &ContigEvidence,
     low_mq_depth: &[u32],
+    span_cnt: &[u32],
+    span_tlen_sum: &[u64],
     med: f64,
     anchors: &[InsAnchor],
     ins_clips: &mut [InsClipSite],
     existing: &[Call],
     cfg: &EarlyConfig,
-) -> Vec<Call> {
-    if anchors.is_empty() || med < 4.0 {
-        return Vec::new();
+) -> (Vec<Call>, usize) {
+    if anchors.is_empty() || ins_clips.is_empty() || med < 4.0 {
+        return (Vec::new(), 0);
     }
-    let min_side: usize = if cfg.somatic {
+    let classic_min_side: usize = if cfg.somatic {
         ((0.08 * med).round() as usize).max(cfg.min_support.max(6))
     } else {
         (0.28 * med).round().max(4.0) as usize
+    };
+    let min_side_bilat: usize = if cfg.somatic {
+        ((0.06 * med).round() as usize).max(cfg.min_support.max(5))
+    } else {
+        (0.16 * med).round().max(4.0) as usize
+    };
+    let min_side_unilat: usize = if cfg.somatic {
+        ((0.10 * med).round() as usize).max(cfg.min_support.max(8))
+    } else {
+        (0.28 * med).round().max(6.0) as usize
     };
     let min_clip_pile: usize = if cfg.somatic {
         2
     } else {
         (0.06 * med).round().max(2.0) as usize
     };
+    let min_uni_clip: usize = if cfg.somatic {
+        min_clip_pile.max(4)
+    } else {
+        min_clip_pile.max(3)
+    };
+    debug_assert!(cfg.insert_median > 0.0, "resolved insert_median must be positive");
+    let rlen_f = cfg.read_length.max(50) as f64;
+    let reach: i64 = (cfg.insert_median + 2.5 * cfg.insert_sigma.max(25.0))
+        .round()
+        .max(2.0 * rlen_f) as i64;
 
     let mut fwd: Vec<InsAnchor> = anchors.iter().copied().filter(|a| a.right_facing).collect();
     let mut rev: Vec<InsAnchor> = anchors.iter().copied().filter(|a| !a.right_facing).collect();
+    if fwd.len() < min_side_bilat || rev.len() < min_side_bilat {
+        return (Vec::new(), 0);
+    }
     fwd.sort_unstable_by_key(|a| a.pos);
     rev.sort_unstable_by_key(|a| a.pos);
     ins_clips.sort_unstable_by_key(|c| c.pos);
-
-    let cluster = |pts: &[InsAnchor]| -> Vec<(usize, usize)> {
-        let mut out: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < pts.len() {
-            let mut j = i + 1;
-            while j < pts.len() && pts[j].pos - pts[j - 1].pos <= 250 {
-                j += 1;
-            }
-            if j - i >= min_side && pts[j - 1].pos - pts[i].pos <= 1_000 {
-                out.push((i, j));
-            }
-            i = j;
-        }
-        out
-    };
-    let f_clusters = cluster(&fwd);
-    let r_clusters = cluster(&rev);
-    if f_clusters.is_empty() || r_clusters.is_empty() {
-        return Vec::new();
-    }
 
     let modal_bin = |slice: &[InsAnchor]| -> Option<((i32, i32), f64)> {
         let mut counts: FxHashMap<(i32, i32), usize> = FxHashMap::default();
@@ -2310,15 +2700,132 @@ fn disc_mate_ins_calls(
         best
     };
 
+    let modal_bin_rejected = |fc: &[InsAnchor], rc: &[InsAnchor], same_bin_max: f64| -> bool {
+        if let (Some((fb, ff)), Some((rb, rf))) = (modal_bin(fc), modal_bin(rc)) {
+            (fb == rb && ff >= same_bin_max && rf >= same_bin_max)
+                || (fb.0 != rb.0 && (ff >= 0.70 || rf >= 0.70))
+        } else {
+            false
+        }
+    };
+
+    let depth_ok = |mq20_d: f64, low_d: f64| -> bool {
+        mq20_d >= 0.45 * med && mq20_d + low_d <= 2.4 * med && low_d <= 0.45 * mq20_d
+    };
+
+    let bilat_clip_geom_ok = |pos_r: i64, pos_l: i64, r_mem: &[InsClipSite], l_mem: &[InsClipSite]| -> bool {
+        if pos_r - pos_l <= 25 || r_mem.is_empty() || l_mem.is_empty() {
+            return true;
+        }
+        let l_ext_f = l_mem.iter().filter(|c| c.ref_end > pos_r + 10).count() as f64 / l_mem.len() as f64;
+        let r_ext_f = r_mem.iter().filter(|c| c.ref_start < pos_l - 10).count() as f64 / r_mem.len() as f64;
+        let dbl_f = (l_mem.iter().filter(|c| c.has_other_clip).count()
+            + r_mem.iter().filter(|c| c.has_other_clip).count()) as f64
+            / (l_mem.len() + r_mem.len()) as f64;
+        !(l_ext_f < 0.20 && r_ext_f < 0.20 && (dbl_f >= 0.30 || !call::in_repeat(fasta, chrom, pos_l, pos_r)))
+    };
+
+    let collect_clips_near = |center: i64| -> (Vec<InsClipSite>, Vec<InsClipSite>) {
+        let (c_lo, c_hi) = (center - 80, center + 80);
+        let idx0 = ins_clips.partition_point(|c| c.pos < c_lo);
+        let mut r_pts = Vec::new();
+        let mut l_pts = Vec::new();
+        for &c in &ins_clips[idx0..] {
+            if c.pos > c_hi {
+                break;
+            }
+            if c.is_right {
+                r_pts.push(c);
+            } else {
+                l_pts.push(c);
+            }
+        }
+        (r_pts, l_pts)
+    };
+
+    // Shared breakpoint validation and call builder used by both Pass 1 and Pass 2.
+    let finalize_site = |at: i64,
+                         f_frags: &FxHashSet<u64>,
+                         r_frags: &FxHashSet<u64>,
+                         rf_clips: &[u64],
+                         lf_clips: &[u64],
+                         r_mem: &[InsClipSite],
+                         l_mem: &[InsClipSite],
+                         nr_clip: usize,
+                         nl_clip: usize,
+                         out: &[Call]|
+     -> Option<Call> {
+        let ref_win = fasta.fetch(chrom, (at - 200).max(0), at + 200);
+        let tot_c = r_mem.len() + l_mem.len();
+        let in_ref_n = r_mem
+            .iter()
+            .chain(l_mem.iter())
+            .filter(|c| ref_win.windows(12).any(|w| w == c.probe))
+            .count();
+        if tot_c > 0 && in_ref_n * 100 >= tot_c * 60 {
+            return None;
+        }
+        let bin_at = (at.max(0) / BIN) as usize;
+        let at_mq20 = f64::from(ev.depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
+        let at_low = f64::from(low_mq_depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
+        if !depth_ok(at_mq20, at_low) {
+            return None;
+        }
+        let suppressed = existing.iter().any(|c| {
+            (c.kind == Kind::Ins && c.filters.is_empty() && (c.start - at).abs() <= 250)
+                || (c.kind == Kind::Del
+                    && c.filters.is_empty()
+                    && c.start - 500 <= at
+                    && at <= c.end + 500)
+                || (c.assembled && c.filters.contains(&"Small") && (c.start - at).abs() <= 150)
+        });
+        if suppressed || out.iter().any(|o| (o.start - at).abs() <= 250) {
+            return None;
+        }
+        let pe_frags: FxHashSet<u64> = f_frags.union(r_frags).copied().collect();
+        let clip_frags: FxHashSet<u64> = rf_clips.iter().chain(lf_clips.iter()).copied().collect();
+        let ovl = pe_frags.intersection(&clip_frags).count();
+        if ovl * 100 >= (f_frags.len() + r_frags.len()) * 65 {
+            return None;
+        }
+        let mut frags = pe_frags;
+        frags.extend(clip_frags);
+        let mut call = Call::new(tid, at, at, None, 0);
+        call.kind = Kind::Ins;
+        call.origin = CallOrigin::DiscMateIns;
+        call.pairs = (f_frags.len() + r_frags.len()) as u32;
+        call.split_reads = (nr_clip + nl_clip) as u32;
+        call.frags = frags;
+        Some(call)
+    };
+
+    // Pass 1: isolated single-linkage bilateral anchor clusters with bilateral clip piles.
+    let cluster = |pts: &[InsAnchor]| -> Vec<(usize, usize)> {
+        let mut res: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut j = i + 1;
+            while j < pts.len() && pts[j].pos - pts[j - 1].pos <= 250 {
+                j += 1;
+            }
+            if j - i >= classic_min_side && pts[j - 1].pos - pts[i].pos <= 1_000 {
+                res.push((i, j));
+            }
+            i = j;
+        }
+        res
+    };
+    let f_clusters = cluster(&fwd);
+    let r_clusters = cluster(&rev);
     let mut out: Vec<Call> = Vec::new();
-    let mut j = 0usize;
+    let mut r_cur = 0usize;
     for &(fi, fj) in &f_clusters {
         let fc = &fwd[fi..fj];
         let fe = fc[fc.len() - 1].pos;
-        while j < r_clusters.len() && rev[r_clusters[j].0].pos < fe - 200 {
-            j += 1;
+        while r_cur < r_clusters.len() && rev[r_clusters[r_cur].0].pos < fe - 200 {
+            r_cur += 1;
         }
-        let mut k = j;
+        let mut k = r_cur;
         while k < r_clusters.len() && rev[r_clusters[k].0].pos <= fe + 100 {
             let (ri, rj) = r_clusters[k];
             let rc = &rev[ri..rj];
@@ -2327,7 +2834,7 @@ fn disc_mate_ins_calls(
 
             let f_frags: FxHashSet<u64> = fc.iter().map(|a| a.frag).collect();
             let r_frags: FxHashSet<u64> = rc.iter().map(|a| a.frag).collect();
-            if f_frags.len() < min_side || r_frags.len() < min_side {
+            if f_frags.len() < classic_min_side || r_frags.len() < classic_min_side {
                 continue;
             }
             let f_iu = fc.iter().filter(|a| a.mate_tid != tid as i32).count();
@@ -2335,107 +2842,146 @@ fn disc_mate_ins_calls(
             if f_iu * 2 < fc.len() || r_iu * 2 < rc.len() {
                 continue;
             }
-            if let (Some((fb, ff)), Some((rb, rf))) = (modal_bin(fc), modal_bin(rc))
-                && ((fb == rb && ff >= 0.35 && rf >= 0.35)
-                    || (fb.0 != rb.0 && (ff >= 0.70 || rf >= 0.70)))
-            {
+            if modal_bin_rejected(fc, rc, 0.35) {
                 continue;
             }
             let brk = (fe + rs) / 2;
             let mq20_d = seq::mean_depth(&ev.depth, brk - 100, brk + 100);
             let low_d = seq::mean_depth(low_mq_depth, brk - 100, brk + 100);
-            if mq20_d < 0.45 * med || mq20_d + low_d > 2.4 * med || low_d > 0.45 * mq20_d {
+            if !depth_ok(mq20_d, low_d) {
                 continue;
             }
-
-            let (c_lo, c_hi) = (brk - 80, brk + 80);
-            let idx0 = ins_clips.partition_point(|c| c.pos < c_lo);
-            let mut r_pts: Vec<InsClipSite> = Vec::new();
-            let mut l_pts: Vec<InsClipSite> = Vec::new();
-            for &c in &ins_clips[idx0..] {
-                if c.pos > c_hi {
-                    break;
-                }
-                if c.is_right {
-                    r_pts.push(c);
-                } else {
-                    l_pts.push(c);
-                }
-            }
+            let (r_pts, l_pts) = collect_clips_near(brk);
             let Some((nr_clip, pos_r, rf_clips, r_mem)) = tight_pile(&r_pts) else {
                 continue;
             };
             let Some((nl_clip, pos_l, lf_clips, l_mem)) = tight_pile(&l_pts) else {
                 continue;
             };
-            if nr_clip < min_clip_pile || nl_clip < min_clip_pile {
+            if nr_clip < min_clip_pile
+                || nl_clip < min_clip_pile
+                || !bilat_clip_geom_ok(pos_r, pos_l, &r_mem, &l_mem)
+            {
                 continue;
-            }
-            if pos_r - pos_l > 25 && !r_mem.is_empty() && !l_mem.is_empty() {
-                let l_ext_f =
-                    l_mem.iter().filter(|c| c.ref_end > pos_r + 10).count() as f64 / l_mem.len() as f64;
-                let r_ext_f =
-                    r_mem.iter().filter(|c| c.ref_start < pos_l - 10).count() as f64 / r_mem.len() as f64;
-                let dbl_f = (l_mem.iter().filter(|c| c.has_other_clip).count()
-                    + r_mem.iter().filter(|c| c.has_other_clip).count()) as f64
-                    / (l_mem.len() + r_mem.len()) as f64;
-                if l_ext_f < 0.20
-                    && r_ext_f < 0.20
-                    && (dbl_f >= 0.30 || !call::in_repeat(fasta, chrom, pos_l, pos_r))
-                {
-                    continue;
-                }
             }
             let at = (pos_r + pos_l) / 2;
-            let ref_win = fasta.fetch(chrom, (at - 200).max(0), at + 200);
-            let tot_c = r_mem.len() + l_mem.len();
-            let in_ref_n = r_mem
-                .iter()
-                .chain(l_mem.iter())
-                .filter(|c| ref_win.windows(12).any(|w| w == c.probe))
-                .count();
-            if tot_c > 0 && in_ref_n * 100 >= tot_c * 60 {
-                continue;
+            if let Some(call) = finalize_site(
+                at, &f_frags, &r_frags, &rf_clips, &lf_clips, &r_mem, &l_mem, nr_clip, nl_clip, &out,
+            ) {
+                out.push(call);
             }
-            let bin_at = (at.max(0) / BIN) as usize;
-            let at_mq20 = f64::from(ev.depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
-            let at_low = f64::from(low_mq_depth.get(bin_at).copied().unwrap_or(0)) / BIN as f64;
-            if at_mq20 < 0.45 * med || at_mq20 + at_low > 2.4 * med || at_low > 0.45 * at_mq20 {
-                continue;
-            }
-            let suppressed = existing.iter().any(|c| {
-                (c.kind == Kind::Ins && c.filters.is_empty() && (c.start - at).abs() <= 250)
-                    || (c.kind == Kind::Del
-                        && c.filters.is_empty()
-                        && c.start - 500 <= at
-                        && at <= c.end + 500)
-                    || (c.assembled
-                        && c.filters.contains(&"Small")
-                        && (c.start - at).abs() <= 150)
-            });
-            if suppressed || out.iter().any(|o| (o.start - at).abs() <= 250) {
-                continue;
-            }
-
-            let pe_frags: FxHashSet<u64> = f_frags.union(&r_frags).copied().collect();
-            let clip_frags: FxHashSet<u64> =
-                rf_clips.iter().chain(lf_clips.iter()).copied().collect();
-            let ovl = pe_frags.intersection(&clip_frags).count();
-            if ovl * 100 >= (f_frags.len() + r_frags.len()) * 65 {
-                continue;
-            }
-            let mut frags = pe_frags;
-            frags.extend(clip_frags);
-            let mut call = Call::new(tid, at, at, None, 0);
-            call.kind = Kind::Ins;
-            call.origin = CallOrigin::DiscMateIns;
-            call.pairs = (f_frags.len() + r_frags.len()) as u32;
-            call.split_reads = (nr_clip + nl_clip) as u32;
-            call.frags = frags;
-            out.push(call);
         }
     }
-    out
+
+    // Pass 2: breakpoint-centered window sweep gated by contig-wide spanning-pair confirmation.
+    if span_cnt.is_empty() {
+        return (out, 0);
+    }
+    let mut span_rejected = 0usize;
+    let mut cand_peaks: Vec<(usize, i64)> = Vec::new();
+    let mut ci = 0usize;
+    while ci < ins_clips.len() {
+        let mut cj = ci + 1;
+        while cj < ins_clips.len()
+            && ins_clips[cj].pos - ins_clips[cj - 1].pos <= 120
+            && ins_clips[cj].pos - ins_clips[ci].pos <= 250
+        {
+            cj += 1;
+        }
+        if cj - ci >= min_clip_pile {
+            let slice = &ins_clips[ci..cj];
+            if let Some((n, p, _, _)) = tight_pile(slice)
+                && n >= min_clip_pile
+            {
+                cand_peaks.push((n, p));
+            }
+        }
+        ci = cj;
+    }
+    cand_peaks.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, peak_pos) in cand_peaks {
+        if out.iter().any(|o| (o.start - peak_pos).abs() <= 250) {
+            continue;
+        }
+        let fi = fwd.partition_point(|a| a.pos < peak_pos - reach);
+        let fj = fwd.partition_point(|a| a.pos <= peak_pos + 60);
+        let ri = rev.partition_point(|a| a.pos < peak_pos - 60);
+        let rj = rev.partition_point(|a| a.pos <= peak_pos + reach);
+        if fj - fi < min_side_bilat || rj - ri < min_side_bilat {
+            continue;
+        }
+        let fc = &fwd[fi..fj];
+        let rc = &rev[ri..rj];
+        let f_frags: FxHashSet<u64> = fc.iter().map(|a| a.frag).collect();
+        let r_frags: FxHashSet<u64> = rc.iter().map(|a| a.frag).collect();
+        if f_frags.len() < min_side_bilat || r_frags.len() < min_side_bilat {
+            continue;
+        }
+        let f_iu = fc.iter().filter(|a| a.mate_tid != tid as i32).count();
+        let r_iu = rc.iter().filter(|a| a.mate_tid != tid as i32).count();
+        if f_iu * 2 < fc.len() || r_iu * 2 < rc.len() {
+            continue;
+        }
+        // Deliberate exception to Pass 1's 0.35 same-bin ceiling: Pass 2 relaxes the ceiling to
+        // 0.65 so genuine templated/dispersed insertions copied from a single donor locus are not
+        // rejected when mates from both flanks map to that donor bin. Paralog/translocation
+        // artifacts that share this pattern are gated downstream by `span_confirmed` (validated
+        // with 0 extra HG002 null-split FPs).
+        if modal_bin_rejected(fc, rc, 0.65) {
+            continue;
+        }
+        let mq20_d = seq::mean_depth(&ev.depth, peak_pos - 100, peak_pos + 100);
+        let low_d = seq::mean_depth(low_mq_depth, peak_pos - 100, peak_pos + 100);
+        if !depth_ok(mq20_d, low_d) {
+            continue;
+        }
+
+        let (r_pts, l_pts) = collect_clips_near(peak_pos);
+        let r_pile = tight_pile(&r_pts);
+        let l_pile = tight_pile(&l_pts);
+        let nr_clip = r_pile.as_ref().map_or(0, |x| x.0);
+        let nl_clip = l_pile.as_ref().map_or(0, |x| x.0);
+        let bilat_clips = nr_clip >= min_clip_pile && nl_clip >= min_clip_pile;
+        let unilat_clips = !bilat_clips && (nr_clip >= min_uni_clip || nl_clip >= min_uni_clip);
+        if !bilat_clips && !unilat_clips {
+            continue;
+        }
+        if unilat_clips
+            && (f_frags.len() < min_side_unilat
+                || r_frags.len() < min_side_unilat
+                || f_iu * 4 < fc.len() * 3
+                || r_iu * 4 < rc.len() * 3)
+        {
+            continue;
+        }
+
+        let (at, rf_clips, lf_clips, r_mem, l_mem) = if bilat_clips {
+            let (_, pos_r, rfc, rm) = r_pile.unwrap();
+            let (_, pos_l, lfc, lm) = l_pile.unwrap();
+            if !bilat_clip_geom_ok(pos_r, pos_l, &rm, &lm) {
+                continue;
+            }
+            (pos_r.min(pos_l), rfc, lfc, rm, lm)
+        } else if nr_clip >= nl_clip {
+            let (_, pos_r, rfc, rm) = r_pile.unwrap();
+            (pos_r, rfc, Vec::new(), rm, Vec::new())
+        } else {
+            let (_, pos_l, lfc, lm) = l_pile.unwrap();
+            (pos_l, Vec::new(), lfc, Vec::new(), lm)
+        };
+
+        if let Some(call) = finalize_site(
+            at, &f_frags, &r_frags, &rf_clips, &lf_clips, &r_mem, &l_mem, nr_clip, nl_clip, &out,
+        ) {
+            if span_confirmed(at, span_cnt, span_tlen_sum, &ev.depth, med, cfg) {
+                out.push(call);
+            } else {
+                span_rejected += 1;
+            }
+        }
+    }
+    (out, span_rejected)
 }
 
 #[cfg(test)]
@@ -2481,6 +3027,8 @@ mod tests {
             mate_pos: -1,
             mate_same_chr: false,
             clip_len: 0,
+            left_clip_len: 0,
+            right_clip_len: 0,
         }
     }
 
@@ -2793,7 +3341,7 @@ mod tests {
 
         // 1. Happy path: bilateral dispersed anchors + tight bilateral novel clip piles -> 1 <INS>.
         let (anchors, mut clips) = mk_disc_ins_fixture(site, 10, 4, novel_probe, false);
-        let calls = disc_mate_ins_calls(0, "chr1", &fasta, &ev, &low_mq_ok, med, &anchors, &mut clips, &[], &cfg);
+        let (calls, _) = disc_mate_ins_calls(0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &anchors, &mut clips, &[], &cfg);
         assert_eq!(calls.len(), 1, "expected 1 DiscMateIns call, got {}", calls.len());
         let c = &calls[0];
         assert_eq!(c.kind, Kind::Ins);
@@ -2806,8 +3354,8 @@ mod tests {
 
         // 2. Translocation rejection: mates clustered in the same remote (mate_tid, mate_bin).
         let (trans_anchors, mut trans_clips) = mk_disc_ins_fixture(site, 10, 4, novel_probe, true);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &low_mq_ok, med, &trans_anchors, &mut trans_clips, &[], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &trans_anchors, &mut trans_clips, &[], &cfg,
         );
         assert!(calls.is_empty(), "clustered translocation mates must be rejected");
 
@@ -2815,8 +3363,8 @@ mod tests {
         let mut ref_probe = [0u8; 12];
         ref_probe.copy_from_slice(&ref_seq[site as usize + 40..site as usize + 52]);
         let (ref_anchors, mut ref_clips) = mk_disc_ins_fixture(site, 10, 4, ref_probe, false);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &low_mq_ok, med, &ref_anchors, &mut ref_clips, &[], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &ref_anchors, &mut ref_clips, &[], &cfg,
         );
         assert!(calls.is_empty(), "reference-matching clip probes must be rejected");
 
@@ -2824,16 +3372,16 @@ mod tests {
         let mut existing_ins = Call::new(0, site + 50, site + 50, Some(vec![b'A'; 120]), 120);
         existing_ins.kind = Kind::Ins;
         let (_, mut clips_sup) = mk_disc_ins_fixture(site, 10, 4, novel_probe, false);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &low_mq_ok, med, &anchors, &mut clips_sup, &[existing_ins], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &anchors, &mut clips_sup, &[existing_ins], &cfg,
         );
         assert!(calls.is_empty(), "nearby PASS INS must suppress DiscMateIns");
 
         let mut existing_del = Call::new(0, site - 100, site + 200, None, -300);
         existing_del.kind = Kind::Del;
         let (_, mut clips_sup_del) = mk_disc_ins_fixture(site, 10, 4, novel_probe, false);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &low_mq_ok, med, &anchors, &mut clips_sup_del, &[existing_del], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &anchors, &mut clips_sup_del, &[existing_del], &cfg,
         );
         assert!(calls.is_empty(), "nearby PASS DEL must suppress DiscMateIns");
 
@@ -2841,18 +3389,70 @@ mod tests {
         let mut high_low_mq = vec![0u32; 60];
         high_low_mq[28..=32].fill(20u32 * BIN as u32);
         let (_, mut clips_lmq) = mk_disc_ins_fixture(site, 10, 4, novel_probe, false);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &high_low_mq, med, &anchors, &mut clips_lmq, &[], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &high_low_mq, &[], &[], med, &anchors, &mut clips_lmq, &[], &cfg,
         );
         assert!(calls.is_empty(), "high low-MAPQ fraction must be rejected");
 
         ev.depth[28..=32].fill(90u32 * BIN as u32);
         let (_, mut clips_hi) = mk_disc_ins_fixture(site, 10, 4, novel_probe, false);
-        let calls = disc_mate_ins_calls(
-            0, "chr1", &fasta, &ev, &low_mq_ok, med, &anchors, &mut clips_hi, &[], &cfg,
+        let (calls, _) = disc_mate_ins_calls(
+            0, "chr1", &fasta, &ev, &low_mq_ok, &[], &[], med, &anchors, &mut clips_hi, &[], &cfg,
         );
         assert!(calls.is_empty(), "excess depth (> 2.4x median) must be rejected");
 
         let _ = std::fs::remove_dir_all(&tmpdir);
+    }
+
+    #[test]
+    fn span_confirmed_handles_het_depletion_dropouts_and_corrupted_flank_bins() {
+        let mut cfg = test_early_cfg(false);
+        cfg.insert_median = 400.0;
+        cfg.insert_sigma = 100.0;
+        cfg.read_length = 150;
+        let med = 30.0f64;
+        let n_bins = 60usize;
+        let b_at = 30usize;
+        let at = (b_at as i64) * BIN + 50;
+
+        let base_cnt = vec![40u32; n_bins];
+        let base_tl = vec![40u64 * 460; n_bins];
+        let base_dep = vec![30u32 * BIN as u32; n_bins];
+
+        // 1. Null site (0 bp) -> rejected.
+        assert!(!super::span_confirmed(at, &base_cnt, &base_tl, &base_dep, med, &cfg));
+
+        // 2. Homozygous large insertion (spanning depleted, depth intact) -> confirmed.
+        let mut cnt = base_cnt.clone();
+        let mut tl = base_tl.clone();
+        cnt[b_at] = 2;
+        tl[b_at] = 2 * 460;
+        assert!(super::span_confirmed(at, &cnt, &tl, &base_dep, med, &cfg));
+
+        // 3. Heterozygous large insertion (~50% spanning depletion, normal depth) -> confirmed.
+        cnt[b_at] = 20;
+        tl[b_at] = 20 * 460;
+        assert!(super::span_confirmed(at, &cnt, &tl, &base_dep, med, &cfg));
+
+        // 4. Fragment-level GC/G-quadruplex dropout (spanning AND depth both drop to 40%) -> rejected.
+        cnt[b_at] = 16;
+        tl[b_at] = 16 * 460;
+        let mut dep_drop = base_dep.clone();
+        for d in &mut dep_drop[b_at - 1..=b_at + 1] {
+            *d = 12 * BIN as u32;
+        }
+        assert!(!super::span_confirmed(at, &cnt, &tl, &dep_drop, med, &cfg));
+
+        // 5. Medium insertion with contracted TLEN (sr = 0.65, shift = -140 bp) -> confirmed,
+        //    even if one flank bin on each side is corrupted to 0 by a nearby SV/dropout.
+        let mut cnt_med = base_cnt.clone();
+        let mut tl_med = base_tl.clone();
+        cnt_med[b_at] = 26;
+        tl_med[b_at] = 26 * 320;
+        cnt_med[b_at - 7] = 0;
+        tl_med[b_at - 7] = 0;
+        cnt_med[b_at + 7] = 0;
+        tl_med[b_at + 7] = 0;
+        assert!(super::span_confirmed(at, &cnt_med, &tl_med, &base_dep, med, &cfg));
     }
 }

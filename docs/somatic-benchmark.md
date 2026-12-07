@@ -419,3 +419,39 @@ Baseline `2e77a88` (`sv-harness`) vs `phys8b` (`target/release/svx`, SHA256 `28b
 - **Extending `OverBridgedDel` (`bridge > 2*gap_reads`) to `50–179 bp` deletions**: Rejected — hit `37/178` TPs vs `4/29` FPs on COLO829T dev and `15/153` TPs vs `0/22` FPs on HG002 dev.
 - **Adding `in_reference` to `mei::place_overhang_pair`**: Rejected — dev `INS_MEI_assem` FPs had `0.00–0.29` local-ref clip similarity while real TP `20:6424649` had `1.00`.
 - **Evidence-of-Absence on `SplitDup < 1 kb`**: Rejected — hit `1/29` TPs vs `1/11` FPs on dev.
+
+## 14. Insertion Recall Expansion with Contig-Wide Depth-Adjusted Span Confirmation (`ins12b`), 2026-12-06
+
+Baseline `7065eaf` (`phys8b`) vs `ins12b` (`target/release/svx`, SHA256 `569a74ec77c4d0c726654814288797c07b2e8b01997b630e465cbf1107d7a461`). Full implementation details and germline CRAM/NovaSeq tables are in `docs/hg002-bwamem2-cram-eval.md`.
+
+### Results: COLO829T Tumor-Only (Dev `19+20` & Blind Aggregates `18,21,22`)
+
+| Slice & Caller | Scope | Calls | Strict P | Strict R | Strict F1 | Loc P | Loc R | Loc F1 | Loc FP |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Dev `19+20` (`7065eaf`) | DEL+INS | 982 | 57.5% | 46.2% | 51.3% | 82.4% | 64.3% | 72.2% | 173 |
+| **Dev `19+20` (`ins12b`)** | **DEL+INS** | **1,039** | **54.3%** | **46.2%** | **49.9%** | **81.7%** | **66.6%** | **73.4%** | **190** |
+| Dev `19+20` (`7065eaf`) | DEL | 412 | 79.6% | 65.7% | 72.0% | 84.5% | 68.2% | 75.4% | 64 |
+| **Dev `19+20` (`ins12b`)** | **DEL** | **413** | **79.4%** | **65.7%** | **71.9%** | **84.5%** | **68.2%** | **75.5%** | **64** |
+| Dev `19+20` (`7065eaf`) | INS | 570 | 41.6% | 31.7% | 36.0% | 80.9% | 61.3% | 69.8% | 109 |
+| **Dev `19+20` (`ins12b`)** | **INS** | **626** | **37.9%** | **31.7%** | **34.5%** | **79.9%** | **65.5%** | **72.0%** | **126** |
+| Dev `19+20` (`7065eaf`) | Resolved (`SVLEN!=None`) | 727 | 77.7% | 46.2% | — | 86.5% | — | — | 98 |
+| **Dev `19+20` (`ins12b`)** | **Resolved (`SVLEN!=None`)** | **729** | **77.4%** | **46.2%** | — | **86.3%** | — | — | **100** |
+| Dev `19+20` (`7065eaf`) | Unk-len `<INS>` | 255 | — | — | — | 70.6% | — | — | 75 |
+| **Dev `19+20` (`ins12b`)** | **Unk-len `<INS>`** | **310** | — | — | — | **71.0%** | — | — | **90** |
+| Blind `18,21,22` (`7065eaf`) | DEL+INS | 1,133 | 60.5% | 46.5% | 52.6% | 82.3% | 59.3% | 68.9% | 200 |
+| **Blind `18,21,22` (`ins12b`)** | **DEL+INS** | **1,176** | **58.4%** | **46.6%** | **51.8%** | **82.3%** | **61.0%** | **70.1%** | **208** |
+| Blind `18,21,22` (`7065eaf`) | DEL | 513 | 76.6% | 63.0% | 69.2% | 83.6% | 65.8% | 73.7% | 84 |
+| **Blind `18,21,22` (`ins12b`)** | **DEL** | **513** | **76.6%** | **63.0%** | **69.2%** | **83.6%** | **65.8%** | **73.7%** | **84** |
+| Blind `18,21,22` (`7065eaf`) | INS | 620 | 47.3% | 33.8% | 39.4% | 81.3% | 54.2% | 65.1% | 116 |
+| **Blind `18,21,22` (`ins12b`)** | **INS** | **663** | **44.3%** | **34.0%** | **38.5%** | **81.3%** | **57.3%** | **67.2%** | **124** |
+| Blind `18,21,22` (`7065eaf`) | Resolved (`SVLEN!=None`) | 891 | 77.0% | 46.5% | — | 86.5% | — | — | 120 |
+| **Blind `18,21,22` (`ins12b`)** | **Resolved (`SVLEN!=None`)** | **893** | **77.0%** | **46.6%** | — | **86.6%** | — | — | **120** |
+| Blind `18,21,22` (`7065eaf`) | Unk-len `<INS>` | 242 | — | — | — | 66.9% | — | — | 80 |
+| **Blind `18,21,22` (`ins12b`)** | **Unk-len `<INS>`** | **283** | — | — | — | **68.9%** | — | — | **88** |
+
+- **Somatic T/N & Null Splits (all measured, 0 regressions)**:
+  - **COLO829 T/N panel**: **`60/62 (96.8% R), 0 FP (100.0% P, 98.4% F1)`** (vs GRIDSS `58/62`; unchanged).
+  - **`somatic100x` (`tn100` & `tn30`)**: **`72/90` strict (`80.0%`), `74/90` loc (`82.2%`), `0 FP`** (unchanged).
+  - **HG002 null splits**: **`chr19: 4 PASS` (`0.068/Mb`), `chr20: 2 PASS` (`0.031/Mb`)** (unchanged; confirms MEI exemption and Pass-2 `0.65` same-bin ceiling add `0` null-split FPs).
+- **Note on Strict P**: Strict P on `DEL+INS`/`INS` reflects the denominator including new symbolic `<INS>` calls (`+55` dev, `+41` blind); on sequence-resolved calls (`SVLEN != None`), Strict P is flat (`77.0% → 77.0%` blind) while unknown-length `<INS>` precision rises (`+0.4%` dev, **`+2.0%` blind**: `+33` TP / `+8` FP = `80.5%` marginal precision).
+

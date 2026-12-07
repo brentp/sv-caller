@@ -217,6 +217,8 @@ pub fn filter_calls_with_normal(
                 mate_pos: -1,
                 mate_same_chr: false,
                 clip_len: max_clip.min(u32::from(u16::MAX)) as u16,
+                left_clip_len: 0,
+                right_clip_len: 0,
             });
             Ok(())
         })?;

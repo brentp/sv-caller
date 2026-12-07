@@ -162,6 +162,12 @@ pub struct Call {
     /// `OhPair` insertion (unknown-length or MEI-upgraded) whose flanking-pair crossing survival
     /// and censored verified-ALT paired-end likelihoods favor `S = 0` over `S = min_len`.
     pub ins_no_contract: bool,
+    /// When `Some(pos)`, speculative `OhPair` call must pass contig-wide spanning-pair
+    /// contraction/depletion confirmation at `pos`; failing calls are marked `span_unconfirmed`
+    /// and filtered as `SpanUnconfirmed` so they remain visible in the VCF and miss funnel.
+    pub span_confirm_pos: Option<i64>,
+    /// Speculative `OhPair` call failed contig-wide spanning-pair confirmation (`SpanUnconfirmed`).
+    pub span_unconfirmed: bool,
 }
 
 impl Call {
@@ -204,6 +210,8 @@ impl Call {
             del_collapse_suspect: false,
             del_phys_collapsed: false,
             ins_no_contract: false,
+            span_confirm_pos: None,
+            span_unconfirmed: false,
         }
     }
 

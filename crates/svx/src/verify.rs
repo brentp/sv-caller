@@ -1566,7 +1566,10 @@ fn verify_oh_pair(
     let mut brk_frags = FxHashSet::default();
     let mut brk_l_frags = FxHashSet::default();
     let mut brk_r_frags = FxHashSet::default();
+    let mut pos_wide_del_pe = 0usize;
     let wide_pair = (ohp.r_brk - ohp.l_brk).abs() >= 120;
+    let pos_wide_gap = ohp.l_brk - ohp.r_brk;
+    let oh_mid = (oh_min + oh_max) / 2;
     let brk_lo = oh_min - 50;
     let brk_hi = oh_max + 50;
 
@@ -1581,6 +1584,7 @@ fn verify_oh_pair(
     };
     let surv_max_tl = (mu + 4.0 * sig) as i32;
     let min_conc_tl = (rlen_f / 3.0).max(20.0) as i32;
+    let pos_wide_del_cut = mu + (0.5 * pos_wide_gap.max(0) as f64).max(3.0 * sig);
     let surv_obs = collect_ins_surv_obs(ctx.reads, tr_lo, tr_hi, rlen_i, mu, sig);
 
     for r in ctx.reads {
@@ -1588,6 +1592,20 @@ fn verify_oh_pair(
             continue;
         }
         let rlen = r.seq.len() as i64;
+        if pos_wide_gap > 65
+            && mu > 0.0
+            && r.flags & scan::PAIRED != 0
+            && r.flags & scan::MATE_UNMAPPED == 0
+            && r.mate_same_chr
+            && r.flags & scan::REVERSE == 0
+            && r.flags & scan::MATE_REVERSE != 0
+            && r.tlen > 0
+            && r.pos < ohp.r_brk
+            && r.mate_pos + rlen_i > ohp.l_brk
+            && f64::from(r.tlen) > pos_wide_del_cut
+        {
+            pos_wide_del_pe += 1;
+        }
         if wide_pair {
             if r.pos <= ohp.r_brk + 50 && r.pos + rlen >= ohp.r_brk - 50 {
                 brk_r_frags.insert(r.frag);
@@ -1753,10 +1771,23 @@ fn verify_oh_pair(
     };
     let min_side =
         ((0.5 * ctx.cfg.min_support_fraction * ctx.est_median_depth).floor() as usize).max(2);
+    let pos_wide_del_reject = if pos_wide_gap > 65 && mu > 0.0 {
+        let tail_p = (1.0 - insert_cdf_le(&ctx.cfg.insert_cdf, pos_wide_del_cut, mu, sig)).max(1e-3);
+        let exp_span = ctx.est_median_depth * (mu - 40.0).max(rlen_f) / (2.0 * rlen_f);
+        let exp_tail = exp_span * tail_p;
+        let min_del_pe = (exp_tail + 3.0 * exp_tail.sqrt().max(1.0))
+            .ceil()
+            .max((0.10 * ctx.est_median_depth).round())
+            .max(3.0) as usize;
+        pos_wide_del_pe >= min_del_pe
+    } else {
+        false
+    };
     if left_frags.len() < min_side
         || right_frags.len() < min_side
         || left_hq.is_empty()
         || right_hq.is_empty()
+        || pos_wide_del_reject
     {
         return None;
     }
@@ -1796,6 +1827,7 @@ fn verify_oh_pair(
     call.assembled = true;
     call.joined = true;
     call.family = call_fam;
+    call.span_confirm_pos = (ohp.needs_span_confirm && call.family.is_none()).then_some(oh_mid);
     call.split_reads = sup.len() as u32;
     call.frags = sup;
     call.ref_reads = if wide_pair {
