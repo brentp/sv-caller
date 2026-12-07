@@ -33,6 +33,10 @@ const TILE_STEP: i64 = 3_000;
 const TILE_PAD: i64 = 450;
 const CHUNK_SIZE: i64 = 500_000;
 const LOCAL_REF_PAD: i64 = 2_000;
+/// Floor on the resolved insert-size sigma (estimated or user-given), so windows and tail
+/// tests built from it never collapse on very tight libraries. Applied once in
+/// `resolved_library`; downstream code uses `insert_sigma` as is.
+const MIN_INSERT_SIGMA: f64 = 25.0;
 
 const fn parse_compile_depth(s: Option<&str>, default: u64) -> f64 {
     let Some(s) = s else {
@@ -134,7 +138,8 @@ impl EarlyConfig {
             self.insert_sigma
         } else {
             fallback_insert.map_or(165.0, |(_, s)| s)
-        };
+        }
+        .max(MIN_INSERT_SIGMA);
         let rlen = if self.read_length > 0 {
             self.read_length
         } else {
@@ -742,7 +747,7 @@ fn process_chunk(
     let mut win_reads: std::collections::VecDeque<RawRead> = std::collections::VecDeque::with_capacity(2048);
     let mut win_small_indels: Vec<SmallIndelObs> = Vec::new();
     debug_assert!(ctx.cfg.insert_median > 0.0, "resolved insert_median must be positive");
-    let max_conc_tl = (ctx.cfg.insert_median + 4.0 * ctx.cfg.insert_sigma.max(25.0)).round() as i64;
+    let max_conc_tl = (ctx.cfg.insert_median + 4.0 * ctx.cfg.insert_sigma).round() as i64;
     let mut depth = ChunkDepthMaps::new(chunk_start, chunk_end, max_conc_tl);
     let mut mei_members: Vec<mei::Member> = Vec::new();
     let mut ins = InsSignals::default();
@@ -842,7 +847,7 @@ fn process_chunk(
         let mut bwa_clean_nm: u8 = 255;
         let mut has_sv_clip = dec.unmapped;
         let mut has_cigar_del = false;
-        let mut read_clip_len: u16 = 0;
+        let mut soft_clips = [0u16; 2];
         let mut mate_pos: i64 = -1;
         let mut mate_same_chr = false;
         let owned = dec.pos >= chunk_start && dec.pos < chunk_end;
@@ -940,7 +945,7 @@ fn process_chunk(
                 }
             }
             ref_end = r;
-            read_clip_len = max_clip.min(u32::from(u16::MAX)) as u16;
+            soft_clips = aln::edge_soft_clips_u16(&ops);
             if max_clip >= 12 || max_indel >= 30 {
                 has_sv_clip = true;
             }
@@ -1073,7 +1078,7 @@ fn process_chunk(
                 tlen: dec.tlen,
                 mate_pos,
                 mate_same_chr,
-                clip_len: read_clip_len,
+                soft_clips,
                 left_clip_len,
                 right_clip_len,
             });
@@ -1512,7 +1517,7 @@ fn sample_bam_stats(
         let med = tlens[tlens.len() / 2] as f64;
         let mut devs: Vec<f64> = tlens.iter().map(|&t| (t as f64 - med).abs()).collect();
         devs.sort_by(f64::total_cmp);
-        let sigma = (1.4826 * devs[devs.len() / 2]).max(25.0);
+        let sigma = 1.4826 * devs[devs.len() / 2];
         let cdf: Vec<i32> = tlens.iter().map(|&t| t as i32).collect();
         (Some((med, sigma)), cdf)
     } else {
@@ -2456,7 +2461,7 @@ fn span_confirmed(
     if b_at >= span_cnt.len() {
         return false;
     }
-    let sig = cfg.insert_sigma.max(20.0);
+    let sig = cfg.insert_sigma;
     let rlen = cfg.read_length.max(50) as f64;
     let flank_bins = ((mu + 3.0 * sig) / BIN as f64).ceil().max(2.0) as usize;
 
@@ -2604,7 +2609,7 @@ fn disc_mate_ins_calls(
     };
     debug_assert!(cfg.insert_median > 0.0, "resolved insert_median must be positive");
     let rlen_f = cfg.read_length.max(50) as f64;
-    let reach: i64 = (cfg.insert_median + 2.5 * cfg.insert_sigma.max(25.0))
+    let reach: i64 = (cfg.insert_median + 2.5 * cfg.insert_sigma)
         .round()
         .max(2.0 * rlen_f) as i64;
 
@@ -2977,7 +2982,7 @@ mod tests {
             tlen: 0,
             mate_pos: -1,
             mate_same_chr: false,
-            clip_len: 0,
+            soft_clips: [0, 0],
             left_clip_len: 0,
             right_clip_len: 0,
         }
@@ -3039,7 +3044,7 @@ mod tests {
                         tlen: 0,
                         mate_pos: -1,
                         mate_same_chr: false,
-                        clip_len: 0,
+                        soft_clips: [0, 0],
                     }
                 })
                 .collect()
@@ -3119,7 +3124,7 @@ mod tests {
                         tlen: 0,
                         mate_pos: -1,
                         mate_same_chr: false,
-                        clip_len: 0,
+                        soft_clips: [0, 0],
                     }
                 })
                 .collect()

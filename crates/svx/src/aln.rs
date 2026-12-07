@@ -503,6 +503,12 @@ pub fn edge_soft_clips(ops: &[(u8, u32)]) -> (u32, u32) {
     (left, right)
 }
 
+/// [`edge_soft_clips`] as `[left, right]`, saturated to `u16`.
+pub fn edge_soft_clips_u16(ops: &[(u8, u32)]) -> [u16; 2] {
+    let (l, r) = edge_soft_clips(ops);
+    [l.min(u32::from(u16::MAX)) as u16, r.min(u32::from(u16::MAX)) as u16]
+}
+
 pub fn sa_tag(rec: &dyn sam::alignment::Record) -> io::Result<Option<String>> {
     let data = rec.data();
     match data.get(&Tag::OTHER_ALIGNMENTS) {

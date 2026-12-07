@@ -36,8 +36,11 @@ pub struct RawRead {
     pub tlen: i32,
     pub mate_pos: i64,
     pub mate_same_chr: bool,
-    pub clip_len: u16,
+    /// Raw `[left, right]` edge soft-clip lengths, with no length or quality gate.
+    pub soft_clips: [u16; 2],
+    /// Leading soft clip (>= 10 bp, mean base quality >= 18) or 0.
     pub left_clip_len: u16,
+    /// Trailing soft clip (>= 10 bp, mean base quality >= 18) or 0.
     pub right_clip_len: u16,
 }
 
@@ -68,7 +71,7 @@ impl RawRead {
             tlen: self.tlen,
             mate_pos: self.mate_pos,
             mate_same_chr: self.mate_same_chr,
-            clip_len: self.clip_len,
+            soft_clips: self.soft_clips,
         }
     }
 }
@@ -91,7 +94,8 @@ pub struct AsmRead {
     pub tlen: i32,
     pub mate_pos: i64,
     pub mate_same_chr: bool,
-    pub clip_len: u16,
+    /// Raw `[left, right]` edge soft-clip lengths, with no length or quality gate.
+    pub soft_clips: [u16; 2],
 }
 
 /// A balanced sub-SV small CIGAR indel (`4..=(min_len - 5)` bp) observed on a clean high-MAPQ
@@ -429,7 +433,7 @@ pub fn prepare_tile_reads(
                             tlen: fwd.tlen,
                             mate_pos: rev.pos,
                             mate_same_chr: fwd.mate_same_chr,
-                            clip_len: fwd.clip_len.max(rev.clip_len),
+                            soft_clips: [fwd.soft_clips[0], rev.soft_clips[1]],
                         });
                         continue;
                     }

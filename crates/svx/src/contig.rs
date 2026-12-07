@@ -2058,7 +2058,7 @@ mod tests {
                     tlen: 400,
                     mate_pos: -1,
                     mate_same_chr: false,
-                    clip_len: 0,
+                    soft_clips: [0, 0],
                 });
                 frag += 1;
             }
@@ -2108,7 +2108,7 @@ mod tests {
                 tlen: 400,
                 mate_pos: brk as i64 + 200,
                 mate_same_chr: true,
-                clip_len: cl as u16,
+                soft_clips: [0, cl as u16],
                 left_clip_len: 0,
                 right_clip_len: cl as u16,
             });
@@ -2138,7 +2138,7 @@ mod tests {
                 tlen: -400,
                 mate_pos: brk as i64 - 200,
                 mate_same_chr: true,
-                clip_len: cl as u16,
+                soft_clips: [cl as u16, 0],
                 left_clip_len: cl as u16,
                 right_clip_len: 0,
             });
@@ -2165,7 +2165,7 @@ mod tests {
                 tlen: 400,
                 mate_pos: 700,
                 mate_same_chr: true,
-                clip_len: 50,
+                soft_clips: [0, 50],
                 left_clip_len: 0,
                 right_clip_len: 50,
             });
@@ -2195,7 +2195,7 @@ mod tests {
                 tlen: 400,
                 mate_pos: 1300,
                 mate_same_chr: true,
-                clip_len: 50,
+                soft_clips: [0, 50],
                 left_clip_len: 0,
                 right_clip_len: 50,
             });

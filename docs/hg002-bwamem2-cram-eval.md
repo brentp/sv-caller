@@ -211,3 +211,12 @@ Baseline `7065eaf` (`phys8b`) vs `ins12b` (`target/release/svx`, SHA256 `569a74e
 - **Somatic**: see Section 14 of `docs/somatic-benchmark.md`.
 
 
+
+## Code-review correctness fixes (`sclip`), 2026-12-07
+
+Binary SHA256 `7839330480e4af8fb92028b91b4c73d4b763e34c43dbaece15730479edd9813f` (working tree on `d119934`).
+
+- **`DelPhysLen` breakpoint clip (`verify.rs`, `assemble.rs`, `early.rs`, `normal.rs`, `aln.rs`)**: `del_alt_phys_len` added `clip_len`, the larger soft clip on *either* read end, to `|TLEN|` for split reads whose mate is on the same flank. A read with a long outer-end clip got an inflated physical length and could hide a collapsed-fragment deletion. `RawRead`/`AsmRead` now carry raw `soft_clips: [left, right]` (replacing `clip_len`); the function adds the breakpoint-facing clip (right for a reverse read on the left flank, left for a forward read on the right flank). Merged pairs take `[fwd.left, rev.right]`. The unit test now uses a different outer clip on each side.
+- **Single insert-sigma floor (`early.rs`, `verify.rs`)**: seven call sites floored `insert_sigma` at 20 or 25 bp independently, so Pass-2 `<INS>` windows and `span_confirmed` could use different spreads. The floor (`MIN_INSERT_SIGMA = 25`) is now applied once in `resolved_library`; the estimate was already floored at 25, so this only matters for a user-given `--insert-sigma < 25`.
+
+**Results: identical to `0706ceb` on every slice** (0 differing records, CHROM–FILTER): NovaSeq BAM and BWA-MEM2 CRAM chr18–22 (dev and blind), somatic100x `tn100`/`tn30` (74/90 loc, 0 FP) and `germ100`, COLO829 T/N panel (60/62, 0 FP), COLO829T tumor-only 19+20 (strict P 54.4% / R 46.2%), HG002 null splits chr19 4 PASS / chr20 2 PASS. Kept as correctness cleanups with no score change.

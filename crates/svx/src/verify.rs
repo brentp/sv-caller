@@ -69,7 +69,9 @@ fn tr_span_wide(fasta: &Fasta, contig: &str, lo_pos: i64, hi_pos: i64) -> (i64, 
 /// - When the read lies on one side of `[del_start, del_end)` and its inward mate lies on the
 ///   opposite side, reference `|TLEN|` includes the deleted span, so `phys = |TLEN| - del_len`.
 /// - When the read is soft-clipped at a breakpoint with its mate on the *same* flank (outside
-///   the deletion), reference `|TLEN|` ends at the clip point, so `phys = |TLEN| + clip_len`.
+///   the deletion), reference `|TLEN|` ends at the clip point, so `phys = |TLEN| + clip`, where
+///   `clip` is the soft clip on the breakpoint-facing end (right for a reverse read on the left
+///   flank, left for a forward read on the right flank), not any clip on the outer end.
 fn del_alt_phys_len(
     r: &AsmRead,
     del_start: i64,
@@ -104,7 +106,8 @@ fn del_alt_phys_len(
     } else if (rev && !mrev && r.tlen < 0 && r.pos < del_start + flank_slack)
         || (!rev && mrev && r.tlen > 0 && r.ref_end > del_end - flank_slack)
     {
-        Some(tl + i32::from(r.clip_len))
+        let bp_clip = if rev { r.soft_clips[1] } else { r.soft_clips[0] };
+        Some(tl + i32::from(bp_clip))
     } else {
         None
     }
@@ -1221,7 +1224,7 @@ fn verify_local_cluster(
             let mut alt_tlens: Vec<i32> = Vec::new();
             let mut alt_phys: Vec<i32> = Vec::new();
             let mu = ctx.cfg.insert_median;
-            let sig = ctx.cfg.insert_sigma.max(20.0);
+            let sig = ctx.cfg.insert_sigma;
             let rlen = ctx.cfg.read_length.max(50) as f64;
             let min_phys_del = (1.5 * sig).max(rlen);
             let del_len_f = (-cand.svlen) as f64;
@@ -1364,7 +1367,7 @@ fn verify_local_cluster(
                             let med_tl = f64::from(alt_tlens[alt_tlens.len() / 2]);
                             let p75_tl = f64::from(alt_tlens[(alt_tlens.len() * 3) / 4]);
                             let del_len = (-cand.svlen) as f64;
-                            let ins_sig = ctx.cfg.insert_sigma.max(20.0);
+                            let ins_sig = ctx.cfg.insert_sigma;
                             if med_tl < ctx.cfg.insert_median + 0.25 * del_len
                                 && p75_tl < ctx.cfg.insert_median + 0.674 * ins_sig + 0.35 * del_len
                             {
@@ -1607,7 +1610,7 @@ fn verify_oh_pair(
     let brk_hi = oh_max + 50;
 
     let mu = ctx.cfg.insert_median;
-    let sig = ctx.cfg.insert_sigma.max(20.0);
+    let sig = ctx.cfg.insert_sigma;
     let rlen_f = ctx.cfg.read_length.max(50) as f64;
     let rlen_i = ctx.cfg.read_length.max(50);
     let (tr_lo, tr_hi) = if mu > 0.0 {
@@ -2133,7 +2136,7 @@ mod tests {
 
     #[test]
     fn del_alt_phys_len_routes_all_four_split_geometries_correctly() {
-        let mk = |pos: i64, ref_end: i64, flags: u16, tlen: i32, mate_pos: i64, clip_len: u16| AsmRead {
+        let mk = |pos: i64, ref_end: i64, flags: u16, tlen: i32, mate_pos: i64, soft_clips: [u16; 2]| AsmRead {
             seq: vec![b'A'; 150],
             qual: vec![30; 150],
             frag: 1,
@@ -2148,23 +2151,25 @@ mod tests {
             tlen,
             mate_pos,
             mate_same_chr: true,
-            clip_len,
+            soft_clips,
         };
         // Real 400 bp deletion at [10_000, 10_400), true physical fragment length = 520 bp.
         let (ds, de, dl) = (10_000, 10_400, 400);
         // 1. Forward read left of DEL, mate right of DEL (TLEN = 520 + 400 = 920) -> 920 - 400 = 520.
-        let fwd_across = mk(9_900, 10_000, scan::PAIRED | scan::MATE_REVERSE, 920, 10_670, 50);
+        let fwd_across = mk(9_900, 10_000, scan::PAIRED | scan::MATE_REVERSE, 920, 10_670, [0, 0]);
         assert_eq!(del_alt_phys_len(&fwd_across, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
         // 2. Reverse read left of DEL, right-clipped at del_start (clip=50), mate upstream (TLEN = -470):
-        //    must NOT subtract del_len! Physical length = 470 + 50 = 520.
-        let rev_same_left = mk(9_900, 10_000, scan::PAIRED | scan::REVERSE, -470, 9_530, 50);
+        //    must NOT subtract del_len! Physical length = 470 + 50 = 520. The 70 bp clip on the
+        //    outer (left) end must not be used.
+        let rev_same_left = mk(9_900, 10_000, scan::PAIRED | scan::REVERSE, -470, 9_530, [70, 50]);
         assert_eq!(del_alt_phys_len(&rev_same_left, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
         // 3. Reverse read right of DEL, mate left of DEL (TLEN = -920) -> 920 - 400 = 520.
-        let rev_across = mk(10_400, 10_500, scan::PAIRED | scan::REVERSE, -920, 9_580, 50);
+        let rev_across = mk(10_400, 10_500, scan::PAIRED | scan::REVERSE, -920, 9_580, [0, 0]);
         assert_eq!(del_alt_phys_len(&rev_across, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
         // 4. Forward read right of DEL, left-clipped at del_end (clip=50), mate downstream (TLEN = +470):
-        //    must NOT subtract del_len! Physical length = 470 + 50 = 520.
-        let fwd_same_right = mk(10_400, 10_500, scan::PAIRED | scan::MATE_REVERSE, 470, 10_720, 50);
+        //    must NOT subtract del_len! Physical length = 470 + 50 = 520. The 70 bp clip on the
+        //    outer (right) end must not be used.
+        let fwd_same_right = mk(10_400, 10_500, scan::PAIRED | scan::MATE_REVERSE, 470, 10_720, [50, 70]);
         assert_eq!(del_alt_phys_len(&fwd_same_right, ds, de, dl, 150.0, 520.0, 100.0), Some(520));
     }
 
@@ -2241,7 +2246,7 @@ mod tests {
                         tlen: tl,
                         mate_pos: mpos,
                         mate_same_chr: ref_r2_start.is_some(),
-                        clip_len: 0,
+                        soft_clips: [0, 0],
                     });
                 }
                 if let Some(mp) = ref_r2_start
@@ -2266,7 +2271,7 @@ mod tests {
                         tlen: tl,
                         mate_pos: lpos,
                         mate_same_chr: ref_r1_start.is_some(),
-                        clip_len: 0,
+                        soft_clips: [0, 0],
                     });
                 }
             }
