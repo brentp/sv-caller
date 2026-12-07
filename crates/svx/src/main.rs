@@ -98,7 +98,7 @@ enum Command {
         /// Disable mobile-element insertion calling (e.g. for non-human genomes without a custom library).
         #[arg(long)]
         no_mei: bool,
-        /// Emit all mobile-element insertions symbolically as <INS> with SVLEN instead of consensus sequence.
+        /// Emit mobile-element insertions symbolically as <INS> (with SVLEN, except SVA) instead of consensus sequence.
         #[arg(long)]
         mei_symbolic: bool,
         /// Assemble every tile unconditionally, skipping the activity pre-check.
