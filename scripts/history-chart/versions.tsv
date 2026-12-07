@@ -19,3 +19,4 @@ d0a98	d0a9889	d0a9889	d0a9889: tumor-only DEL/DUP/INS precision guards (S1+S3+S2
 2e77a	2e77a88	2e77a88	2e77a88: streaming tiles, parallel MEI/spans, 3-pass batched call_bnd, compile-time 2000x depth cap (byte-identical accuracy; WGS CRAM 1.73 GiB / 55m, BAM 1.57 GiB / 52m, COLO829T 3h21m)
 7065e	7065eaf	7065eaf	7065eaf: empirical-CDF EoA (InsNoContract), DelPhysLen 4-geometry fix, LowReadQual, PairDelHighMm, DepthNoise somatic DUP guards (COLO829T loc P +3.6% dev / +3.0% blind; HG002 blind -5 FP)
 0706c	0706ceb	0706ceb	0706ceb: expand INS recall with contig-wide depth-adjusted span confirmation (Dbg+Clip, Dbg+Cycle, wide repeat/11-mer self-homology, Pass-2 DiscMateIns; CRAM loc100 +34/+0 dev, +14/+0 blind; COLO829T INS loc R +4.2% dev, +3.1% blind)
+a19c8	sclip	sclip	a19c852: DelPhysLen breakpoint-facing clip + single insert-sigma floor (code-review fixes; calls identical to 0706ceb)
