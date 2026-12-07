@@ -220,3 +220,18 @@ Binary SHA256 `7839330480e4af8fb92028b91b4c73d4b763e34c43dbaece15730479edd9813f`
 - **Single insert-sigma floor (`early.rs`, `verify.rs`)**: seven call sites floored `insert_sigma` at 20 or 25 bp independently, so Pass-2 `<INS>` windows and `span_confirmed` could use different spreads. The floor (`MIN_INSERT_SIGMA = 25`) is now applied once in `resolved_library`; the estimate was already floored at 25, so this only matters for a user-given `--insert-sigma < 25`.
 
 **Results: identical to `0706ceb` on every slice** (0 differing records, CHROM–FILTER): NovaSeq BAM and BWA-MEM2 CRAM chr18–22 (dev and blind), somatic100x `tn100`/`tn30` (74/90 loc, 0 FP) and `germ100`, COLO829 T/N panel (60/62, 0 FP), COLO829T tumor-only 19+20 (strict P 54.4% / R 46.2%), HG002 null splits chr19 4 PASS / chr20 2 PASS. Kept as correctness cleanups with no score change.
+
+## Repeat-hub bridge count fix (`bridge`), 2026-12-07
+
+Binary SHA256 `f7bb1bc0628513a50431a5a6476033999dc7612460c63fcce08cc96ddc691e5e` (on `0623b9f`).
+
+`ReadIndex::count_contains` (`assemble.rs`) marked a read as checked *before* comparing it, so a read whose first candidate offset for the seed did not match was never counted at its true offset. In a tandem repeat the seed occurs at several offsets of one read, so reads that bridge a repeat hub were undercounted and `extract_contigs` walks stopped early. The read is now marked only after it matches.
+
+| Slice (TP/FP) | `sclip` | `bridge` |
+|---|---:|---:|
+| NovaSeq dev strict / loc100 / loc10 | 508/51 · 819/31 · 792/48 | 509/52 · 823/31 · 796/48 |
+| NovaSeq blind strict / loc100 / loc10 | 559/66 · 843/50 · 830/58 | unchanged |
+| CRAM dev strict / loc100 / loc10 | 466/33 · 714/16 · 685/33 | 467/33 · 714/16 · 685/33 |
+| CRAM blind strict / loc100 / loc10 | 511/48 · 730/39 · 719/42 | 513/48 · 732/39 · 721/42 |
+
+CRAM Manta-only strict unchanged (34 dev, 49 blind). Somatic: somatic100x `tn100`/`tn30` 74/90 loc, 0 FP (unchanged; 3 filtered calls differ); `germ100` 22/1 → 21/1 (a 60 bp deletion in a repeat is now assembled as a 35 bp `Small` call); COLO829 T/N panel 60/62, 0 FP; COLO829T tumor-only 19+20 calls 1037 → 1041, loc R 66.5% → 66.6%, P 81.7% (unchanged); null splits chr19 4 / chr20 2 PASS (unchanged). Kept: a bug fix with small gains on dev and blind and no added FPs on real data.

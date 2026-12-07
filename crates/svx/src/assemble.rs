@@ -1171,10 +1171,13 @@ impl<'a> ReadIndex<'a> {
                     }
                     let start = pos - off;
                     let s = &self.seqs[ri];
+                    // Mark a read as counted only after it matches: in a tandem repeat the seed
+                    // occurs at several offsets in one read and the first may not be the match.
                     if start + needle.len() <= s.len()
-                        && checked.insert(ri)
+                        && !checked.contains(&ri)
                         && &s[start..start + needle.len()] == needle
                     {
+                        checked.insert(ri);
                         count += 1;
                     }
                 }
