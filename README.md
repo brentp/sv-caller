@@ -1,3 +1,5 @@
+This tool is written 100% by LLMs and the code has not been read by humans.
+
 # svx
 
 `svx` is a standalone, pure-Rust short-read structural variant (SV) caller for **human** germline and somatic calling across sequencing depths (15×–100×+). It assembles reads locally with multi-*k* de Bruijn graphs, adds discordant-pair, split-read and mobile-element evidence, and verifies every candidate against the reads with haplotype likelihoods.
