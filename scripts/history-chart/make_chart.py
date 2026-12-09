@@ -1,12 +1,23 @@
-"""Build the svx precision/recall history chart. See "Version history chart" in AGENTS.md.
+"""Build the svx precision/recall history charts. See "Version history chart" in AGENTS.md.
 
 Usage: uv run --no-project scripts/history-chart/make_chart.py [out.html]
+
+Writes the combined dashboard (default: .sv-harness/early/plots/svx_pr_chart.html)
+and one standalone HTML file per plot in the same directory:
+  - strict_accuracy.html
+  - location_accuracy.html
+  - germline_pr_strict.html
+  - germline_pr_location.html
+  - tumor_only_pr_strict.html
+  - tumor_only_pr_location.html
+  - somatic_benchmarks.html
+  - cram_germline.html
 
 Versions come from versions.tsv. For each one the germline line charts read
 .sv-harness/early/{chr}_{tag}.funnel.json (sv-funnel --window 100, to stay comparable with
 v1-v25) and eval_{chr}_{tag}/bench/summary.json (raw Truvari, no refine) on the 30x NovaSeq
 BAM. A version missing any chromosome of a slice is left out of that slice. The CRAM panel
-reads $E/workspace/hg002-bwamem2-eval/svx.{chr}.{cram_tag}.funnel.json, and the latest
+reads $E/hg002-bwamem2-eval/svx.{chr}.{cram_tag}.funnel.json, and the latest
 somatic bars read .sv-harness/generalize/{tag}_*. Versions before v26 are kept as recorded
 in template_v26.html.
 """
@@ -101,6 +112,14 @@ rep('"font-weight": v === "v26" ? 700 : 400', '"font-weight": v === LATEST ? 700
 rep('const isV26 = p.v === "v26";', 'const isV26 = p.v === LATEST;')
 rep('const REVERTED = new Set(["v17*","v23*"]);',
     'const REVERTED = new Set(["v17*","v23*"]);\nconst LATEST = VERSIONS[VERSIONS.length - 1];')
+
+# Support responsive height on standalone single-plot pages and add Precision (%) Y-axis label on PR plots.
+rep('  const H = 282;',
+    '  const H = host.dataset.responsive ? Math.round(Math.min(360, Math.max(282, W * 0.36))) : 282;\n  if (host.dataset.responsive) host.style.height = `${H}px`;')
+rep('  const H = 205;',
+    '  const H = host.dataset.responsive ? Math.round(Math.min(380, Math.max(240, W * 0.45))) : 205;\n  if (host.dataset.responsive) host.style.height = `${H}px`;')
+rep('  const xl = el("text", { x: padL + plotW / 2, y: H - 2, "text-anchor": "middle", class: "axis-title" }, svg);\n  xl.textContent = "Recall (%)";',
+    '  const xl = el("text", { x: padL + plotW / 2, y: H - 2, "text-anchor": "middle", class: "axis-title" }, svg);\n  xl.textContent = "Recall (%)";\n  const yl = el("text", { x: padL, y: padT - 5, class: "axis-title" }, svg);\n  yl.textContent = "Precision (%)";')
 
 # ---- Bar panels: somatic benchmarks + second germline library ----
 LEGEND = '''    <div class="somatic-legend">
@@ -354,6 +373,26 @@ s = s[:a] + r'''function drawBarPanel(hostId, DATA) {
         "font-weight": b.latest ? 600 : 400
       }, svg);
       t.textContent = `${b.tag} ${rTxt} (${pTxt})`;
+
+      const hit = el("rect", {
+        x: padL, y: y - 1, width: Math.max(1, W - padL), height: bh + 2,
+        fill: "transparent", style: "cursor: pointer;"
+      }, svg);
+      hit.addEventListener("mouseenter", ev => {
+        const note = (typeof NOTES !== "undefined" && NOTES[b.tag]) ? NOTES[b.tag] : "";
+        const cLoc = isRef ? "var(--muted-foreground)" : "var(--chart-1)";
+        const cSt = isRef ? "var(--muted-foreground)" : "var(--chart-2)";
+        tt.innerHTML = `
+          <div class="tt-ver">${b.tag} · ${row.name}</div>
+          ${note ? `<div class="tt-desc">${note}</div>` : ""}
+          <div class="tt-row"><span class="swatch" style="background:${cSt}"></span><span class="tt-name">Strict</span><span class="tt-val">R ${b.stR.toFixed(2)}% · P ${b.stP.toFixed(1)}%</span></div>
+          <div class="tt-row"><span class="swatch" style="background:${cLoc}"></span><span class="tt-name">Location-Aware</span><span class="tt-val">R ${b.lcR.toFixed(2)}% · P ${b.lcP.toFixed(1)}%</span></div>
+        `;
+        tt.style.opacity = "1";
+        moveTooltip(ev);
+      });
+      hit.addEventListener("mousemove", ev => moveTooltip(ev));
+      hit.addEventListener("mouseleave", hideTooltip);
     });
     y0 += rh;
   });
@@ -364,7 +403,8 @@ function drawTumorOnlyPR(containerId, mode) {
   if (!host || !TO_PR_PATH.length) return;
   host.innerHTML = "";
   const W = Math.max(host.clientWidth || 320, 260);
-  const H = 205;
+  const H = host.dataset.responsive ? Math.round(Math.min(380, Math.max(240, W * 0.45))) : 205;
+  if (host.dataset.responsive) host.style.height = `${H}px`;
   const padL = 42, padR = 18, padT = 18, padB = 30;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -407,6 +447,8 @@ function drawTumorOnlyPR(containerId, mode) {
   el("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, class: "axis-line" }, svg);
   const xl = el("text", { x: padL + plotW / 2, y: H - 2, "text-anchor": "middle", class: "axis-title" }, svg);
   xl.textContent = "Recall (%)";
+  const yl = el("text", { x: padL, y: padT - 5, class: "axis-title" }, svg);
+  yl.textContent = "Precision (%)";
 
   const mx = xFn(m.r), my = yFn(m.p);
   el("line", { x1: mx, y1: padT, x2: mx, y2: padT + plotH, stroke: "var(--muted-foreground)", "stroke-dasharray": "4 3", opacity: 0.45 }, svg);
@@ -451,12 +493,12 @@ function drawTumorOnlyPR(containerId, mode) {
         ? (mode === "strict" ? `P ${d.insStP.toFixed(1)}% · R ${d.insStR.toFixed(1)}%` : `P ${d.insLcP.toFixed(1)}% · R ${d.insLcR.toFixed(1)}%`)
         : "";
       tt.innerHTML = `
-        <div class="tt-head">${pt.v} · COLO829T Tumor-Only (${mode === "strict" ? "Strict" : "Location-Aware"})</div>
+        <div class="tt-ver">${pt.v} · COLO829T Tumor-Only (${mode === "strict" ? "Strict" : "Location-Aware"})</div>
         ${note ? `<div class="tt-desc">${note}</div>` : ""}
         <div class="tt-row"><span class="swatch" style="background:${color}"></span><span class="tt-name">DEL+INS (${d.calls} calls)</span><span class="tt-val">P ${pt.p.toFixed(1)}% · R ${pt.r.toFixed(1)}% · F1 ${f1.toFixed(1)}%</span></div>
-        <div class="tt-row"><span class="tt-name">Location FP</span><span class="tt-val">${d.lcFP}</span></div>
-        ${delTxt ? `<div class="tt-row"><span class="tt-name">DEL (449)</span><span class="tt-val">${delTxt}</span></div>` : ""}
-        ${insTxt ? `<div class="tt-row"><span class="tt-name">INS (600)</span><span class="tt-val">${insTxt}</span></div>` : ""}
+        <div class="tt-row"><span class="swatch" style="visibility:hidden"></span><span class="tt-name">Location FP</span><span class="tt-val">${d.lcFP}</span></div>
+        ${delTxt ? `<div class="tt-row"><span class="swatch" style="visibility:hidden"></span><span class="tt-name">DEL (449)</span><span class="tt-val">${delTxt}</span></div>` : ""}
+        ${insTxt ? `<div class="tt-row"><span class="swatch" style="visibility:hidden"></span><span class="tt-name">INS (600)</span><span class="tt-val">${insTxt}</span></div>` : ""}
       `;
       tt.style.opacity = "1";
       moveTooltip(ev);
@@ -509,8 +551,311 @@ s = s[:a] + '''  const somRows = SOMATIC.flatMap(r => r.bars.filter(b => b.tag =
 assert "V25_100X" not in s
 
 out = sys.argv[1] if len(sys.argv) > 1 else f"{ROOT}/plots/svx_pr_chart.html"
+os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 open(out, "w").write(s)
-print("wrote", out, "versions:", " ".join(present))
+
+# ---- Standalone single-plot HTML files (one file per plot) ----
+def between(text, start_marker, end_marker, include_end=False):
+    i = text.index(start_marker)
+    j = text.index(end_marker, i)
+    return text[i:j + len(end_marker)] if include_end else text[i:j]
+
+
+STYLE_BLOCK = between(s, "<style>", "</style>", include_end=True)
+JS_VERSIONS_NOTES = between(s, "const VERSIONS = [", "const SLICES = [")
+JS_SLICES = between(s, "const SLICES = [", "// Each row: bars in display order.")
+JS_SOMATIC = between(s, "// Each row: bars in display order.", "const TO_PR_PATH = ")
+JS_TO_PR = between(s, "const TO_PR_PATH = ", "const CRAM = [")
+JS_CRAM = between(s, "const CRAM = [", 'let activeSlice = "all";')
+JS_CORE = between(s, 'const SVG_NS = "http://www.w3.org/2000/svg";', "function renderKPIs()")
+JS_DUAL_FN = between(s, "function drawDualTimeline(", "function drawPR(")
+JS_PR_FN = between(s, "function drawPR(", "function drawBarPanel(")
+JS_BAR_FN = between(s, "function drawBarPanel(", "function drawTumorOnlyPR(")
+JS_TO_PR_FN = between(s, "function drawTumorOnlyPR(", "function drawV25Chart()")
+JS_TOOLTIP_FN = between(s, 'const tt = document.getElementById("tooltip");', "function renderAll()")
+
+CONTROLS_TIMELINE = '''  <div class="controls">
+    <div class="pill-group" id="slicePills"></div>
+    <div class="note-inline">
+      <span class="legend-sym">
+        <svg width="16" height="8"><line x1="0" y1="4" x2="16" y2="4" stroke="currentColor" stroke-width="1.3" stroke-dasharray="4 3"/></svg>
+        Manta 1.6.0
+      </span>
+      <span class="legend-sym">
+        <svg width="10" height="10"><circle cx="5" cy="5" r="3.2" fill="var(--card)" stroke="currentColor" stroke-width="1.6"/></svg>
+        Reverted (v17*, v23*)
+      </span>
+    </div>
+  </div>'''
+
+CONTROLS_PR = '''  <div class="controls">
+    <div class="pill-group" id="slicePills"></div>
+    <div class="note-inline">
+      <span class="legend-sym">
+        <svg width="12" height="12"><polygon points="6,1 11,6 6,11 1,6" fill="currentColor"/></svg>
+        Manta 1.6.0
+      </span>
+      <span class="legend-sym">
+        <svg width="10" height="10"><circle cx="5" cy="5" r="3.2" fill="var(--card)" stroke="currentColor" stroke-width="1.6"/></svg>
+        Reverted (v17*, v23*)
+      </span>
+    </div>
+  </div>'''
+
+JS_RENDER_PILLS_ALL = '''function renderPills(onChange) {
+  const wrap = document.getElementById("slicePills");
+  const opts = [{ id: "all", label: "All slices", color: null }, ...SLICES];
+  wrap.innerHTML = opts.map(o => `
+    <button class="pill ${activeSlice === o.id ? "active" : ""}" data-id="${o.id}">
+      ${o.color ? `<span class="swatch" style="background:${o.color}"></span>` : ""}
+      ${o.label}
+    </button>
+  `).join("");
+  wrap.querySelectorAll(".pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      activeSlice = btn.dataset.id;
+      onChange();
+    });
+  });
+}'''
+
+JS_RENDER_PILLS_PR = '''function renderPills(onChange) {
+  const wrap = document.getElementById("slicePills");
+  const opts = SLICES.filter(s => s.id !== "m5");
+  wrap.innerHTML = opts.map(o => `
+    <button class="pill ${activeSlice === o.id ? "active" : ""}" data-id="${o.id}">
+      <span class="swatch" style="background:${o.color}"></span>
+      ${o.label}
+    </button>
+  `).join("");
+  wrap.querySelectorAll(".pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      activeSlice = btn.dataset.id;
+      onChange();
+    });
+  });
+}'''
+
+JS_TOOLTIP_SIMPLE = '''const tt = document.getElementById("tooltip");
+function moveTooltip(ev) {
+  const pad = 12;
+  const w = tt.offsetWidth || 240;
+  const h = tt.offsetHeight || 100;
+  let left = ev.clientX + pad;
+  let top = ev.clientY - h / 2;
+  if (left + w > window.innerWidth - 8) left = ev.clientX - w - pad;
+  if (top < 8) top = 8;
+  if (top + h > window.innerHeight - 8) top = window.innerHeight - h - 8;
+  tt.style.left = `${left}px`;
+  tt.style.top = `${top}px`;
+}
+function hideTooltip() {
+  tt.style.opacity = "0";
+}'''
+
+
+def standalone_html(title, body_html, script_js):
+    return (
+        '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8" />\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        f"<title>{title}</title>\n{STYLE_BLOCK}\n</head>\n<body>\n"
+        f'<div class="root">\n{body_html}\n</div>\n'
+        '<div class="tooltip" id="tooltip"></div>\n'
+        f"<script>\n{script_js}\n</script>\n</body>\n</html>\n"
+    )
+
+
+PLOT_DIR = os.path.dirname(os.path.abspath(out))
+SINGLE_PLOTS = [
+    (
+        "strict_accuracy.html",
+        f"svx v1–{last} — Strict Accuracy (GIAB Truvari)",
+        f'''{CONTROLS_TIMELINE}
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Strict Accuracy (GIAB Truvari — size, sequence &amp; position)</span>
+      <span class="panel-sub">v1–v4 on chr20:1–5M · v25 = 100×/somatic (30× unchanged) · v26–{last} on all 5 chromosomes</span>
+    </div>
+    <div class="chart-wrap" id="strictChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_SLICES}{JS_SOMATIC}
+let activeSlice = "all";
+{JS_CORE}{JS_RENDER_PILLS_ALL}
+{JS_DUAL_FN}{JS_TOOLTIP_FN}
+function render() {{ renderPills(render); drawDualTimeline("strictChart", "strict"); }}
+render();
+window.addEventListener("resize", () => drawDualTimeline("strictChart", "strict"));''',
+    ),
+    (
+        "location_accuracy.html",
+        f"svx v1–{last} — Location-Aware Accuracy",
+        f'''{CONTROLS_TIMELINE}
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Location-Aware Accuracy (INS by repeat/locus ±100 bp, DEL strict)</span>
+      <span class="panel-sub">Includes verified symbolic &lt;INS&gt; (overhangs, SVA, and v26 discordant-mate INS)</span>
+    </div>
+    <div class="chart-wrap" id="locChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_SLICES}{JS_SOMATIC}
+let activeSlice = "all";
+{JS_CORE}{JS_RENDER_PILLS_ALL}
+{JS_DUAL_FN}{JS_TOOLTIP_FN}
+function render() {{ renderPills(render); drawDualTimeline("locChart", "loc"); }}
+render();
+window.addEventListener("resize", () => drawDualTimeline("locChart", "loc"));''',
+    ),
+    (
+        "germline_pr_strict.html",
+        f"svx v1–{last} — Germline Precision–Recall Path (Strict)",
+        f'''{CONTROLS_PR}
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Precision–Recall Path (Strict)</span>
+      <span class="panel-sub" id="prStrictSub"></span>
+    </div>
+    <div class="chart-wrap" id="prStrictChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_SLICES}{JS_SOMATIC}
+let activeSlice = "chr20";
+{JS_CORE}{JS_RENDER_PILLS_PR}
+{JS_PR_FN}{JS_TOOLTIP_FN}
+function render() {{ renderPills(render); drawPR("prStrictChart", "prStrictSub", "strict"); }}
+render();
+window.addEventListener("resize", () => drawPR("prStrictChart", "prStrictSub", "strict"));''',
+    ),
+    (
+        "germline_pr_location.html",
+        f"svx v1–{last} — Germline Precision–Recall Path (Location-Aware)",
+        f'''{CONTROLS_PR}
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Precision–Recall Path (Location-Aware)</span>
+      <span class="panel-sub" id="prLocSub"></span>
+    </div>
+    <div class="chart-wrap" id="prLocChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_SLICES}{JS_SOMATIC}
+let activeSlice = "chr20";
+{JS_CORE}{JS_RENDER_PILLS_PR}
+{JS_PR_FN}{JS_TOOLTIP_FN}
+function render() {{ renderPills(render); drawPR("prLocChart", "prLocSub", "loc"); }}
+render();
+window.addEventListener("resize", () => drawPR("prLocChart", "prLocSub", "loc"));''',
+    ),
+    (
+        "tumor_only_pr_strict.html",
+        f"svx v1–{last} — Tumor-Only Precision–Recall Path (Strict)",
+        '''  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Tumor-Only Precision–Recall Path (Strict)</span>
+      <span class="panel-sub">COLO829T chr19+20 (1,049 LR SVs) vs Manta 1.6.0 --tumorBam</span>
+    </div>
+    <div class="chart-wrap" id="toPrStrictChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_TO_PR}
+const SVG_NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {{}}, parent = null) {{
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {{
+    if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+  }}
+  if (parent) parent.appendChild(n);
+  return n;
+}}
+{JS_TOOLTIP_SIMPLE}
+{JS_TO_PR_FN}
+drawTumorOnlyPR("toPrStrictChart", "strict");
+window.addEventListener("resize", () => drawTumorOnlyPR("toPrStrictChart", "strict"));''',
+    ),
+    (
+        "tumor_only_pr_location.html",
+        f"svx v1–{last} — Tumor-Only Precision–Recall Path (Location-Aware)",
+        '''  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Tumor-Only Precision–Recall Path (Location-Aware)</span>
+      <span class="panel-sub">COLO829T chr19+20 (1,049 LR SVs) vs Manta 1.6.0 --tumorBam</span>
+    </div>
+    <div class="chart-wrap" id="toPrLocChart" data-responsive="1"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_TO_PR}
+const SVG_NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {{}}, parent = null) {{
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {{
+    if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+  }}
+  if (parent) parent.appendChild(n);
+  return n;
+}}
+{JS_TOOLTIP_SIMPLE}
+{JS_TO_PR_FN}
+drawTumorOnlyPR("toPrLocChart", "loc");
+window.addEventListener("resize", () => drawTumorOnlyPR("toPrLocChart", "loc"));''',
+    ),
+    (
+        "somatic_benchmarks.html",
+        f"svx v1–{last} — Somatic Benchmarks",
+        f'''  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Somatic Benchmarks</span>
+      <span class="panel-sub">Bars = Recall % (Strict / Location) · labels show Precision % · 100× rows on chr20:30M–35M vs Manta 1.6.0 · COLO829 T+N panel (≥50 bp, ±500 bp breakends) vs GRIDSS 2.10.2 · COLO829 tumor-only on full chr19+20 vs long-read truth, all SV types · v29–26780d9 report T+100×N and T+30×N 74/90 location-aware with 0 FP, same as v28</span>
+    </div>
+{LEGEND}
+    <div class="chart-wrap" id="v25Chart"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_SOMATIC}
+const SVG_NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {{}}, parent = null) {{
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {{
+    if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+  }}
+  if (parent) parent.appendChild(n);
+  return n;
+}}
+{JS_TOOLTIP_SIMPLE}
+{JS_BAR_FN}
+drawBarPanel("v25Chart", SOMATIC);
+window.addEventListener("resize", () => drawBarPanel("v25Chart", SOMATIC));''',
+    ),
+    (
+        "cram_germline.html",
+        f"svx v1–{last} — HG002 30× BWA-MEM2 CRAM Germline",
+        f'''  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Second Germline Library: HG002 30× BWA-MEM2 CRAM (chr18–22, 3,775 SVs)</span>
+      <span class="panel-sub">2×159 bp, insert 421±98 bp, GRCh38 no-alt reference · same Truvari + sv-funnel scoring · wall time on chr18–22 at 8 threads: Manta 1,998 s · svx v32+cleanup 941 s · e266bd5 423 s · 53b0e22+ 333 s · CRAM location scored at the 100 bp window</span>
+    </div>
+{LEGEND}
+    <div class="chart-wrap" id="cramChart"></div>
+  </div>''',
+        f'''{JS_VERSIONS_NOTES}{JS_CRAM}
+const SVG_NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {{}}, parent = null) {{
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {{
+    if (v !== null && v !== undefined) n.setAttribute(k, String(v));
+  }}
+  if (parent) parent.appendChild(n);
+  return n;
+}}
+{JS_TOOLTIP_SIMPLE}
+{JS_BAR_FN}
+drawBarPanel("cramChart", CRAM);
+window.addEventListener("resize", () => drawBarPanel("cramChart", CRAM));''',
+    ),
+]
+
+written = [out]
+for fname, title, body_html, script_js in SINGLE_PLOTS:
+    fpath = os.path.join(PLOT_DIR, fname)
+    open(fpath, "w").write(standalone_html(title, body_html, script_js))
+    written.append(fpath)
+
+print("wrote", len(written), "files in", PLOT_DIR, "versions:", " ".join(present))
+for p in written:
+    print(" ", p)
 for sid in SLICES:
     for r in rows(sid):
         print(sid, r.strip())
